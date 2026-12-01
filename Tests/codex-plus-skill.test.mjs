@@ -1,0 +1,359 @@
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+const RUNTIME = readFileSync(
+  path.resolve(
+    import.meta.dirname,
+    '../skill/runtime/codex-plus.js',
+  ),
+  'utf8',
+).replaceAll('"__CODEX_PLUS_VERSION__"', '"1.2.3"');
+const CHROME = process.env.CHROME_BIN
+  ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const MANAGED_SETTINGS_BUTTON = `<button type="button"
+  data-smart-shadow-entry="settings" aria-label="Smart Shadow 设置"
+  title="Smart Shadow 设置">
+  <span><svg width="24" height="24"></svg></span>
+</button>`;
+const FIXTURE = `
+  <nav data-app-navigation-rail="true">
+    <div><div class="flex-col">
+      <div class="tool-group">
+        <button type="button" data-sidebar-destination="builtin:projects"
+          data-color="secondary" data-variant="ghost">
+          <span><svg width="20" height="20"></svg></span>
+        </button>
+      </div>
+      ${MANAGED_SETTINGS_BUTTON}
+      <button type="button" aria-haspopup="menu" data-size="regular">
+        <span><img width="24" height="24"></span>
+      </button>
+    </div></div>
+  </nav>
+`;
+const FIXTURE_WITHOUT_SETTINGS = FIXTURE.replace(
+  MANAGED_SETTINGS_BUTTON,
+  '',
+);
+
+function wait(milliseconds) {
+  return new Promise(resolve => setTimeout(resolve, milliseconds));
+}
+
+async function waitFor(probe, timeout = 10_000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const value = await probe();
+    if (value) return value;
+    await wait(50);
+  }
+  throw new Error('timed out');
+}
+
+class CDP {
+  constructor(url) {
+    this.url = url;
+    this.nextID = 1;
+    this.pending = new Map();
+  }
+
+  async connect() {
+    this.socket = new WebSocket(this.url);
+    this.socket.addEventListener('message', event => {
+      const message = JSON.parse(event.data);
+      const request = this.pending.get(message.id);
+      if (!request) return;
+      this.pending.delete(message.id);
+      clearTimeout(request.timer);
+      if (message.error) request.reject(new Error(JSON.stringify(message.error)));
+      else request.resolve(message.result ?? {});
+    });
+    await new Promise((resolve, reject) => {
+      this.socket.addEventListener('open', resolve, {once: true});
+      this.socket.addEventListener('error', reject, {once: true});
+    });
+  }
+
+  send(method, params = {}) {
+    const id = this.nextID++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP timeout: ${method}`));
+      }, 20_000);
+      this.pending.set(id, {resolve, reject, timer});
+      this.socket.send(JSON.stringify({id, method, params}));
+    });
+  }
+
+  async evaluate(expression) {
+    const result = await this.send('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (result.exceptionDetails) {
+      throw new Error(JSON.stringify(result.exceptionDetails));
+    }
+    return result.result?.value;
+  }
+
+  close() {
+    for (const request of this.pending.values()) clearTimeout(request.timer);
+    this.pending.clear();
+    this.socket?.close();
+  }
+}
+
+async function launchRuntime(t) {
+  assert.equal(existsSync(CHROME), true, `Chrome missing: ${CHROME}`);
+  const server = http.createServer((_, response) => {
+    response.writeHead(200, {'content-type': 'text/html; charset=utf-8'});
+    response.end('<!doctype html><html><head></head><body></body></html>');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const url = `http://127.0.0.1:${address.port}/`;
+  const profile = mkdtempSync(path.join(os.tmpdir(), 'codex-plus-skill-test-'));
+  const chrome = spawn(
+    CHROME,
+    [
+      '--headless=new',
+      '--disable-background-networking',
+      '--disable-default-apps',
+      '--disable-gpu',
+      '--disable-sync',
+      '--no-default-browser-check',
+      '--no-first-run',
+      '--remote-allow-origins=*',
+      '--remote-debugging-port=0',
+      `--user-data-dir=${profile}`,
+      url,
+    ],
+    {stdio: ['ignore', 'ignore', 'ignore']},
+  );
+  const activePort = path.join(profile, 'DevToolsActivePort');
+  const port = await waitFor(() => {
+    if (!existsSync(activePort)) return null;
+    return Number(readFileSync(activePort, 'utf8').split('\n')[0]);
+  });
+  const target = await waitFor(async () => {
+    const response = await fetch(`http://127.0.0.1:${port}/json/list`);
+    const targets = await response.json();
+    return targets.find(value => value.type === 'page' && value.url === url);
+  });
+
+  const cdp = new CDP(target.webSocketDebuggerUrl);
+  await cdp.connect();
+  t.after(async () => {
+    cdp.send('Browser.close').catch(() => {});
+    cdp.close();
+    await new Promise(resolve => {
+      if (chrome.exitCode !== null) resolve();
+      else {
+        chrome.once('exit', resolve);
+        setTimeout(() => {
+          chrome.kill('SIGKILL');
+          resolve();
+        }, 2_000);
+      }
+    });
+    server.closeAllConnections?.();
+    await new Promise(resolve => server.close(resolve));
+    rmSync(profile, {recursive: true, force: true});
+  });
+  await cdp.send('Page.enable');
+  await cdp.send('Page.navigate', {url});
+  await waitFor(async () => await cdp.evaluate(
+    `location.href === ${JSON.stringify(url)} &&
+      document.readyState === "complete" &&
+      Boolean(document.body)`,
+  ));
+  await wait(100);
+  return {cdp, url};
+}
+
+test('Codex Plus Skill reuses one settings entry and disposes cleanly', async t => {
+  const {cdp} = await launchRuntime(t);
+  await cdp.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(FIXTURE)};
+    globalThis.__smartShadowManagedWindow = {
+      open() { globalThis.__settingsOpened = true; },
+    };
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+
+  const status = await cdp.evaluate(
+    'JSON.stringify(globalThis.__codexPlusSkill.status())',
+  );
+  const parsed = JSON.parse(status);
+  assert.equal(parsed.installed, true);
+  assert.equal(parsed.version, '1.2.3');
+  assert.equal(parsed.phase, 'ready');
+  assert.deepEqual(parsed.entries.sort(), ['settings', 'snake']);
+
+  const settings = await cdp.evaluate(`(() => ({
+    total: document.querySelectorAll(
+      '[data-codex-plus-entry="settings"],[data-smart-shadow-entry="settings"]'
+    ).length,
+    managed: document.querySelectorAll(
+      '[data-smart-shadow-entry="settings"]'
+    ).length,
+    duplicate: document.querySelectorAll(
+      '[data-codex-plus-entry="settings"]'
+    ).length,
+  }))()`);
+  assert.deepEqual(settings, {
+    total: 1,
+    managed: 1,
+    duplicate: 0,
+  });
+
+  const game = await cdp.evaluate(`(() => {
+    document.querySelector('[data-codex-plus-entry="snake"]').click();
+    return {
+      open: document.querySelector('#codex-plus-snake')?.open === true,
+      phase: globalThis.__codexPlusSkill.status().game?.phase,
+    };
+  })()`);
+  assert.equal(game.open, true);
+  assert.equal(game.phase, 'ready');
+
+  const disposed = await cdp.evaluate(`(() => {
+    globalThis.__codexPlusSkill.dispose();
+    return {
+      runtime: Boolean(globalThis.__codexPlusSkill),
+      entries: document.querySelectorAll('[data-codex-plus-entry]').length,
+      managedSettings: document.querySelectorAll(
+        '[data-smart-shadow-entry="settings"]'
+      ).length,
+      dialog: Boolean(document.querySelector('#codex-plus-snake')),
+      style: Boolean(document.querySelector('style[data-codex-plus-skill]')),
+    };
+  })()`);
+  assert.deepEqual(disposed, {
+    runtime: false,
+    entries: 0,
+    managedSettings: 1,
+    dialog: false,
+    style: false,
+  });
+});
+
+test('temporary settings fallback yields to the managed button', async t => {
+  const {cdp} = await launchRuntime(t);
+  await cdp.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(FIXTURE_WITHOUT_SETTINGS)};
+    globalThis.__smartShadowManagedWindow = {
+      open() { globalThis.__settingsOpened = true; },
+    };
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  assert.equal(
+    await cdp.evaluate(`document.querySelectorAll(
+      '[data-codex-plus-entry="settings"]'
+    ).length`),
+    1,
+  );
+
+  await cdp.evaluate(`(async () => {
+    const footer = document.querySelector(
+      'nav[data-app-navigation-rail="true"] .flex-col'
+    );
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.smartShadowEntry = 'settings';
+    button.setAttribute('aria-label', 'Smart Shadow 设置');
+    button.innerHTML = '<span><svg width="24" height="24"></svg></span>';
+    footer.prepend(button);
+    await new Promise(resolve => setTimeout(resolve, 120));
+    return true;
+  })()`);
+
+  const result = await cdp.evaluate(`(() => ({
+    total: document.querySelectorAll(
+      '[data-codex-plus-entry="settings"],[data-smart-shadow-entry="settings"]'
+    ).length,
+    duplicate: document.querySelectorAll(
+      '[data-codex-plus-entry="settings"]'
+    ).length,
+    entries: globalThis.__codexPlusSkill.status().entries.sort(),
+  }))()`);
+  assert.deepEqual(result, {
+    total: 1,
+    duplicate: 0,
+    entries: ['settings', 'snake'],
+  });
+});
+
+test('project new task waits until a thread exists, then opens split', async t => {
+  const {cdp} = await launchRuntime(t);
+  await cdp.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(FIXTURE)} + \`
+      <button id="start-project-chat" type="button"
+        aria-label="Start new chat in Test"><span>New task</span></button>
+      <div id="thread-composer" contenteditable="true" role="textbox"
+        aria-label="Do anything"
+        style="display:block;width:600px;height:40px"></div>
+    \`;
+    globalThis.__autoSplitEvents = [];
+    globalThis.__threadReady = false;
+    window.addEventListener('keydown', event => {
+      if (!event.metaKey || String(event.key).toLowerCase() !== 't') return;
+      globalThis.__autoSplitEvents.push({
+        ready: globalThis.__threadReady,
+      });
+      event.preventDefault();
+      if (!globalThis.__threadReady) return;
+      if (document.querySelector('[role="tab"][aria-label^="Side chat"]')) {
+        return;
+      }
+      const tab = document.createElement('button');
+      tab.type = 'button';
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-label', 'Side chat');
+      tab.textContent = 'Side chat';
+      tab.style.cssText = 'display:block;width:160px;height:30px';
+      document.body.append(tab);
+    }, true);
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+
+  await cdp.evaluate(
+    `document.querySelector('#start-project-chat').click()`,
+  );
+  await wait(1_000);
+  const beforeThread = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    events: globalThis.__autoSplitEvents,
+    split: globalThis.__codexPlusSkill.status().newTaskSplit,
+  })`));
+  assert.deepEqual(beforeThread.events, []);
+  assert.equal(beforeThread.split.pending, true);
+
+  await cdp.evaluate(`(() => {
+    globalThis.__threadReady = true;
+    document.querySelector('#thread-composer')
+      .setAttribute('aria-label', 'Work with Codex');
+    return true;
+  })()`);
+  await wait(1_600);
+  const afterThread = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    events: globalThis.__autoSplitEvents,
+    tabs: document.querySelectorAll(
+      '[role="tab"][aria-label^="Side chat"]'
+    ).length,
+    split: globalThis.__codexPlusSkill.status().newTaskSplit,
+  })`));
+  assert.deepEqual(afterThread.events, [{ready: true}]);
+  assert.equal(afterThread.tabs, 1);
+  assert.equal(afterThread.split.pending, false);
+  assert.equal(afterThread.split.lastResult, 'opened');
+});
