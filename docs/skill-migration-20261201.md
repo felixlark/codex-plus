@@ -36,3 +36,16 @@ Codex Plus 继续使用已有的本地项目 `~/Projects/codex-plus` 和 GitHub 
 ## 回退
 
 本仓保留迁移前的固定源码和历史。若新 Skill 加载失败，Smart Shadow 会保留或恢复上一有效运行时；需要人工回退时，从本仓上一提交重新运行安装和标题栏重载。
+
+## 安装验收
+
+2026-12-01 已把合并后的 Skill `1.1.0` 安装到 `~/.agents/skills/codex-plus`：
+
+- bundle SHA-256：`fc6bd1deb97b04c14cf45013eee3bf3b51958759e58306700c2aa848d297c876`
+- Smart Shadow 标题栏读回：`Codex Plus 1.1.0 已重载`
+- 受管 Codex 页面读回：`installed=true`、`version=1.1.0`、`phase=ready`
+- 页面只有 1 个设置入口和 1 个贪吃蛇入口
+- 设置面板五项完整：常显时间、日期+时间、24 小时制、`Command+T` 分屏、主管优先排序
+- 全程仍为 1 个受管 Codex 宿主和 1 个主窗口，没有新建 Side chat
+
+本轮只更新 Skill 和受管页面，没有重新构建或安装 Smart Shadow App。验收时安装版仍为 `2.3.0 / 290`，PID `51433`。
