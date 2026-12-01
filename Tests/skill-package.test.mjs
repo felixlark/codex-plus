@@ -1,0 +1,25 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+
+const root = path.resolve(import.meta.dirname, '..');
+const manifest = JSON.parse(
+  readFileSync(path.join(root, 'skill/manifest.json'), 'utf8'),
+);
+const bundle = readFileSync(
+  path.join(root, 'skill', manifest.runtime),
+  'utf8',
+);
+
+test('Skill bundle contains the full managed window and Codex Plus runtime', () => {
+  assert.equal(manifest.version, '1.1.0');
+  assert.equal(bundle.includes('__CODEX_PLUS_VERSION__'), false);
+  assert.equal(bundle.includes('__smartShadowManagedWindow'), true);
+  assert.equal(bundle.includes('__codexPlusSkill'), true);
+  assert.equal(bundle.includes(`const VERSION = "${manifest.version}"`), true);
+  assert.ok(
+    bundle.indexOf('__smartShadowManagedWindow') <
+      bundle.indexOf('__codexPlusSkill'),
+  );
+});

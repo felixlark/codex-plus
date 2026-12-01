@@ -1,11 +1,18 @@
 # Codex Plus
 
-**当前状态：正在迁并至 SmartShadow。**
+Codex Plus 是 Smart Shadow 受管 Codex 的页面增强源码与可安装 Skill。
 
-Mac 上的 Codex 界面增强与 iOS Smart Shadow 客户端统一由 SmartShadow 的人机交互模块维护。本仓保留固定源码与历史，迁移期间不发布新的独立运行版本。
+当前入口：
 
-现有功能、用户偏好、手机配对和未发草稿随实际消费者迁接。正式安装版的 Mac 与 iOS 验收通过后，才退役独立 Codex Plus 应用并归档本仓。
+- Skill 源码：`skill/`
+- 安装：`./scripts/install-skill`
+- 测试：`./scripts/test`
+- 安装位置：`~/.agents/skills/codex-plus`
 
-[迁移与退役记录](docs/retirement.md)
+Smart Shadow App 只负责唯一受管 Codex 宿主、CDP 注入和标题栏“重载 Codex Plus”。日期时间、`Command+T` 分屏、设置面板、项目新任务自动分屏、贪吃蛇等页面功能在本仓迭代，更新 Skill 后不需要重装 App。
+
+[Skill 源码回归迁移](docs/skill-migration-20261201.md)
 
 [公开源码身份与显式兼容输入](docs/compatibility-input.md)
+
+旧独立 App、iOS 客户端和历史迁移记录保留在源码与 `docs/` 中，不再作为当前运行入口。

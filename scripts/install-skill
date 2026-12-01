@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TARGET="${CODEX_PLUS_SKILL_ROOT:-$HOME/.agents/skills/codex-plus}"
+PARENT="$(dirname "$TARGET")"
+
+"$ROOT/scripts/build-skill"
+mkdir -p "$PARENT"
+stage="$(mktemp -d "$PARENT/.codex-plus.XXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+
+ditto "$ROOT/skill" "$stage"
+rm -rf "$TARGET"
+mv "$stage" "$TARGET"
+trap - EXIT
+
+printf 'SKILL_INSTALLED=%s\n' "$TARGET"
+jq -r '"SKILL_VERSION=" + .version' "$TARGET/manifest.json"

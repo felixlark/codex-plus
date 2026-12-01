@@ -3,9 +3,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s Tests -p 'test_compatibility_input.py'
-if [[ ! -f "$HOME/Library/Caches/codex-plus/standalone/project-order-probe/node_modules/acorn/dist/acorn.mjs" ]]; then
-  "$ROOT/scripts/setup-project-order-probe"
-fi
-node --test Tests/*.test.mjs
+./scripts/build-skill
+for test_file in \
+  Tests/skill-package.test.mjs \
+  Tests/managed-codex-window.test.mjs \
+  Tests/codex-plus-skill.test.mjs \
+  Tests/snake.test.mjs
+do
+  node --test --test-concurrency=1 "$test_file"
+done
 swift test --scratch-path "$HOME/Library/Caches/codex-plus/standalone/swift-test" \
   --cache-path "$HOME/Library/Caches/codex-plus/standalone/swift-cache"
