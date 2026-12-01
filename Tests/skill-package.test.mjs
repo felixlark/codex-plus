@@ -7,6 +7,14 @@ const root = path.resolve(import.meta.dirname, '..');
 const manifest = JSON.parse(
   readFileSync(path.join(root, 'skill/manifest.json'), 'utf8'),
 );
+const baseSource = readFileSync(
+  path.join(root, 'skill/runtime/managed-codex-window.js'),
+  'utf8',
+);
+const featureSource = readFileSync(
+  path.join(root, 'skill/runtime/codex-plus.js'),
+  'utf8',
+).replaceAll('"__CODEX_PLUS_VERSION__"', JSON.stringify(manifest.version));
 const bundle = readFileSync(
   path.join(root, 'skill', manifest.runtime),
   'utf8',
@@ -18,6 +26,12 @@ test('Skill bundle contains the full managed window and Codex Plus runtime', () 
   assert.equal(bundle.includes('__smartShadowManagedWindow'), true);
   assert.equal(bundle.includes('__codexPlusSkill'), true);
   assert.equal(bundle.includes(`const VERSION = "${manifest.version}"`), true);
+  assert.equal(
+    bundle.includes(
+      `${baseSource};\n${featureSource.trimStart()}`,
+    ),
+    true,
+  );
   assert.ok(
     bundle.indexOf('__smartShadowManagedWindow') <
       bundle.indexOf('__codexPlusSkill'),
