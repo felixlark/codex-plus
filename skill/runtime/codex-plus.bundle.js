@@ -711,7 +711,7 @@
   }
   return api.status();
 })()
-
+;
 (() => {
   const VERSION = "1.1.0";
   const old = globalThis.__codexPlusSkill;
