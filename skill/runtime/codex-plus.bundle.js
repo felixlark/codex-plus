@@ -1168,6 +1168,19 @@
       .filter(visible);
   }
 
+  function sideChatIdentity(tab) {
+    return tab.getAttribute("aria-controls") ??
+      tab.id ??
+      tab.getAttribute("aria-label") ??
+      "";
+  }
+
+  function hasNewSideChat(split) {
+    return sideChatTabs().some(tab =>
+      !split.initialSideChatIds.has(sideChatIdentity(tab))
+    );
+  }
+
   function projectNewTaskLabel(label) {
     return /^(?:Start new chat in |New chat in )/i.test(label);
   }
@@ -1187,6 +1200,10 @@
     )].filter(visible).some(editor =>
       editor.getAttribute("aria-label") === "Do anything"
     );
+  }
+
+  function newTaskPageChanged(split) {
+    return document.title !== split.initialTitle || blankNewTaskReady();
   }
 
   function stopNewTaskSplit(result) {
@@ -1218,16 +1235,14 @@
       return;
     }
     if (!newTaskSplit.pageChanged) {
-      newTaskSplit.pageChanged =
-        document.title !== newTaskSplit.initialTitle ||
-        blankNewTaskReady();
+      newTaskSplit.pageChanged = newTaskPageChanged(newTaskSplit);
       if (!newTaskSplit.pageChanged) {
         scheduleNewTaskSplitCheck(250);
         return;
       }
     }
-    if (sideChatTabs().length > 0) {
-      stopNewTaskSplit("already-open");
+    if (hasNewSideChat(newTaskSplit)) {
+      stopNewTaskSplit("opened");
       return;
     }
     if (!threadComposerReady()) {
@@ -1249,7 +1264,7 @@
       : "unhandled";
     setTimeout(() => {
       if (!newTaskSplit) return;
-      if (sideChatTabs().length > 0) {
+      if (hasNewSideChat(newTaskSplit)) {
         stopNewTaskSplit("opened");
       } else if (newTaskSplit.attempts >= 8) {
         stopNewTaskSplit("no-effect");
@@ -1270,6 +1285,9 @@
       lastResult: null,
       initialTitle: document.title,
       pageChanged: blankNewTaskReady(),
+      initialSideChatIds: new Set(
+        sideChatTabs().map(sideChatIdentity)
+      ),
     };
     scheduleNewTaskSplitCheck(250);
   }
@@ -1284,7 +1302,13 @@
     const label = button.getAttribute("aria-label") ?? "";
     if (projectNewTaskLabel(label)) {
       armNewTaskSplit();
-    } else if (newTaskSplit && button.closest('nav[aria-label="Home"]')) {
+    } else if (
+      newTaskSplit &&
+      !newTaskSplit.pageChanged &&
+      !newTaskPageChanged(newTaskSplit) &&
+      event.isTrusted &&
+      button.closest('nav[aria-label="Home"]')
+    ) {
       stopNewTaskSplit("navigation-changed");
     }
   }
