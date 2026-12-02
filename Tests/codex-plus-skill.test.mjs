@@ -299,8 +299,12 @@ test('project new task waits until a thread exists, then opens split', async t =
     document.body.innerHTML = ${JSON.stringify(FIXTURE)} + \`
       <button id="start-project-chat" type="button"
         aria-label="Start new chat in Test"><span>New task</span></button>
+      <nav aria-label="Home">
+        <button id="home-thread" type="button" aria-label="Existing thread"
+          style="display:block;width:180px;height:32px">Existing thread</button>
+      </nav>
       <div id="thread-composer" contenteditable="true" role="textbox"
-        aria-label="Do anything"
+        aria-label="Work with Codex"
         style="display:block;width:600px;height:40px"></div>
     \`;
     globalThis.__autoSplitEvents = [];
@@ -312,14 +316,22 @@ test('project new task waits until a thread exists, then opens split', async t =
       });
       event.preventDefault();
       if (!globalThis.__threadReady) return;
-      if (document.querySelector('[role="tab"][aria-label^="Side chat"]')) {
-        return;
-      }
       const tab = document.createElement('button');
       tab.type = 'button';
       tab.setAttribute('role', 'tab');
-      tab.setAttribute('aria-label', 'Side chat');
-      tab.textContent = 'Side chat';
+      tab.setAttribute(
+        'aria-controls',
+        'side-chat-panel-' + (document.querySelectorAll(
+          '[role="tab"][aria-label^="Side chat"]'
+        ).length + 1),
+      );
+      tab.setAttribute(
+        'aria-label',
+        'Side chat ' + (document.querySelectorAll(
+          '[role="tab"][aria-label^="Side chat"]'
+        ).length + 1),
+      );
+      tab.textContent = tab.getAttribute('aria-label');
       tab.style.cssText = 'display:block;width:160px;height:30px';
       document.body.append(tab);
     }, true);
@@ -339,6 +351,42 @@ test('project new task waits until a thread exists, then opens split', async t =
   assert.equal(beforeThread.split.pending, true);
 
   await cdp.evaluate(`(() => {
+    document.title = 'New task';
+    document.querySelector('#thread-composer')
+      .setAttribute('aria-label', 'Do anything');
+    return true;
+  })()`);
+  await wait(350);
+
+  const homeThread = JSON.parse(await cdp.evaluate(`(() => {
+    const button = document.querySelector('#home-thread');
+    const rect = button.getBoundingClientRect();
+    return JSON.stringify({
+      x: rect.x + rect.width / 2,
+      y: rect.y + rect.height / 2,
+    });
+  })()`));
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed',
+    x: homeThread.x,
+    y: homeThread.y,
+    button: 'left',
+    clickCount: 1,
+  });
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased',
+    x: homeThread.x,
+    y: homeThread.y,
+    button: 'left',
+    clickCount: 1,
+  });
+  await wait(350);
+  const afterNavigationClick = JSON.parse(await cdp.evaluate(`JSON.stringify(
+    globalThis.__codexPlusSkill.status().newTaskSplit
+  )`));
+  assert.equal(afterNavigationClick.pending, true);
+
+  await cdp.evaluate(`(() => {
     globalThis.__threadReady = true;
     document.querySelector('#thread-composer')
       .setAttribute('aria-label', 'Work with Codex');
@@ -356,4 +404,36 @@ test('project new task waits until a thread exists, then opens split', async t =
   assert.equal(afterThread.tabs, 1);
   assert.equal(afterThread.split.pending, false);
   assert.equal(afterThread.split.lastResult, 'opened');
+
+  await cdp.evaluate(
+    `document.querySelector('#start-project-chat').click()`,
+  );
+  await wait(300);
+  await cdp.evaluate(`(() => {
+    document.title = 'Second task';
+    document.querySelector('#thread-composer')
+      .setAttribute('aria-label', 'Do anything');
+    return true;
+  })()`);
+  await wait(350);
+  await cdp.evaluate(`(() => {
+    globalThis.__threadReady = true;
+    document.querySelector('#thread-composer')
+      .setAttribute('aria-label', 'Work with Codex');
+    return true;
+  })()`);
+  await wait(1_600);
+
+  const withExistingChat = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    events: globalThis.__autoSplitEvents,
+    tabs: [...document.querySelectorAll(
+      '[role="tab"][aria-label^="Side chat"]'
+    )].map(tab => tab.getAttribute('aria-label')),
+    split: globalThis.__codexPlusSkill.status().newTaskSplit,
+  })`));
+  assert.deepEqual(withExistingChat.events, [{ready: true}, {ready: true}]);
+  assert.deepEqual(withExistingChat.tabs, ['Side chat 1', 'Side chat 2']);
+  assert.equal(withExistingChat.split.pending, false);
+  assert.equal(withExistingChat.split.lastResult, 'opened');
+  assert.equal(withExistingChat.split.last.attempts, 1);
 });
