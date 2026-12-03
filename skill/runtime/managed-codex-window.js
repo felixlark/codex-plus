@@ -1,5 +1,5 @@
 ;(() => {
-  const VERSION = 3;
+  const VERSION = 4;
   const STORAGE_KEY = "smart-shadow.managed-codex-window.v1";
   const DEFAULTS = Object.freeze({
     alwaysVisible: true,
@@ -51,6 +51,18 @@
   let panelOpen = false;
   let persistenceState = "已保存";
   let persistenceError = "";
+  let hookState = {
+    enabled: null,
+    mode: null,
+    phase: "unknown",
+    error: "",
+    busy: false,
+  };
+  let hookRequestSequence = 0;
+  let appServerRequestSequence = 0;
+  let localHomeDirectoryPromise = null;
+  const appServerPending = new Map();
+  let appServerMessageListener = null;
   let originalDateTimeFormat = null;
   let originalFormatterDescriptor = null;
   let formatterInstalled = false;
@@ -148,6 +160,23 @@
     }
     .switch[aria-checked="true"] { background: AccentColor; }
     .switch[aria-checked="true"] span { transform: translateX(18px); }
+    .switch:disabled { opacity: .45; cursor: default; }
+    .hook {
+      display: grid; gap: 6px; margin-top: 2px; padding-top: 9px;
+      border-top: 1px solid color-mix(in srgb, var(--color-border-default, GrayText) 18%, transparent);
+    }
+    .hook-status {
+      min-height: 22px; display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; padding: 0 10px; color: var(--color-text-secondary, GrayText);
+      font-size: 11.5px;
+    }
+    .hook-status.error { color: var(--color-danger, #d35b5b); }
+    .link {
+      border: 0; border-radius: 6px; padding: 2px 5px; background: transparent;
+      color: AccentColor; font: inherit; cursor: pointer;
+    }
+    .link:hover { background: color-mix(in srgb, currentColor 9%, transparent); }
+    .link:disabled { opacity: .45; cursor: default; }
     .foot {
       display: flex; align-items: center; justify-content: space-between;
       gap: 12px; margin-top: 13px; padding-top: 11px;
@@ -190,6 +219,315 @@
     settings = { ...settings, [key]: value };
     persist();
     apply();
+  }
+
+  function isMissingFile(error) {
+    const message = error instanceof Error
+      ? error.message
+      : String(error ?? "");
+    return /No such file or directory|os error 2|not found/iu.test(message);
+  }
+
+  function localHomeDirectory() {
+    if (localHomeDirectoryPromise) return localHomeDirectoryPromise;
+    localHomeDirectoryPromise = appServerRequest("config/read", {
+      includeLayers: true,
+    }).then(result => {
+      const userLayer = result?.layers?.find(layer =>
+        layer?.name?.type === "user"
+        && typeof layer.name.file === "string"
+      );
+      const match = /^(\/(?:Users|home)\/[^/]+)\/\.codex\/config\.toml$/u.exec(
+        userLayer?.name?.file ?? ""
+      );
+      return match ? match[1] : null;
+    }).catch(error => {
+      localHomeDirectoryPromise = null;
+      throw error;
+    });
+    return localHomeDirectoryPromise;
+  }
+
+  async function hookDisabledPath() {
+    const home = await localHomeDirectory();
+    return home
+      ? `${home}/Library/Application Support/codex-turn-close-hook/disabled`
+      : null;
+  }
+
+  function ensureAppServerListener() {
+    if (appServerMessageListener) return;
+    appServerMessageListener = event => {
+      const data = event.data;
+      if (data?.type !== "mcp-response" || !data.message?.id) return;
+      const pending = appServerPending.get(data.message.id);
+      if (!pending) return;
+      appServerPending.delete(data.message.id);
+      clearTimeout(pending.timer);
+      if (data.message.error) {
+        pending.reject(new Error(
+          data.message.error.message || "Codex 页面接口失败"
+        ));
+      } else {
+        pending.resolve(data.message.result ?? {});
+      }
+    };
+    window.addEventListener("message", appServerMessageListener);
+  }
+
+  function appServerRequest(method, params) {
+    const bridge = globalThis.electronBridge;
+    if (typeof bridge?.sendMessageFromView !== "function") {
+      return Promise.reject(new Error("Codex 页面接口不可用"));
+    }
+    ensureAppServerListener();
+    const id = `codex-plus-${method.replaceAll("/", "-")}-${Date.now()}-${++appServerRequestSequence}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        appServerPending.delete(id);
+        reject(new Error("Codex 页面接口超时"));
+      }, 8_000);
+      appServerPending.set(id, {resolve, reject, timer});
+      Promise.resolve(bridge.sendMessageFromView({
+        type: "mcp-request",
+        hostId: "local",
+        request: {id, method, params},
+      })).catch(error => {
+        clearTimeout(timer);
+        appServerPending.delete(id);
+        reject(error);
+      });
+    });
+  }
+
+  async function readHookEnabled() {
+    const path = await hookDisabledPath();
+    if (!path) throw new Error("无法确定本机用户目录");
+    try {
+      await appServerRequest("fs/readFile", {path});
+      return false;
+    } catch (error) {
+      if (isMissingFile(error)) return true;
+      throw error;
+    }
+  }
+
+  async function writeHookEnabled(enabled) {
+    const path = await hookDisabledPath();
+    if (!path) throw new Error("无法确定本机用户目录");
+    if (enabled) {
+      try {
+        await appServerRequest("fs/remove", {path});
+      } catch (error) {
+        if (!isMissingFile(error)) throw error;
+      }
+      return;
+    }
+    await appServerRequest("fs/writeFile", {
+      path,
+      dataBase64: btoa(new Date().toISOString()),
+    });
+  }
+
+  function hostBridge() {
+    if (typeof globalThis.electronBridge?.sendMessageFromView !== "function") {
+      return null;
+    }
+    return {
+      hookStatus: async () => ({
+        enabled: await readHookEnabled(),
+        mode: "closeout",
+      }),
+      setHookEnabled: async enabled => {
+        await writeHookEnabled(enabled);
+        return {enabled, mode: "closeout"};
+      },
+    };
+  }
+
+  function hookStatusText() {
+    if (hookState.phase === "loading") return "正在读取…";
+    if (hookState.phase === "saving") {
+      if (hookState.enabled === true) return "正在关闭…";
+      return "正在开启…";
+    }
+    if (hookState.phase === "unavailable") return "Codex 页面接口不可用";
+    if (hookState.phase === "error") {
+      return hookState.error || "读取或切换失败";
+    }
+    if (hookState.phase === "ready") {
+      return hookState.enabled ? "已开启" : "已关闭";
+    }
+    return "未读取";
+  }
+
+  function hookSwitchDisabled() {
+    return hookState.busy
+      || hookState.phase === "loading"
+      || hookState.phase === "saving"
+      || hookState.phase === "unavailable"
+      || hookState.enabled === null;
+  }
+
+  function hookErrorMessage(error, fallback) {
+    const message = error instanceof Error
+      ? error.message
+      : String(error ?? "");
+    return message.trim() ? `${fallback}：${message.trim()}` : fallback;
+  }
+
+  async function withTimeout(promise, milliseconds, message) {
+    let timer = null;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(message)), milliseconds);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
+  async function refreshHookStatus() {
+    if (hookState.busy) return;
+    const sequence = ++hookRequestSequence;
+    const bridge = hostBridge();
+    if (!bridge) {
+      hookState = {
+        ...hookState,
+        enabled: null,
+        mode: null,
+        phase: "unavailable",
+        error: "",
+        busy: false,
+      };
+      renderPanel();
+      return;
+    }
+    hookState = { ...hookState, phase: "loading", error: "", busy: false };
+    renderPanel();
+    try {
+      const value = await withTimeout(
+        bridge.hookStatus(),
+        8_000,
+        "读取收尾检查状态超时"
+      );
+      if (sequence !== hookRequestSequence) return;
+      if (!value || typeof value.enabled !== "boolean") {
+        hookState = {
+          ...hookState,
+          enabled: null,
+          mode: null,
+          phase: "error",
+          error: "宿主返回的收尾检查状态无效",
+          busy: false,
+        };
+      } else {
+        hookState = {
+          ...hookState,
+          enabled: value.enabled,
+          mode: typeof value.mode === "string" ? value.mode : null,
+          phase: "ready",
+          error: "",
+          busy: false,
+        };
+      }
+    } catch (error) {
+      if (sequence !== hookRequestSequence) return;
+      hookState = {
+        ...hookState,
+        enabled: null,
+        mode: null,
+        phase: "error",
+        error: hookErrorMessage(error, "读取收尾检查状态失败"),
+        busy: false,
+      };
+    }
+    renderPanel();
+  }
+
+  async function setHookEnabled(enabled) {
+    if (hookState.busy || typeof enabled !== "boolean") return;
+    const bridge = hostBridge();
+    if (!bridge) {
+      hookState = {
+        ...hookState,
+        enabled: null,
+        mode: null,
+        phase: "unavailable",
+        error: "",
+        busy: false,
+      };
+      renderPanel();
+      return;
+    }
+    const sequence = ++hookRequestSequence;
+    hookState = { ...hookState, phase: "saving", error: "", busy: true };
+    renderPanel();
+    try {
+      const written = await withTimeout(
+        bridge.setHookEnabled(enabled),
+        8_000,
+        "切换收尾检查超时"
+      );
+      if (sequence !== hookRequestSequence) return;
+      if (!written || typeof written.enabled !== "boolean") {
+        throw new Error("宿主返回的写入结果无效");
+      }
+      const actual = await withTimeout(
+        bridge.hookStatus(),
+        8_000,
+        "切换后读取收尾检查状态超时"
+      );
+      if (sequence !== hookRequestSequence) return;
+      if (!actual || typeof actual.enabled !== "boolean") {
+        throw new Error("切换后读回的状态无效");
+      }
+      if (actual.enabled !== enabled) {
+        hookState = {
+          ...hookState,
+          enabled: actual.enabled,
+          mode: typeof actual.mode === "string" ? actual.mode : null,
+          phase: "error",
+          error: `写入后读回不一致：期望${enabled ? "开启" : "关闭"}，实际${actual.enabled ? "开启" : "关闭"}`,
+          busy: false,
+        };
+        renderPanel();
+        return;
+      }
+      hookState = {
+        ...hookState,
+        enabled: actual.enabled,
+        mode: typeof actual.mode === "string" ? actual.mode : null,
+        phase: "ready",
+        error: "",
+        busy: false,
+      };
+    } catch (error) {
+      if (sequence !== hookRequestSequence) return;
+      let actual = null;
+      try {
+        actual = await withTimeout(
+          bridge.hookStatus(),
+          8_000,
+          "切换后读取收尾检查状态超时"
+        );
+      } catch {}
+      if (sequence !== hookRequestSequence) return;
+      hookState = {
+        ...hookState,
+        enabled: actual && typeof actual.enabled === "boolean"
+          ? actual.enabled
+          : null,
+        mode: actual && typeof actual.mode === "string" ? actual.mode : null,
+        phase: "error",
+        error: hookErrorMessage(error, "切换收尾检查失败"),
+        busy: false,
+      };
+    }
+    renderPanel();
   }
 
   const MONTHS = Object.freeze({
@@ -506,6 +844,12 @@
         const key = target.getAttribute("data-setting");
         setSetting(key, !settings[key]);
       }
+      if (event.target.closest?.("[data-hook-toggle]")) {
+        void setHookEnabled(!(hookState.enabled === true));
+      }
+      if (event.target.closest?.("[data-hook-refresh]")) {
+        void refreshHookStatus();
+      }
       if (event.target.closest?.("[data-close]")) closePanel();
     });
     panelKeyListener = event => {
@@ -542,6 +886,19 @@
         ${row("use24Hour", "24 小时制", "统一显示为 24 小时格式")}
         ${row("commandTSplit", "Command+T 分屏", "已有 Side chat 时聚焦原分屏，不重复叠加")}
         ${row("roleSort", "主管优先排序", "同一项目中主管任务排在专员任务前")}
+        <div class="hook">
+          <div class="row">
+            <div class="copy">
+              <div class="label">收尾检查</div>
+              <div class="hint">与 Smart Shadow 主窗口的「完成回合后的 Hook」共用同一状态</div>
+            </div>
+            <button class="switch" role="switch" aria-checked="${hookState.enabled === true}" aria-label="收尾检查" data-hook-toggle ${hookSwitchDisabled() ? "disabled" : ""}><span></span></button>
+          </div>
+          <div class="hook-status ${hookState.phase === "error" || hookState.phase === "unavailable" ? "error" : ""}">
+            <span>${escapeHTML(hookStatusText())}</span>
+            <button class="link" type="button" data-hook-refresh ${hookState.busy || hookState.phase === "loading" || hookState.phase === "saving" ? "disabled" : ""}>刷新</button>
+          </div>
+        </div>
       </div>
       <div class="foot">
         <span class="status ${persistenceState === "已保存" ? "" : "error"}">${escapeHTML(
@@ -556,6 +913,7 @@
     panelOpen = true;
     ensurePanel();
     renderPanel();
+    void refreshHookStatus();
   }
 
   function closePanel() {
@@ -640,6 +998,14 @@
         version: VERSION,
         panelOpen,
         settings: { ...settings },
+        hook: {
+          available: Boolean(hostBridge()),
+          enabled: hookState.enabled,
+          mode: hookState.mode,
+          phase: hookState.phase,
+          error: hookState.error,
+          busy: hookState.busy,
+        },
         persistence: persistenceState,
         persistenceError,
         entryVisible: visible(button),
@@ -650,6 +1016,15 @@
     dispose() {
       if (disposed) return;
       disposed = true;
+      hookRequestSequence += 1;
+      if (appServerMessageListener) {
+        window.removeEventListener("message", appServerMessageListener);
+        appServerMessageListener = null;
+      }
+      for (const pending of appServerPending.values()) {
+        clearTimeout(pending.timer);
+      }
+      appServerPending.clear();
       observer?.disconnect();
       observer = null;
       shortcutKeyListener && document.removeEventListener("keydown", shortcutKeyListener, true);
