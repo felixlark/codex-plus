@@ -9,7 +9,7 @@ Codex Plus 是 Smart Shadow 受管 Codex 的页面增强源码与可安装 Skill
 - 测试：`./scripts/test`
 - 安装位置：`~/.agents/skills/codex-plus`
 
-Smart Shadow App 只负责唯一受管 Codex 宿主、CDP 注入和标题栏“重载 Codex Plus”。日期时间、`Command+T` 分屏、设置面板、Projects 区待决/未读优先排序、项目新任务自动分屏、贪吃蛇等页面功能在本仓迭代，更新 Skill 后不需要重装 App。
+Smart Shadow App 只负责唯一受管 Codex 宿主、CDP 注入和标题栏“重载 Codex Plus”。日期时间、`Command+T` 分屏、设置面板、主管/专员 GitHub Issue 导航、Projects 区待决/未读优先排序、项目新任务自动分屏、贪吃蛇等页面功能在本仓迭代，更新 Skill 后不需要重装 App。
 
 `install-skill` 安装后会自动点击“重载 Codex Plus”，并等到 Smart Shadow 返回 `Codex Plus <版本> 已重载`。Smart Shadow 未运行、受管 Codex 页面未就绪或重载失败时，命令会报错，不能把仅安装成功当作已经生效。
 

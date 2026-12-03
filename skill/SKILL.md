@@ -47,7 +47,8 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 - 复用受管 Codex 左下角已有的 `Smart Shadow 设置` 按钮，不再额外显示第二个增强按钮。
 - 在现有设置面板中提供消息时间常显、日期、24 小时制和 `Command+T` 分屏，以及主管优先排序。
 - Projects 区默认项目组优先显示待决或未读项目；同等情况按最近更新时间排序，并保留 Pinned、Departments 和自定义分区。重排后会清空原生 `Next/Previous Sidebar Item` 的旧行缓存，菜单和快捷键继续按当前可见顺序导航。
-- 打开十部门的 `主管｜<部门>` 任务时，右侧自动打开该部门 GitHub Issue 列表；已有同一列表 Tab 时直接切回，不重复新建。
+- 打开部门主管任务时，右侧自动展开该部门 GitHub Issue 列表；打开项目主管任务时，按当前任务工作区对应的项目仓库打开 Issue 列表。已有同一目标 Tab 时直接切回，不重复新建。
+- 打开已由 Smart Shadow 核实绑定的专员任务时，按线程绑定打开唯一主 Issue 详情；标题中的编号、未注册绑定、绑定标题不一致或同号跨仓都不会被猜成目标。该能力需要宿主注入 `__smartShadowHostBridge.issueBindingForThread(threadId)`；桥缺失时保持原行为。
 - 在 Projects 下方显示“贪吃蛇”入口。
 - 点击项目行里的“新建任务 / 新聊天”后，等 Codex 真正建立任务，再自动触发 `Command+T` 分屏。
 
