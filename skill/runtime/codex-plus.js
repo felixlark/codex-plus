@@ -21,10 +21,14 @@
   let newTaskSplit = null;
   let newTaskSplitTimer = null;
   let lastNewTaskSplit = null;
-  let managerIssueTask = null;
+  let issueNavigationTask = null;
+  let issueNavigationState = null;
+  let issueNavigationTitle = null;
+  let issueNavigationGeneration = 0;
+  let sidebarBootstrapPromise = null;
   let lastRoute = new URL(location.href).searchParams.get("initialRoute") ?? "/";
 
-  const managerIssueRepositories = new Map([
+  const departmentIssueRepositories = new Map([
     ["办公室", "smart-shadow/Cabinet"],
     ["人事部", "smart-shadow/Networking"],
     ["财务部", "smart-shadow/Finance"],
@@ -463,31 +467,334 @@
       computed.visibility !== "hidden";
   }
 
-  function managerIssueRepository(title = document.title) {
-    const match = title.trim().match(/^主管｜(.+)$/u);
-    return match ? managerIssueRepositories.get(match[1].trim()) ?? null : null;
-  }
-
   function normalizedBrowserURL(value) {
     try {
       const url = new URL(value);
-      return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+      return `${url.origin}${url.pathname.replace(/\/+$/u, "")}`;
     } catch {
       return "";
     }
   }
 
-  function managerIssueTab(repositoryPath) {
-    const targetURL = normalizedBrowserURL(
-      `https://github.com/${repositoryPath}/issues`
+  function normalizedPath(value) {
+    return typeof value === "string"
+      ? value.trim().replace(/\\/g, "/").replace(/\/+$/u, "")
+      : "";
+  }
+
+  function threadID(value) {
+    const match =
+      /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu
+        .exec(typeof value === "string" ? value.trim() : "");
+    return match?.[1].toLowerCase() ?? "";
+  }
+
+  function currentTaskRows(title) {
+    const rows = [...document.querySelectorAll(
+      "[data-app-action-sidebar-thread-row]"
+    )].filter(row => {
+      const rowTitle =
+        row.getAttribute("data-app-action-sidebar-thread-title") ??
+        row.getAttribute("aria-label") ??
+        "";
+      return rowTitle.trim() === title;
+    });
+    const selected = rows.filter(row =>
+      row.getAttribute("data-app-action-sidebar-thread-selected") === "true" ||
+      row.getAttribute("data-app-action-sidebar-thread-active") === "true"
     );
+    return selected.length ? selected : rows;
+  }
+
+  function threadIDFromRow(row) {
+    return threadID(row.getAttribute("data-app-action-sidebar-thread-id"));
+  }
+
+  function uniqueThreadIDs(rows) {
+    return [...new Set(rows.map(threadIDFromRow).filter(Boolean))];
+  }
+
+  function reactGroup(header) {
+    const key = header && Object.keys(header).find(
+      name => name.startsWith("__reactFiber$")
+    );
+    let fiber = key ? header[key] : null;
+    for (let depth = 0; fiber && depth < 40; depth += 1, fiber = fiber.return) {
+      const group = fiber.memoizedProps?.group;
+      if (group && Array.isArray(group.threadKeys)) return group;
+    }
+    return null;
+  }
+
+  function sidebarProjectGroups(rows = []) {
+    const groups = new Map();
+    const add = group => {
+      if (group?.projectId) groups.set(group.projectId, group);
+    };
+    for (const row of rows) {
+      const container = row.closest?.(
+        "[data-sidebar-project-container-id]"
+      );
+      add(reactGroup(container?.querySelector?.(
+        "[data-app-action-sidebar-project-label]" +
+        "[data-app-action-sidebar-project-row]"
+      )));
+    }
+    for (const header of document.querySelectorAll(
+      "[data-app-action-sidebar-project-label]" +
+      "[data-app-action-sidebar-project-row]"
+    )) {
+      add(reactGroup(header));
+    }
+    return [...groups.values()];
+  }
+
+  function projectRepositories(group) {
+    const repositories = [];
+    for (const candidate of group?.gitRepos ?? []) {
+      const owner = candidate?.ownerRepo?.owner?.trim?.() ?? "";
+      const name = candidate?.ownerRepo?.repoName?.trim?.() ?? "";
+      const root = normalizedPath(candidate?.root);
+      const nested = normalizedPath(candidate?.repoPath);
+      if (
+        !/^[A-Za-z0-9-]+$/u.test(owner) ||
+        !/^[A-Za-z0-9_.-]+$/u.test(name) ||
+        [".", ".."].includes(name) ||
+        !root
+      ) {
+        continue;
+      }
+      repositories.push({
+        repositoryPath: `${owner}/${name}`,
+        root: nested ? `${root}/${nested}`.replace(/\/+/gu, "/") : root,
+      });
+    }
+    return repositories;
+  }
+
+  function repositoryForPath(repositories, cwd) {
+    const path = normalizedPath(cwd);
+    if (!path) return null;
+    const matches = repositories
+      .filter(repository =>
+        path === repository.root ||
+        path.startsWith(`${repository.root}/`)
+      )
+      .sort((left, right) => right.root.length - left.root.length);
+    if (matches.length === 0) return null;
+    const longest = matches[0].root.length;
+    const closest = matches.filter(repository => repository.root.length === longest);
+    const paths = new Set(closest.map(repository => repository.repositoryPath));
+    return paths.size === 1 ? closest[0] : null;
+  }
+
+  async function sidebarBootstrap() {
+    if (!sidebarBootstrapPromise) {
+      sidebarBootstrapPromise = Promise.resolve()
+        .then(() => globalThis.electronBridge?.getInitialSidebarBootstrap?.())
+        .catch(() => null);
+    }
+    return sidebarBootstrapPromise;
+  }
+
+  async function currentTaskIdentity(title) {
+    const rows = currentTaskRows(title);
+    const selectedIDs = uniqueThreadIDs(rows);
+    if (selectedIDs.length > 1) {
+      return {
+        threadId: null,
+        reason: "thread-binding-ambiguous",
+        rows,
+      };
+    }
+    if (selectedIDs.length === 1) {
+      const bootstrap = await sidebarBootstrap();
+      const entry = bootstrap?.catalogEntries?.find(
+        candidate => threadID(candidate.threadId) === selectedIDs[0]
+      );
+      return {
+        threadId: selectedIDs[0],
+        cwd: typeof entry?.cwd === "string" ? entry.cwd : "",
+        rows,
+      };
+    }
+
+    const bootstrap = await sidebarBootstrap();
+    const entries = (bootstrap?.catalogEntries ?? []).filter(
+      entry => typeof entry?.displayTitle === "string" &&
+        entry.displayTitle.trim() === title &&
+        threadID(entry.threadId)
+    );
+    const ids = [...new Set(entries.map(entry => threadID(entry.threadId)))];
+    if (ids.length !== 1) {
+      return {
+        threadId: null,
+        reason: ids.length
+          ? "thread-binding-ambiguous"
+          : "thread-binding-unavailable",
+        rows,
+      };
+    }
+    return {
+      threadId: ids[0],
+      cwd: typeof entries[0]?.cwd === "string" ? entries[0].cwd : "",
+      rows,
+    };
+  }
+
+  function projectIssueRepository(identity) {
+    const repositories = sidebarProjectGroups(identity.rows)
+      .flatMap(projectRepositories);
+    const byPath = repositoryForPath(repositories, identity.cwd);
+    if (byPath) {
+      return {
+        repositoryPath: byPath.repositoryPath,
+        source: "project-cwd",
+      };
+    }
+    const paths = new Set(
+      repositories.map(repository => repository.repositoryPath)
+    );
+    if (paths.size === 1) {
+      return {
+        repositoryPath: repositories[0].repositoryPath,
+        source: "project",
+      };
+    }
+    return null;
+  }
+
+  function issueURL(value) {
+    if (typeof value !== "string") return null;
+    const match =
+      /^https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+)\/issues\/([1-9][0-9]*)$/u
+        .exec(value.trim());
+    if (!match || [".", ".."].includes(match[2])) return null;
+    return {
+      url: match[0],
+      repositoryPath: `${match[1]}/${match[2]}`,
+      issueNumber: Number(match[3]),
+    };
+  }
+
+  async function issueBindingForThread(threadId, title) {
+    const bridge = globalThis.__smartShadowHostBridge;
+    if (typeof bridge?.issueBindingForThread !== "function") {
+      return {target: null, reason: "host-bridge-unavailable"};
+    }
+    let binding;
+    try {
+      binding = await bridge.issueBindingForThread(threadId);
+    } catch {
+      return {target: null, reason: "host-bridge-failed"};
+    }
+    if (!binding || typeof binding !== "object") {
+      return {target: null, reason: "issue-binding-absent"};
+    }
+    if (binding.title !== title) {
+      return {target: null, reason: "issue-binding-title-mismatch"};
+    }
+    const target = issueURL(binding.issue);
+    return target
+      ? {target, reason: null}
+      : {target: null, reason: "issue-binding-invalid"};
+  }
+
+  function listIssueTarget(role, source, subject, repositoryPath) {
+    const url = `https://github.com/${repositoryPath}/issues`;
+    return {
+      role,
+      kind: "issues",
+      source,
+      subject,
+      repositoryPath,
+      issueNumber: null,
+      targetURL: url,
+      url,
+      tabLabel: `Issues · ${repositoryPath}`,
+    };
+  }
+
+  async function resolveIssueNavigation(title) {
+    const specialist = title.match(/^专员 #([1-9][0-9]*)｜(.+)$/u);
+    if (specialist) {
+      const identity = await currentTaskIdentity(title);
+      if (!identity.threadId) {
+        return {target: null, reason: identity.reason};
+      }
+      const binding = await issueBindingForThread(identity.threadId, title);
+      if (!binding.target) return binding;
+      if (binding.target.issueNumber !== Number(specialist[1])) {
+        return {target: null, reason: "issue-binding-number-mismatch"};
+      }
+      return {
+        target: {
+          role: "specialist",
+          kind: "issue",
+          source: "title-binding",
+          subject: `#${specialist[1]}`,
+          repositoryPath: binding.target.repositoryPath,
+          issueNumber: binding.target.issueNumber,
+          targetURL: binding.target.url,
+          url: binding.target.url,
+          tabLabel: null,
+        },
+        reason: null,
+      };
+    }
+
+    const manager = title.match(/^主管｜(.+)$/u);
+    if (!manager) return {target: null, reason: "ordinary-task"};
+    const departmentRepository = departmentIssueRepositories.get(
+      manager[1].trim()
+    );
+    if (departmentRepository) {
+      return {
+        target: listIssueTarget(
+          "manager",
+          "department",
+          manager[1].trim(),
+          departmentRepository
+        ),
+        reason: null,
+      };
+    }
+
+    const identity = await currentTaskIdentity(title);
+    if (!identity.threadId) {
+      return {target: null, reason: identity.reason};
+    }
+    const repository = projectIssueRepository(identity);
+    if (!repository) {
+      return {target: null, reason: "project-repository-unavailable"};
+    }
+    return {
+      target: listIssueTarget(
+        "manager",
+        repository.source,
+        manager[1].trim(),
+        repository.repositoryPath
+      ),
+      reason: null,
+    };
+  }
+
+  function showBrowserTabs() {
+    [...document.querySelectorAll("button")]
+      .find(button =>
+        button.getAttribute("aria-label") === "Show tabs"
+      )
+      ?.click();
+  }
+
+  function issueTab(task) {
+    const targetURL = normalizedBrowserURL(task.targetURL);
     const tabs = [...document.querySelectorAll('[role="tab"]')];
     const webviews = [
       ...document.querySelectorAll(
         "webview[data-browser-sidebar-browser-tab-id]"
       ),
     ];
-    const issueLabel = `Issues · ${repositoryPath}`;
 
     for (const tab of tabs) {
       const shell = tab.closest("[data-tab-id]");
@@ -505,7 +812,10 @@
       } catch {}
       if (
         normalizedBrowserURL(currentURL) === targetURL ||
-        tab.getAttribute("aria-label")?.trim() === issueLabel
+        (
+          task.kind === "issues" &&
+          tab.getAttribute("aria-label")?.trim() === task.tabLabel
+        )
       ) {
         return tab;
       }
@@ -513,12 +823,8 @@
     return null;
   }
 
-  function activateManagerIssueTab(tab) {
-    const showTabs = [...document.querySelectorAll("button")]
-      .find(button =>
-        button.getAttribute("aria-label") === "Show tabs"
-      );
-    showTabs?.click();
+  function activateIssueTab(tab) {
+    showBrowserTabs();
     tab.scrollIntoView?.({block: "nearest", inline: "nearest"});
     if (tab.getAttribute("aria-selected") !== "true") tab.click();
   }
@@ -533,25 +839,29 @@
     return null;
   }
 
-  async function ensureManagerIssueTab(task) {
+  async function ensureIssueTab(task) {
+    showBrowserTabs();
     const tabsReady = await waitForCondition(
-      () => document.querySelector(
-        '[role="tab"],[data-app-shell-tab-row="true"],' +
-        'button[aria-label="New tab"]'
-      ),
+      () => {
+        showBrowserTabs();
+        return document.querySelector(
+          '[role="tab"],[data-app-shell-tab-row="true"],' +
+          'button[aria-label="New tab"]'
+        );
+      },
       5_000
     );
-    if (disposed || managerIssueTask !== task) return;
+    if (disposed || issueNavigationTask !== task) return;
     if (!tabsReady) {
       task.phase = "failed";
       task.lastResult = "tabs-not-ready";
       return;
     }
 
-    const existing = managerIssueTab(task.repositoryPath);
+    const existing = issueTab(task);
     if (existing) {
       const selected = existing.getAttribute("aria-selected") === "true";
-      activateManagerIssueTab(existing);
+      activateIssueTab(existing);
       task.phase = selected ? "selected" : "switched";
       task.lastResult = task.phase;
       task.tabLabel = existing.getAttribute("aria-label");
@@ -568,41 +878,58 @@
     link.remove();
 
     const opened = await waitForCondition(
-      () => managerIssueTab(task.repositoryPath),
+      () => issueTab(task),
       5_000
     );
-    if (disposed || managerIssueTask !== task) return;
+    if (disposed || issueNavigationTask !== task) return;
     if (!opened) {
       task.phase = "failed";
       task.lastResult = "tab-not-found";
       return;
     }
-    activateManagerIssueTab(opened);
+    activateIssueTab(opened);
     task.phase = "opened";
     task.lastResult = "opened";
     task.tabLabel = opened.getAttribute("aria-label");
   }
 
-  function checkManagerIssueTask() {
+  async function checkIssueNavigation() {
     const title = document.title.trim();
-    const repositoryPath = managerIssueRepository(title);
-    if (!repositoryPath) {
-      managerIssueTask = null;
+    if (issueNavigationTitle === title) return;
+    issueNavigationTitle = title;
+    const generation = ++issueNavigationGeneration;
+    issueNavigationTask = null;
+    issueNavigationState = {
+      taskTitle: title,
+      phase: "resolving",
+      lastResult: null,
+    };
+    const resolution = await resolveIssueNavigation(title);
+    if (
+      disposed ||
+      generation !== issueNavigationGeneration ||
+      document.title.trim() !== title
+    ) {
       return;
     }
-    if (managerIssueTask?.taskTitle === title) return;
-
+    if (!resolution.target) {
+      issueNavigationTask = null;
+      issueNavigationState = {
+        taskTitle: title,
+        phase: "unmatched",
+        lastResult: resolution.reason,
+      };
+      return;
+    }
     const task = {
+      ...resolution.target,
       taskTitle: title,
-      department: title.slice(title.indexOf("｜") + 1).trim(),
-      repositoryPath,
-      url: `https://github.com/${repositoryPath}/issues`,
       phase: "pending",
       lastResult: null,
-      tabLabel: null,
     };
-    managerIssueTask = task;
-    void ensureManagerIssueTab(task);
+    issueNavigationTask = task;
+    issueNavigationState = task;
+    void ensureIssueTab(task);
   }
 
   function sideChatTabs() {
@@ -812,7 +1139,7 @@
   function mount() {
     queued = false;
     if (disposed) return;
-    checkManagerIssueTask();
+    void checkIssueNavigation();
     const rails = [
       ...document.querySelectorAll('nav[data-app-navigation-rail="true"]')
     ];
@@ -948,7 +1275,11 @@
     clearTimeout(newTaskSplitTimer);
     newTaskSplitTimer = null;
     newTaskSplit = null;
-    managerIssueTask = null;
+    issueNavigationTask = null;
+    issueNavigationState = null;
+    issueNavigationTitle = null;
+    issueNavigationGeneration += 1;
+    sidebarBootstrapPromise = null;
     globalThis.__codexPlusProjectOrder?.dispose?.();
     style.remove();
     notice?.remove();
@@ -998,13 +1329,14 @@
             lastNewTaskSplit?.result ?? null,
           last: lastNewTaskSplit,
         },
-        managerIssueTab: managerIssueTask
+        issueNavigation: issueNavigationTask
           ? {
-            ...managerIssueTask,
-            tabLabel: managerIssueTab(managerIssueTask.repositoryPath)
-              ?.getAttribute("aria-label") ?? managerIssueTask.tabLabel,
+            ...issueNavigationTask,
+            tabLabel: issueTab(issueNavigationTask)?.getAttribute(
+              "aria-label"
+            ) ?? issueNavigationTask.tabLabel,
           }
-          : null,
+          : issueNavigationState,
       };
     },
     dispose,

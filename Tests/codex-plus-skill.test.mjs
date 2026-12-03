@@ -187,6 +187,135 @@ async function launchRuntime(t) {
   return {cdp, url};
 }
 
+async function installIssueNavigationFixture(cdp, {
+  title,
+  threadId = null,
+  project = null,
+  catalogCwd = '',
+  binding = null,
+}) {
+  await cdp.evaluate(`(() => {
+    const project = ${JSON.stringify(project)};
+    const threadId = ${JSON.stringify(threadId)};
+    document.body.innerHTML = ${JSON.stringify(FIXTURE)} + \`
+      <button id="show-tabs" type="button" aria-label="Show tabs">Show tabs</button>
+      <div id="browser-tabs" role="tablist" style="display:none"></div>
+      <div id="browser-pages"></div>
+      <button id="side-chat-tab" type="button" role="tab"
+        aria-label="Side chat" aria-selected="true">Side chat</button>
+      <div id="project-fixture"></div>
+    \`;
+    if (project) {
+      const section = document.createElement('section');
+      section.innerHTML = \`
+        <div id="project-container"
+          data-sidebar-project-container-id="project:\${project.projectId}">
+          <button id="project-header" type="button"
+            data-app-action-sidebar-project-label="\${project.label}"
+            data-app-action-sidebar-project-row
+            aria-label="\${project.label}">\${project.label}</button>
+          <div role="list">
+            <div id="thread-row" data-sidebar-cycle-item
+              data-app-action-sidebar-thread-row
+              data-app-action-sidebar-thread-selected="true"
+              data-app-action-sidebar-thread-id="local:\${threadId}"
+              data-app-action-sidebar-thread-title="${title}"
+              aria-label="${title}">${title}</div>
+          </div>
+        </div>
+      \`;
+      document.querySelector('#project-fixture').append(section);
+      const header = document.querySelector('#project-header');
+      header['__reactFiber$fixture'] = {
+        memoizedProps: {group: project},
+        return: null,
+      };
+    }
+    globalThis.__smartShadowManagedWindow = {open() {}};
+    globalThis.__issueNavigationOpens = [];
+    globalThis.__issueNavigationTabClicks = 0;
+    globalThis.__showTabsClicks = 0;
+    globalThis.__browserTabSequence = 0;
+    globalThis.__activateBrowserTab = tab => {
+      for (const item of document.querySelectorAll(
+        '#browser-tabs [role="tab"], #side-chat-tab'
+      )) {
+        item.setAttribute('aria-selected', 'false');
+      }
+      tab.setAttribute('aria-selected', 'true');
+    };
+    globalThis.__addBrowserTab = (url, label = 'github.com') => {
+      const id = 'browser-tab-' + (++globalThis.__browserTabSequence);
+      const tab = document.createElement('button');
+      tab.type = 'button';
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-label', label);
+      tab.setAttribute('aria-selected', 'false');
+      tab.addEventListener('click', () => {
+        globalThis.__issueNavigationTabClicks++;
+        globalThis.__activateBrowserTab(tab);
+      });
+      const shell = document.createElement('div');
+      shell.dataset.tabId = id;
+      shell.append(tab);
+      document.querySelector('#browser-tabs').append(shell);
+      const webview = document.createElement('webview');
+      webview.setAttribute(
+        'data-browser-sidebar-browser-tab-id',
+        id
+      );
+      webview.getURL = () => url;
+      document.querySelector('#browser-pages').append(webview);
+    };
+    document.querySelector('#show-tabs').addEventListener('click', () => {
+      globalThis.__showTabsClicks++;
+      document.querySelector('#browser-tabs').style.display = 'block';
+    });
+    const nativeAnchorClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function() {
+      if (!this.target) return nativeAnchorClick.call(this);
+      globalThis.__issueNavigationOpens.push({
+        url: this.href,
+        target: this.target,
+        rel: this.rel,
+      });
+      const repository = new URL(this.href).pathname.split('/').filter(Boolean);
+      const label = repository.at(-1) === 'issues'
+        ? 'Issues · ' + repository.slice(0, 2).join('/')
+        : 'Issue #' + repository.at(-1) + ' · ' +
+          repository.slice(0, 2).join('/');
+      globalThis.__addBrowserTab(this.href, label);
+      globalThis.__activateBrowserTab(
+        document.querySelector('#browser-tabs [role="tab"]')
+      );
+    };
+    globalThis.electronBridge = {
+      async getInitialSidebarBootstrap() {
+        return {
+          catalogEntries: threadId && ${JSON.stringify(catalogCwd)}
+            ? [{
+              threadId,
+              displayTitle: ${JSON.stringify(title)},
+              cwd: ${JSON.stringify(catalogCwd)},
+            }]
+            : [],
+          workspaceRootOptions: {labels: {}, roots: []},
+        };
+      },
+    };
+    const binding = ${JSON.stringify(binding)};
+    if (binding) {
+      globalThis.__smartShadowHostBridge = {
+        async issueBindingForThread() {
+          return binding;
+        },
+      };
+    }
+    document.title = ${JSON.stringify(title)};
+    return true;
+  })()`);
+}
+
 test('Codex Plus Skill reuses one settings entry and disposes cleanly', async t => {
   const {cdp} = await launchRuntime(t);
   await cdp.evaluate(`(() => {
@@ -447,84 +576,31 @@ test('project new task waits until a thread exists, then opens split', async t =
   assert.equal(withExistingChat.split.last.attempts, 1);
 });
 
-test('department manager tasks open and reuse their Issue list tab', async t => {
+test('department managers keep one reusable Issue list tab', async t => {
   const {cdp} = await launchRuntime(t);
-  await cdp.evaluate(`(() => {
-    document.body.innerHTML = ${JSON.stringify(FIXTURE)} + \`
-      <div id="browser-tabs" role="tablist"></div>
-      <div id="browser-pages"></div>
-      <button id="side-chat-tab" type="button" role="tab"
-        aria-label="Side chat" aria-selected="true">Side chat</button>
-    \`;
-    globalThis.__smartShadowManagedWindow = {
-      open() {},
-    };
-    globalThis.__managerIssueOpens = [];
-    globalThis.__managerIssueTabClicks = 0;
-    globalThis.__browserTabSequence = 0;
-    globalThis.__activateBrowserTab = tab => {
-      for (const item of document.querySelectorAll(
-        '#browser-tabs [role="tab"], #side-chat-tab'
-      )) {
-        item.setAttribute('aria-selected', 'false');
-      }
-      tab.setAttribute('aria-selected', 'true');
-    };
-    globalThis.__addBrowserTab = (url, label = 'github.com') => {
-      const id = 'browser-tab-' + (++globalThis.__browserTabSequence);
-      const tab = document.createElement('button');
-      tab.type = 'button';
-      tab.setAttribute('role', 'tab');
-      tab.setAttribute('aria-label', label);
-      tab.setAttribute('aria-selected', 'false');
-      tab.addEventListener('click', () => {
-        globalThis.__managerIssueTabClicks++;
-        globalThis.__activateBrowserTab(tab);
-      });
-      const shell = document.createElement('div');
-      shell.dataset.tabId = id;
-      shell.append(tab);
-      document.querySelector('#browser-tabs').append(shell);
-      const webview = document.createElement('webview');
-      webview.setAttribute(
-        'data-browser-sidebar-browser-tab-id',
-        id
-      );
-      webview.getURL = () => url;
-      document.querySelector('#browser-pages').append(webview);
-    };
-    const nativeAnchorClick = HTMLAnchorElement.prototype.click;
-    HTMLAnchorElement.prototype.click = function() {
-      if (!this.target) return nativeAnchorClick.call(this);
-      globalThis.__managerIssueOpens.push({
-        url: this.href,
-        target: this.target,
-        rel: this.rel,
-      });
-      globalThis.__addBrowserTab(this.href);
-      globalThis.__activateBrowserTab(
-        document.querySelector('#browser-tabs [role="tab"]')
-      );
-    };
-    document.title = '主管｜业务部';
-    return true;
-  })()`);
+  await installIssueNavigationFixture(cdp, {
+    title: '主管｜业务部',
+  });
   await cdp.evaluate(RUNTIME);
 
   await waitFor(async () => {
     const status = JSON.parse(await cdp.evaluate(
       'JSON.stringify(globalThis.__codexPlusSkill.status())',
     ));
-    return status.managerIssueTab?.phase === 'opened';
+    return status.issueNavigation?.phase === 'opened';
   });
   const opened = JSON.parse(await cdp.evaluate(`JSON.stringify({
-    status: globalThis.__codexPlusSkill.status().managerIssueTab,
-    opens: globalThis.__managerIssueOpens,
+    status: globalThis.__codexPlusSkill.status().issueNavigation,
+    opens: globalThis.__issueNavigationOpens,
+    showTabsClicks: globalThis.__showTabsClicks,
     selected: document.querySelector(
       '#browser-tabs [role="tab"]'
     ).getAttribute('aria-selected'),
   })`));
-  assert.equal(opened.status.department, '业务部');
+  assert.equal(opened.status.role, 'manager');
+  assert.equal(opened.status.kind, 'issues');
+  assert.equal(opened.status.source, 'department');
+  assert.equal(opened.status.subject, '业务部');
   assert.equal(opened.status.repositoryPath, 'smart-shadow/Business');
   assert.equal(
     opened.status.url,
@@ -535,17 +611,22 @@ test('department manager tasks open and reuse their Issue list tab', async t => 
     target: '_blank',
     rel: 'noopener noreferrer',
   }]);
+  assert.ok(opened.showTabsClicks > 0);
   assert.equal(opened.selected, 'true');
 
   await cdp.evaluate(`(() => {
-    document.title = '主管｜chat-type';
+    document.title = '普通任务';
+    window.dispatchEvent(new Event('popstate'));
     return true;
   })()`);
-  await waitFor(async () => await cdp.evaluate(
-    'globalThis.__codexPlusSkill.status().managerIssueTab === null',
-  ));
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'ordinary-task';
+  });
   assert.equal(
-    JSON.parse(await cdp.evaluate('JSON.stringify(__managerIssueOpens)'))
+    JSON.parse(await cdp.evaluate('JSON.stringify(__issueNavigationOpens)'))
       .length,
     1,
   );
@@ -559,19 +640,20 @@ test('department manager tasks open and reuse their Issue list tab', async t => 
       'aria-selected',
       'false'
     );
-    globalThis.__managerIssueTabClicks = 0;
+    globalThis.__issueNavigationTabClicks = 0;
     document.title = '主管｜业务部';
+    window.dispatchEvent(new Event('popstate'));
     return true;
   })()`);
   await waitFor(async () => {
     const status = JSON.parse(await cdp.evaluate(
       'JSON.stringify(globalThis.__codexPlusSkill.status())',
     ));
-    return status.managerIssueTab?.phase === 'switched';
+    return status.issueNavigation?.phase === 'switched';
   });
   const switched = JSON.parse(await cdp.evaluate(`JSON.stringify({
-    opens: globalThis.__managerIssueOpens.length,
-    clicks: globalThis.__managerIssueTabClicks,
+    opens: globalThis.__issueNavigationOpens.length,
+    clicks: globalThis.__issueNavigationTabClicks,
     selected: document.querySelector(
       '#browser-tabs [role="tab"]'
     ).getAttribute('aria-selected'),
@@ -581,4 +663,296 @@ test('department manager tasks open and reuse their Issue list tab', async t => 
     clicks: 1,
     selected: 'true',
   });
+});
+
+test('project managers resolve the repository from their project workspace', async t => {
+  const {cdp} = await launchRuntime(t);
+  const threadId = '00000000-0000-4000-8000-000000000067';
+  await installIssueNavigationFixture(cdp, {
+    title: '主管｜Codex Plus',
+    threadId,
+    catalogCwd: '/work/codex-plus',
+    project: {
+      projectId: 'project-codex-plus',
+      label: 'codex-plus',
+      path: '/work/codex-plus',
+      rootPaths: ['/work/codex-plus'],
+      threadKeys: [`local:${threadId}`],
+      gitRepos: [{
+        ownerRepo: {owner: 'felixlark', repoName: 'codex-plus'},
+        root: '/work/codex-plus',
+        repoPath: '',
+      }],
+    },
+  });
+  await cdp.evaluate(RUNTIME);
+
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  const opened = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    status: globalThis.__codexPlusSkill.status().issueNavigation,
+    opens: globalThis.__issueNavigationOpens,
+  })`));
+  assert.equal(opened.status.role, 'manager');
+  assert.equal(opened.status.source, 'project-cwd');
+  assert.equal(opened.status.subject, 'Codex Plus');
+  assert.equal(opened.status.repositoryPath, 'felixlark/codex-plus');
+  assert.deepEqual(opened.opens.map(item => item.url), [
+    'https://github.com/felixlark/codex-plus/issues',
+  ]);
+});
+
+test('specialists open only their verified Issue detail and reuse that tab', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜侧栏默认打开主管和专员对应的 GitHub Issue';
+  const threadId = '00000000-0000-4000-8000-000000000167';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    project: {
+      projectId: 'project-codex-plus',
+      label: 'codex-plus',
+      path: '/work/codex-plus',
+      rootPaths: ['/work/codex-plus'],
+      threadKeys: [`local:${threadId}`],
+      gitRepos: [{
+        ownerRepo: {owner: 'felixlark', repoName: 'codex-plus'},
+        root: '/work/codex-plus',
+        repoPath: '',
+      }],
+    },
+    binding: {
+      issue: 'https://github.com/felixlark/codex-plus/issues/67',
+      title,
+    },
+  });
+  await cdp.evaluate(`(() => {
+    globalThis.__addBrowserTab(
+      'https://github.com/example/other/issues/67',
+      'Issue #67 · example/other'
+    );
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  const opened = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    status: globalThis.__codexPlusSkill.status().issueNavigation,
+    opens: globalThis.__issueNavigationOpens,
+    tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+      .map(tab => ({
+        label: tab.getAttribute('aria-label'),
+        selected: tab.getAttribute('aria-selected'),
+      })),
+  })`));
+  assert.equal(opened.status.role, 'specialist');
+  assert.equal(opened.status.kind, 'issue');
+  assert.equal(opened.status.source, 'title-binding');
+  assert.equal(opened.status.repositoryPath, 'felixlark/codex-plus');
+  assert.equal(opened.status.issueNumber, 67);
+  assert.deepEqual(opened.opens.map(item => item.url), [
+    'https://github.com/felixlark/codex-plus/issues/67',
+  ]);
+  assert.equal(opened.tabs.length, 2);
+  assert.equal(
+    opened.tabs.find(tab => tab.selected === 'true')?.label,
+    'Issue #67 · felixlark/codex-plus',
+  );
+
+  await cdp.evaluate(`(() => {
+    document.title = '普通任务';
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'ordinary-task';
+  });
+  await cdp.evaluate(`(() => {
+    for (const tab of document.querySelectorAll('#browser-tabs [role="tab"]')) {
+      tab.setAttribute('aria-selected', 'false');
+    }
+    document.querySelector('#side-chat-tab').setAttribute(
+      'aria-selected',
+      'true'
+    );
+    globalThis.__issueNavigationTabClicks = 0;
+    document.title = ${JSON.stringify(title)};
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'switched';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens.length,
+      clicks: globalThis.__issueNavigationTabClicks,
+    })`)),
+    {opens: 1, clicks: 1},
+  );
+});
+
+test('ordinary, unbound and stale specialist navigation stay fail-closed', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #68｜没有可靠绑定的任务';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId: '00000000-0000-4000-8000-000000000168',
+    project: {
+      projectId: 'project-codex-plus',
+      label: 'codex-plus',
+      path: '/work/codex-plus',
+      rootPaths: ['/work/codex-plus'],
+      threadKeys: ['local:00000000-0000-4000-8000-000000000168'],
+      gitRepos: [{
+        ownerRepo: {owner: 'felixlark', repoName: 'codex-plus'},
+        root: '/work/codex-plus',
+        repoPath: '',
+      }],
+    },
+  });
+  await cdp.evaluate(RUNTIME);
+
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'host-bridge-unavailable';
+  });
+  assert.equal(
+    JSON.parse(await cdp.evaluate('JSON.stringify(__issueNavigationOpens)'))
+      .length,
+    0,
+  );
+
+  await cdp.evaluate(`(() => {
+    document.title = '普通任务';
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'ordinary-task';
+  });
+
+  await cdp.evaluate(`(() => {
+    let resolveBinding;
+    const pending = new Promise(resolve => {resolveBinding = resolve;});
+    globalThis.__resolveIssueBinding = resolveBinding;
+    globalThis.__smartShadowHostBridge = {
+      issueBindingForThread() {
+        return pending;
+      },
+    };
+    globalThis.__pendingTitle = '专员 #67｜旧任务';
+    globalThis.__pendingThreadID = '00000000-0000-4000-8000-000000000067';
+    const row = document.createElement('div');
+    row.setAttribute('data-sidebar-cycle-item', '');
+    row.setAttribute('data-app-action-sidebar-thread-row', '');
+    row.setAttribute('data-app-action-sidebar-thread-selected', 'true');
+    row.setAttribute(
+      'data-app-action-sidebar-thread-id',
+      'local:' + globalThis.__pendingThreadID
+    );
+    row.setAttribute(
+      'data-app-action-sidebar-thread-title',
+      globalThis.__pendingTitle
+    );
+    row.setAttribute('aria-label', globalThis.__pendingTitle);
+    document.body.append(row);
+    document.title = globalThis.__pendingTitle;
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'resolving';
+  });
+  await cdp.evaluate(`(() => {
+    document.title = '普通任务';
+    window.dispatchEvent(new Event('popstate'));
+    globalThis.__resolveIssueBinding({
+      issue: 'https://github.com/felixlark/codex-plus/issues/67',
+      title: globalThis.__pendingTitle,
+    });
+    return true;
+  })()`);
+  await wait(400);
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens,
+      status: globalThis.__codexPlusSkill.status().issueNavigation,
+    })`)),
+    {
+      opens: [],
+      status: {
+        taskTitle: '普通任务',
+        phase: 'unmatched',
+        lastResult: 'ordinary-task',
+      },
+    },
+  );
+});
+
+test('a superseded manager task cannot open after delayed tab chrome appears', async t => {
+  const {cdp} = await launchRuntime(t);
+  await installIssueNavigationFixture(cdp, {
+    title: '主管｜业务部',
+  });
+  await cdp.evaluate(`(() => {
+    document.querySelector('#side-chat-tab').remove();
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'pending';
+  });
+
+  await cdp.evaluate(`(() => {
+    document.title = '普通任务';
+    window.dispatchEvent(new Event('popstate'));
+    const tab = document.createElement('button');
+    tab.type = 'button';
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-label', 'Unrelated');
+    document.body.append(tab);
+    return true;
+  })()`);
+  await wait(500);
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens,
+      status: globalThis.__codexPlusSkill.status().issueNavigation,
+    })`)),
+    {
+      opens: [],
+      status: {
+        taskTitle: '普通任务',
+        phase: 'unmatched',
+        lastResult: 'ordinary-task',
+      },
+    },
+  );
 });
