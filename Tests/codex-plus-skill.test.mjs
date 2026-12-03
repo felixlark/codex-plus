@@ -194,6 +194,7 @@ async function installIssueNavigationFixture(cdp, {
   catalogCwd = '',
   binding = null,
 }) {
+  const resolvedCwd = catalogCwd || project?.path || '';
   await cdp.evaluate(`(() => {
     const project = ${JSON.stringify(project)};
     const threadId = ${JSON.stringify(threadId)};
@@ -234,6 +235,7 @@ async function installIssueNavigationFixture(cdp, {
     globalThis.__smartShadowManagedWindow = {open() {}};
     globalThis.__issueNavigationOpens = [];
     globalThis.__issueNavigationTabClicks = 0;
+    globalThis.__issueBindingCalls = [];
     globalThis.__showTabsClicks = 0;
     globalThis.__browserTabSequence = 0;
     globalThis.__activateBrowserTab = tab => {
@@ -292,25 +294,58 @@ async function installIssueNavigationFixture(cdp, {
     globalThis.electronBridge = {
       async getInitialSidebarBootstrap() {
         return {
-          catalogEntries: threadId && ${JSON.stringify(catalogCwd)}
+          catalogEntries: threadId && ${JSON.stringify(resolvedCwd)}
             ? [{
               threadId,
               displayTitle: ${JSON.stringify(title)},
-              cwd: ${JSON.stringify(catalogCwd)},
+              cwd: ${JSON.stringify(resolvedCwd)},
             }]
             : [],
           workspaceRootOptions: {labels: {}, roots: []},
         };
       },
+      async sendMessageFromView(message) {
+        const request = message.request;
+        globalThis.__issueBindingCalls.push({
+          method: request.method,
+          path: request.params?.path ?? null,
+        });
+        const binding = ${JSON.stringify(binding)};
+        let response;
+        if (request.method === 'config/read') {
+          response = {
+            id: request.id,
+            result: {
+              layers: [{
+                name: {
+                  type: 'user',
+                  file: '/Users/test/.codex/config.toml',
+                },
+              }],
+            },
+          };
+        } else if (request.method === 'fs/readFile' && binding) {
+          const bytes = new TextEncoder().encode(JSON.stringify(binding));
+          let binary = '';
+          for (const byte of bytes) binary += String.fromCharCode(byte);
+          response = {
+            id: request.id,
+            result: {dataBase64: btoa(binary)},
+          };
+        } else {
+          response = {
+            id: request.id,
+            error: {
+              code: -32603,
+              message: 'No such file or directory (os error 2)',
+            },
+          };
+        }
+        queueMicrotask(() => window.dispatchEvent(new MessageEvent('message', {
+          data: {type: 'mcp-response', hostId: 'local', message: response},
+        })));
+      },
     };
-    const binding = ${JSON.stringify(binding)};
-    if (binding) {
-      globalThis.__smartShadowHostBridge = {
-        async issueBindingForThread() {
-          return binding;
-        },
-      };
-    }
     document.title = ${JSON.stringify(title)};
     return true;
   })()`);
@@ -706,6 +741,65 @@ test('project managers resolve the repository from their project workspace', asy
   ]);
 });
 
+test('project managers do not borrow an unrelated project repository', async t => {
+  const {cdp} = await launchRuntime(t);
+  const threadId = '00000000-0000-4000-8000-000000000069';
+  await installIssueNavigationFixture(cdp, {
+    title: '主管｜Codex Plus',
+    threadId,
+    catalogCwd: '/work/empty-project',
+    project: {
+      projectId: 'project-empty',
+      label: 'empty-project',
+      path: '/work/empty-project',
+      rootPaths: ['/work/empty-project'],
+      threadKeys: [`local:${threadId}`],
+      gitRepos: [],
+    },
+  });
+  await cdp.evaluate(`(() => {
+    const section = document.createElement('section');
+    section.innerHTML = \`
+      <div id="unrelated-project-container"
+        data-sidebar-project-container-id="project:unrelated">
+        <button id="unrelated-project-header" type="button"
+          data-app-action-sidebar-project-label="unrelated"
+          data-app-action-sidebar-project-row
+          aria-label="unrelated">unrelated</button>
+      </div>
+    \`;
+    document.querySelector('#project-fixture').append(section);
+    const header = document.querySelector('#unrelated-project-header');
+    header['__reactFiber$fixture'] = {
+      memoizedProps: {
+        group: {
+          projectId: 'project-unrelated',
+          gitRepos: [{
+            ownerRepo: {owner: 'felixlark', repoName: 'codex-plus'},
+            root: '/work/codex-plus',
+            repoPath: '',
+          }],
+        },
+      },
+      return: null,
+    };
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult ===
+      'project-repository-unavailable';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate('JSON.stringify(__issueNavigationOpens)')),
+    [],
+  );
+});
+
 test('specialists open only their verified Issue detail and reuse that tab', async t => {
   const {cdp} = await launchRuntime(t);
   const title = '专员 #67｜侧栏默认打开主管和专员对应的 GitHub Issue';
@@ -713,6 +807,7 @@ test('specialists open only their verified Issue detail and reuse that tab', asy
   await installIssueNavigationFixture(cdp, {
     title,
     threadId,
+    catalogCwd: '/Users/test/Projects/codex-plus',
     project: {
       projectId: 'project-codex-plus',
       label: 'codex-plus',
@@ -728,6 +823,7 @@ test('specialists open only their verified Issue detail and reuse that tab', asy
     binding: {
       issue: 'https://github.com/felixlark/codex-plus/issues/67',
       title,
+      thread_id: threadId,
     },
   });
   await cdp.evaluate(`(() => {
@@ -748,6 +844,7 @@ test('specialists open only their verified Issue detail and reuse that tab', asy
   const opened = JSON.parse(await cdp.evaluate(`JSON.stringify({
     status: globalThis.__codexPlusSkill.status().issueNavigation,
     opens: globalThis.__issueNavigationOpens,
+    calls: globalThis.__issueBindingCalls,
     tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
       .map(tab => ({
         label: tab.getAttribute('aria-label'),
@@ -762,6 +859,15 @@ test('specialists open only their verified Issue detail and reuse that tab', asy
   assert.deepEqual(opened.opens.map(item => item.url), [
     'https://github.com/felixlark/codex-plus/issues/67',
   ]);
+  assert.deepEqual(opened.calls, [{
+    method: 'config/read',
+    path: null,
+  }, {
+    method: 'fs/readFile',
+    path:
+      '/Users/test/Library/Application Support/codex-turn-close-hook/' +
+      'title-bindings/00000000-0000-4000-8000-000000000167.json',
+  }]);
   assert.equal(opened.tabs.length, 2);
   assert.equal(
     opened.tabs.find(tab => tab.selected === 'true')?.label,
@@ -813,6 +919,7 @@ test('ordinary, unbound and stale specialist navigation stay fail-closed', async
   await installIssueNavigationFixture(cdp, {
     title,
     threadId: '00000000-0000-4000-8000-000000000168',
+    catalogCwd: '/Users/test/Projects/codex-plus',
     project: {
       projectId: 'project-codex-plus',
       label: 'codex-plus',
@@ -832,7 +939,7 @@ test('ordinary, unbound and stale specialist navigation stay fail-closed', async
     const status = JSON.parse(await cdp.evaluate(
       'JSON.stringify(globalThis.__codexPlusSkill.status())',
     ));
-    return status.issueNavigation?.lastResult === 'host-bridge-unavailable';
+    return status.issueNavigation?.lastResult === 'issue-binding-absent';
   });
   assert.equal(
     JSON.parse(await cdp.evaluate('JSON.stringify(__issueNavigationOpens)'))
@@ -853,13 +960,14 @@ test('ordinary, unbound and stale specialist navigation stay fail-closed', async
   });
 
   await cdp.evaluate(`(() => {
-    let resolveBinding;
-    const pending = new Promise(resolve => {resolveBinding = resolve;});
-    globalThis.__resolveIssueBinding = resolveBinding;
-    globalThis.__smartShadowHostBridge = {
-      issueBindingForThread() {
-        return pending;
-      },
+    globalThis.__pendingBindingRequest = null;
+    const original = globalThis.electronBridge.sendMessageFromView;
+    globalThis.electronBridge.sendMessageFromView = message => {
+      if (message.request.method === 'fs/readFile') {
+        globalThis.__pendingBindingRequest = message.request;
+        return Promise.resolve();
+      }
+      return original(message);
     };
     globalThis.__pendingTitle = '专员 #67｜旧任务';
     globalThis.__pendingThreadID = '00000000-0000-4000-8000-000000000067';
@@ -890,10 +998,24 @@ test('ordinary, unbound and stale specialist navigation stay fail-closed', async
   await cdp.evaluate(`(() => {
     document.title = '普通任务';
     window.dispatchEvent(new Event('popstate'));
-    globalThis.__resolveIssueBinding({
+    const binding = {
       issue: 'https://github.com/felixlark/codex-plus/issues/67',
       title: globalThis.__pendingTitle,
-    });
+      thread_id: globalThis.__pendingThreadID,
+    };
+    const bytes = new TextEncoder().encode(JSON.stringify(binding));
+    let binary = '';
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    window.dispatchEvent(new MessageEvent('message', {
+      data: {
+        type: 'mcp-response',
+        hostId: 'local',
+        message: {
+          id: globalThis.__pendingBindingRequest.id,
+          result: {dataBase64: btoa(binary)},
+        },
+      },
+    }));
     return true;
   })()`);
   await wait(400);

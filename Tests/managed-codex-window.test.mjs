@@ -266,7 +266,7 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
 
   await preparePage(cdp);
   const initial = await install(cdp);
-  assert.equal(initial.version, 3);
+  assert.equal(initial.version, 4);
   assert.deepEqual(initial.settings, {
     alwaysVisible: true,
     showDate: true,
@@ -292,6 +292,15 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
         label: button.getAttribute('aria-label'),
         checked: button.getAttribute('aria-checked'),
       })),
+      hook: (() => {
+        const button = host.shadowRoot.querySelector('[data-hook-toggle]');
+        return {
+          label: button?.getAttribute('aria-label'),
+          checked: button?.getAttribute('aria-checked'),
+          disabled: button?.disabled ?? null,
+          status: host.shadowRoot.querySelector('.hook-status span')?.textContent,
+        };
+      })(),
     };
   })()`);
   assert.match(rendered.user, /^Dec 1, 2026, 16:04$/);
@@ -307,6 +316,12 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
     '主管优先排序',
   ]);
   assert.deepEqual(rendered.rows.map(row => row.checked), ['true', 'true', 'true', 'true', 'true']);
+  assert.deepEqual(rendered.hook, {
+    label: '收尾检查',
+    checked: 'false',
+    disabled: true,
+    status: 'Codex 页面接口不可用',
+  });
   assert.deepEqual(
     await cdp.evaluate(`(() => ({
       manager: document.querySelector('#role-manager').style.order,
@@ -416,7 +431,7 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
   await cdp.send('Page.reload', {ignoreCache: true});
   await waitFor(async () => await cdp.evaluate('document.readyState === "complete"'));
   await waitFor(async () => await cdp.evaluate(
-    'globalThis.__smartShadowManagedWindow?.version === 3',
+    'globalThis.__smartShadowManagedWindow?.version === 4',
   ));
   await setFixture(cdp);
   await wait(300);
@@ -527,4 +542,312 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
     Storage.prototype.setItem = window.__smartShadowOriginalSetItem;
     return true;
   })()`);
+});
+
+async function readHookPanel(cdp) {
+  return await cdp.evaluate(`(() => {
+    const root = document.querySelector(
+      '#smart-shadow-managed-window-panel'
+    )?.shadowRoot;
+    const button = root?.querySelector('[data-hook-toggle]');
+    return {
+      label: button?.getAttribute('aria-label') ?? null,
+      checked: button?.getAttribute('aria-checked') ?? null,
+      disabled: button?.disabled ?? null,
+      status: root?.querySelector('.hook-status span')?.textContent ?? null,
+    };
+  })()`);
+}
+
+async function clickHook(cdp) {
+  return await cdp.evaluate(`(() => {
+    const root = document.querySelector(
+      '#smart-shadow-managed-window-panel'
+    )?.shadowRoot;
+    const button = root?.querySelector('[data-hook-toggle]');
+    button?.click();
+    return Boolean(button);
+  })()`);
+}
+
+async function clickHookRefresh(cdp) {
+  return await cdp.evaluate(`(() => {
+    const root = document.querySelector(
+      '#smart-shadow-managed-window-panel'
+    )?.shadowRoot;
+    const button = root?.querySelector('[data-hook-refresh]');
+    button?.click();
+    return Boolean(button);
+  })()`);
+}
+
+async function waitForHookPhase(cdp, phase) {
+  return await waitFor(async () => {
+    const current = await cdp.evaluate(
+      'globalThis.__smartShadowManagedWindow.status().hook.phase'
+    );
+    return current === phase ? current : null;
+  });
+}
+
+async function installAppServerMock(cdp, options = {}) {
+  const config = JSON.stringify(options);
+  return await cdp.evaluate(`(() => {
+    const initial = ${config};
+    const mock = {
+      disabled: Boolean(initial.disabled),
+      calls: [],
+      readError: initial.readError ?? null,
+      writeError: initial.writeError ?? null,
+      removeError: initial.removeError ?? null,
+      ignoreWrite: Boolean(initial.ignoreWrite),
+    };
+    globalThis.__hookMock = mock;
+    const respond = (request, result, error) => {
+      window.dispatchEvent(new MessageEvent('message', {
+        data: {
+          type: 'mcp-response',
+          hostId: 'local',
+          message: error
+            ? {id: request.id, error}
+            : {id: request.id, result},
+        },
+        origin: window.location.origin,
+        source: window,
+      }));
+    };
+    globalThis.electronBridge = {
+      getInitialSidebarBootstrap: () => ({
+        catalogEntries: [
+          {
+            hostId: 'local',
+            cwd: '/Users/Shared',
+          },
+          {
+            hostId: 'local',
+            cwd: '/Users/test/Projects/codex-plus',
+          },
+        ],
+      }),
+      sendMessageFromView: async message => {
+        const request = message.request;
+        mock.calls.push({
+          method: request.method,
+          path: request.params?.path ?? null,
+        });
+        if (request.method === 'config/read') {
+          respond(request, {
+            layers: [{
+              name: {
+                type: 'user',
+                file: '/Users/test/.codex/config.toml',
+              },
+            }],
+          });
+          return;
+        }
+        if (request.method === 'fs/readFile') {
+          if (mock.readError) {
+            respond(request, null, {
+              code: -32603,
+              message: mock.readError,
+            });
+          } else if (mock.disabled) {
+            respond(request, {
+              dataBase64: btoa('2026-12-03T00:00:00.000Z'),
+            });
+          } else {
+            respond(request, null, {
+              code: -32603,
+              message: 'No such file or directory (os error 2)',
+            });
+          }
+          return;
+        }
+        if (request.method === 'fs/writeFile') {
+          if (mock.writeError) {
+            respond(request, null, {
+              code: -32603,
+              message: mock.writeError,
+            });
+          } else {
+            if (!mock.ignoreWrite) mock.disabled = true;
+            respond(request, {});
+          }
+          return;
+        }
+        if (request.method === 'fs/remove') {
+          if (mock.removeError) {
+            respond(request, null, {
+              code: -32603,
+              message: mock.removeError,
+            });
+          } else {
+            if (!mock.ignoreWrite) mock.disabled = false;
+            respond(request, {});
+          }
+          return;
+        }
+        respond(request, null, {
+          code: -32603,
+          message: 'unknown method',
+        });
+      },
+    };
+    globalThis.__hookMockBridge = globalThis.electronBridge;
+    return true;
+  })()`);
+}
+
+test('managed Codex hook control reads and writes host state', {timeout: 60_000}, async t => {
+  const cdp = await launchRuntime(t);
+  await preparePage(cdp);
+  await installAppServerMock(cdp);
+
+  const initial = await install(cdp);
+  assert.equal(initial.hook.available, true);
+  assert.equal(initial.hook.phase, 'unknown');
+  await cdp.evaluate('globalThis.__smartShadowManagedWindow.open()');
+  await waitForHookPhase(cdp, 'ready');
+  assert.deepEqual(await readHookPanel(cdp), {
+    label: '收尾检查',
+    checked: 'true',
+    disabled: false,
+    status: '已开启',
+  });
+  assert.equal(
+    await cdp.evaluate('globalThis.__smartShadowManagedWindow.status().hook.mode'),
+    'closeout',
+  );
+
+  await clickHook(cdp);
+  await waitForHookPhase(cdp, 'ready');
+  assert.deepEqual(await readHookPanel(cdp), {
+    label: '收尾检查',
+    checked: 'false',
+    disabled: false,
+    status: '已关闭',
+  });
+  assert.deepEqual(await cdp.evaluate('globalThis.__hookMock.calls'), [
+    {
+      method: 'config/read',
+      path: null,
+    },
+    {
+      method: 'fs/readFile',
+      path: '/Users/test/Library/Application Support/codex-turn-close-hook/disabled',
+    },
+    {
+      method: 'fs/writeFile',
+      path: '/Users/test/Library/Application Support/codex-turn-close-hook/disabled',
+    },
+    {
+      method: 'fs/readFile',
+      path: '/Users/test/Library/Application Support/codex-turn-close-hook/disabled',
+    },
+  ]);
+  assert.equal(await cdp.evaluate('globalThis.__hookMock.disabled'), true);
+
+  await clickHook(cdp);
+  await waitForHookPhase(cdp, 'ready');
+  assert.deepEqual(await readHookPanel(cdp), {
+    label: '收尾检查',
+    checked: 'true',
+    disabled: false,
+    status: '已开启',
+  });
+  assert.equal(await cdp.evaluate('globalThis.__hookMock.disabled'), false);
+
+  await cdp.evaluate(`(() => {
+    globalThis.__hookMock.writeError = 'permission denied';
+    return true;
+  })()`);
+  await clickHook(cdp);
+  await waitForHookPhase(cdp, 'error');
+  const setFailure = await readHookPanel(cdp);
+  assert.equal(setFailure.checked, 'true');
+  assert.equal(setFailure.disabled, false);
+  assert.match(setFailure.status, /切换收尾检查失败：permission denied/);
+  assert.equal(await cdp.evaluate('globalThis.__hookMock.disabled'), false);
+
+  await cdp.evaluate(`(() => {
+    globalThis.__hookMock.writeError = null;
+    globalThis.__hookMock.ignoreWrite = true;
+    return true;
+  })()`);
+  await clickHook(cdp);
+  await waitForHookPhase(cdp, 'error');
+  const mismatch = await readHookPanel(cdp);
+  assert.equal(mismatch.checked, 'true');
+  assert.match(mismatch.status, /写入后读回不一致：期望关闭，实际开启/);
+
+  await cdp.evaluate(`(() => {
+    globalThis.__hookMock.ignoreWrite = false;
+    globalThis.__hookMock.readError = 'cannot read';
+    return true;
+  })()`);
+  await clickHookRefresh(cdp);
+  await waitForHookPhase(cdp, 'error');
+  const statusFailure = await readHookPanel(cdp);
+  assert.equal(statusFailure.checked, 'false');
+  assert.equal(statusFailure.disabled, true);
+  assert.match(statusFailure.status, /读取收尾检查状态失败：cannot read/);
+
+  await cdp.evaluate(`(() => {
+    delete globalThis.electronBridge;
+    return true;
+  })()`);
+  await clickHookRefresh(cdp);
+  await waitForHookPhase(cdp, 'unavailable');
+  assert.deepEqual(await readHookPanel(cdp), {
+    label: '收尾检查',
+    checked: 'false',
+    disabled: true,
+    status: 'Codex 页面接口不可用',
+  });
+
+  await cdp.evaluate(`(() => {
+    globalThis.__hookMock.disabled = false;
+    globalThis.__hookMock.readError = null;
+    globalThis.electronBridge = globalThis.__hookMockBridge;
+    globalThis.__smartShadowManagedWindow.close();
+    globalThis.__hookMock.disabled = false;
+    globalThis.__smartShadowManagedWindow.open();
+    return true;
+  })()`);
+  await waitForHookPhase(cdp, 'ready');
+  assert.deepEqual(await readHookPanel(cdp), {
+    label: '收尾检查',
+    checked: 'true',
+    disabled: false,
+    status: '已开启',
+  });
+});
+
+test('managed Codex hook control targets the local hook flag', {timeout: 60_000}, async t => {
+  const cdp = await launchRuntime(t);
+  await preparePage(cdp);
+  await installAppServerMock(cdp);
+  const initial = await install(cdp);
+  assert.equal(initial.hook.available, true);
+  await cdp.evaluate('globalThis.__smartShadowManagedWindow.open()');
+  await waitForHookPhase(cdp, 'ready');
+  assert.equal((await readHookPanel(cdp)).checked, 'true');
+
+  await clickHook(cdp);
+  await waitForHookPhase(cdp, 'ready');
+  assert.equal((await readHookPanel(cdp)).checked, 'false');
+  const calls = await cdp.evaluate('globalThis.__hookMock.calls');
+  assert.deepEqual(calls.map(call => call.method), [
+    'config/read',
+    'fs/readFile',
+    'fs/writeFile',
+    'fs/readFile',
+  ]);
+  assert.equal(
+    calls.filter(call => call.method !== 'config/read').every(call =>
+      call.path === '/Users/test/Library/Application Support/codex-turn-close-hook/disabled'
+    ),
+    true,
+  );
 });
