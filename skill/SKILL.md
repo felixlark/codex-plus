@@ -23,30 +23,35 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 
 安装脚本会先运行 `./scripts/build-skill`，把基础窗口运行时和 Codex Plus 功能运行时合成清单指向的 bundle。
 
+安装完成后，脚本会自动点击 Smart Shadow 主窗口的“重载 Codex Plus”，并等待当前版本返回 `已重载`。只有这一步成功，更新才算生效。
+
 ## 结构
 
 - `runtime/managed-codex-window.js`：Smart Shadow 设置、消息日期时间、`Command+T` 分屏和主管/专员排序。
 - `runtime/codex-plus.js`：设置入口复用、项目新任务自动分屏和贪吃蛇。
+- `runtime/project-order.js`：Projects 区项目组按待决、未读、进行中、其余排序，同级按最近更新时间。
 - `runtime/codex-plus.bundle.js`：由脚本生成，是 Smart Shadow 实际读取的 runtime。
 
 ## 更新流程
 
 1. 在本仓修改源码或清单。
 2. 运行 `./scripts/test`。
-3. 运行 `./scripts/install-skill`。
-4. 在 Smart Shadow 主窗口标题栏点击“重载 Codex Plus”。
+3. 运行 `./scripts/install-skill`；脚本会安装 Skill、自动点击“重载 Codex Plus”，并等待 `Codex Plus <版本> 已重载`。
 
 不需要重新构建或安装 Smart Shadow。受管 Codex 重新接入时，Smart Shadow 会自动读取已安装的 Skill。
 
-如果 Skill 目录不存在、清单无法读取或运行时健康检查失败，App 会显示具体错误；如果上一版仍在内存中，会恢复上一版。
+如果 Smart Shadow 未运行、受管 Codex 页面未就绪，或 App 返回清单读取、运行时健康检查错误，发布停在未生效状态并显示实际错误。恢复条件后重跑安装脚本，不把手工点击当作发布完成证据。
 
 ## 当前功能
 
 - 复用受管 Codex 左下角已有的 `Smart Shadow 设置` 按钮，不再额外显示第二个增强按钮。
 - 在现有设置面板中提供消息时间常显、日期、24 小时制和 `Command+T` 分屏，以及主管优先排序。
+- Projects 区默认项目组优先显示待决或未读项目；同等情况按最近更新时间排序，并保留 Pinned、Departments 和自定义分区。重排后会清空原生 `Next/Previous Sidebar Item` 的旧行缓存，菜单和快捷键继续按当前可见顺序导航。
+- 打开十部门的 `主管｜<部门>` 任务时，右侧自动打开该部门 GitHub Issue 列表；已有同一列表 Tab 时直接切回，不重复新建。
 - 在 Projects 下方显示“贪吃蛇”入口。
 - 点击项目行里的“新建任务 / 新聊天”后，等 Codex 真正建立任务，再自动触发 `Command+T` 分屏。
 
 Codex 的空白新任务落地页本身不接受 `Command+T`；因此自动分屏会等首条任务建立后再执行，不会在空白页硬发无效按键。
+等待期间，Codex 在切换新任务时产生的内部导航点击不会取消分屏；只有用户在新任务落地前明确切到其它任务才会取消。
 
 后续页面增强在本仓迭代，并保持 `globalThis.__codexPlusSkill.status()` 可读回 `installed` 和 `version`。

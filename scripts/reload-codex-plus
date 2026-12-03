@@ -1,0 +1,110 @@
+#!/bin/bash
+set -euo pipefail
+
+TARGET="${CODEX_PLUS_SKILL_ROOT:-$HOME/.agents/skills/codex-plus}"
+MANIFEST="$TARGET/manifest.json"
+TIMEOUT="${CODEX_PLUS_RELOAD_TIMEOUT_SECONDS:-60}"
+
+if [[ ! "$TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+  printf 'reload-codex-plus: CODEX_PLUS_RELOAD_TIMEOUT_SECONDS 必须是正整数\n' >&2
+  exit 2
+fi
+if [[ ! -f "$MANIFEST" ]]; then
+  printf 'reload-codex-plus: 未找到已安装清单 %s\n' "$MANIFEST" >&2
+  exit 2
+fi
+
+EXPECTED_VERSION="$(jq -r '.version // empty' "$MANIFEST")"
+if [[ -z "$EXPECTED_VERSION" || "$EXPECTED_VERSION" == "null" ]]; then
+  printf 'reload-codex-plus: 清单缺少 version：%s\n' "$MANIFEST" >&2
+  exit 2
+fi
+
+click_result="$(osascript 2>&1 <<'APPLESCRIPT'
+tell application "System Events"
+  if not (exists process "SmartShadow") then
+    error "SmartShadow 未运行"
+  end if
+  tell process "SmartShadow"
+    repeat with candidateWindow in windows
+      set reloadButton to missing value
+      try
+        set reloadButton to first button of toolbar 1 of candidateWindow whose description is "重载 Codex Plus"
+      end try
+      if reloadButton is not missing value then
+        set buttonStatus to missing value
+        try
+          set buttonStatus to value of attribute "AXValue" of reloadButton as text
+        end try
+        if buttonStatus is missing value then
+          set buttonStatus to help of reloadButton as text
+        end if
+        if not (enabled of reloadButton) then
+          error "“重载 Codex Plus”当前不可用：" & buttonStatus
+        end if
+        click reloadButton
+        return "clicked"
+      end if
+    end repeat
+  end tell
+end tell
+error "未找到 SmartShadow 主窗口中的“重载 Codex Plus”按钮"
+APPLESCRIPT
+)" || {
+  printf 'reload-codex-plus: %s\n' "$click_result" >&2
+  exit 1
+}
+
+EXPECTED_STATUS="Codex Plus $EXPECTED_VERSION 已重载"
+STARTED_AT=$SECONDS
+LAST_STATUS="$click_result"
+
+while (( SECONDS - STARTED_AT < TIMEOUT )); do
+  sleep 0.5
+  CURRENT_STATUS="$(osascript 2>&1 <<'APPLESCRIPT'
+tell application "System Events"
+  if not (exists process "SmartShadow") then
+    error "SmartShadow 未运行"
+  end if
+  tell process "SmartShadow"
+    repeat with candidateWindow in windows
+      set reloadButton to missing value
+      try
+        set reloadButton to first button of toolbar 1 of candidateWindow whose description is "重载 Codex Plus"
+      end try
+      if reloadButton is not missing value then
+        set buttonStatus to missing value
+        try
+          set buttonStatus to value of attribute "AXValue" of reloadButton as text
+        end try
+        if buttonStatus is missing value then
+          set buttonStatus to help of reloadButton as text
+        end if
+        return buttonStatus
+      end if
+    end repeat
+  end tell
+end tell
+error "未找到 SmartShadow 主窗口中的“重载 Codex Plus”按钮"
+APPLESCRIPT
+)" || {
+    printf 'reload-codex-plus: %s\n' "$CURRENT_STATUS" >&2
+    exit 1
+  }
+  LAST_STATUS="$CURRENT_STATUS"
+
+  if [[ "$CURRENT_STATUS" == "$EXPECTED_STATUS" ]]; then
+    printf 'RELOADED_CODEX_PLUS=%s\n' "$EXPECTED_VERSION"
+    printf 'RELOAD_STATUS=%s\n' "$CURRENT_STATUS"
+    exit 0
+  fi
+  if [[ "$CURRENT_STATUS" != "正在重载 Codex Plus…" &&
+        "$CURRENT_STATUS" != "Codex Plus $EXPECTED_VERSION 可用" ]]; then
+    printf 'reload-codex-plus: %s\n' "$CURRENT_STATUS" >&2
+    exit 1
+  fi
+done
+
+printf 'reload-codex-plus: 等待 %s 秒后仍未重载，最后状态：%s\n' \
+  "$TIMEOUT" "$LAST_STATUS" >&2
+exit 1
