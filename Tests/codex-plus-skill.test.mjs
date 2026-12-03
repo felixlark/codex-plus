@@ -1035,6 +1035,61 @@ test('ordinary, unbound and stale specialist navigation stay fail-closed', async
   );
 });
 
+test('specialist title numbers cannot override the bound Issue number', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #68｜标题编号与绑定不一致';
+  const threadId = '00000000-0000-4000-8000-000000000068';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/Users/test/Projects/codex-plus',
+    project: {
+      projectId: 'project-codex-plus',
+      label: 'codex-plus',
+      path: '/work/codex-plus',
+      rootPaths: ['/work/codex-plus'],
+      threadKeys: [`local:${threadId}`],
+      gitRepos: [{
+        ownerRepo: {owner: 'felixlark', repoName: 'codex-plus'},
+        root: '/work/codex-plus',
+        repoPath: '',
+      }],
+    },
+    binding: {
+      issue: 'https://github.com/felixlark/codex-plus/issues/69',
+      title,
+      thread_id: threadId,
+    },
+  });
+  await cdp.evaluate(RUNTIME);
+
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult ===
+      'issue-binding-number-mismatch';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens,
+      calls: globalThis.__issueBindingCalls,
+    })`)),
+    {
+      opens: [],
+      calls: [{
+        method: 'config/read',
+        path: null,
+      }, {
+        method: 'fs/readFile',
+        path:
+          '/Users/test/Library/Application Support/codex-turn-close-hook/' +
+          'title-bindings/00000000-0000-4000-8000-000000000068.json',
+      }],
+    },
+  );
+});
+
 test('a superseded manager task cannot open after delayed tab chrome appears', async t => {
   const {cdp} = await launchRuntime(t);
   await installIssueNavigationFixture(cdp, {
