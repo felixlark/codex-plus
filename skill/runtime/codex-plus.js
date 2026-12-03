@@ -26,6 +26,10 @@
   let issueNavigationTitle = null;
   let issueNavigationGeneration = 0;
   let sidebarBootstrapPromise = null;
+  let localHomeDirectoryPromise = null;
+  let appServerRequestSequence = 0;
+  let appServerMessageListener = null;
+  const appServerPending = new Map();
   let lastRoute = new URL(location.href).searchParams.get("initialRoute") ?? "/";
 
   const departmentIssueRepositories = new Map([
@@ -540,12 +544,6 @@
         "[data-app-action-sidebar-project-row]"
       )));
     }
-    for (const header of document.querySelectorAll(
-      "[data-app-action-sidebar-project-label]" +
-      "[data-app-action-sidebar-project-row]"
-    )) {
-      add(reactGroup(header));
-    }
     return [...groups.values()];
   }
 
@@ -677,19 +675,126 @@
     };
   }
 
+  function isMissingFile(error) {
+    const message = error instanceof Error
+      ? error.message
+      : String(error ?? "");
+    return /No such file or directory|os error 2|not found/iu.test(message);
+  }
+
+  function ensureAppServerListener() {
+    if (appServerMessageListener) return;
+    appServerMessageListener = event => {
+      const data = event.data;
+      if (data?.type !== "mcp-response" || !data.message?.id) return;
+      const pending = appServerPending.get(data.message.id);
+      if (!pending) return;
+      appServerPending.delete(data.message.id);
+      clearTimeout(pending.timer);
+      if (data.message.error) {
+        pending.reject(new Error(
+          data.message.error.message || "Codex 页面接口失败"
+        ));
+      } else {
+        pending.resolve(data.message.result ?? {});
+      }
+    };
+    window.addEventListener("message", appServerMessageListener);
+  }
+
+  function appServerRequest(method, params) {
+    const bridge = globalThis.electronBridge;
+    if (typeof bridge?.sendMessageFromView !== "function") {
+      return Promise.reject(new Error("Codex 页面接口不可用"));
+    }
+    ensureAppServerListener();
+    const id =
+      `codex-plus-issue-binding-${Date.now()}-${++appServerRequestSequence}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        appServerPending.delete(id);
+        reject(new Error("Codex 页面接口超时"));
+      }, 8_000);
+      appServerPending.set(id, {resolve, reject, timer});
+      Promise.resolve(bridge.sendMessageFromView({
+        type: "mcp-request",
+        hostId: "local",
+        request: {id, method, params},
+      })).catch(error => {
+        clearTimeout(timer);
+        appServerPending.delete(id);
+        reject(error);
+      });
+    });
+  }
+
+  function localHomeDirectory() {
+    if (localHomeDirectoryPromise) return localHomeDirectoryPromise;
+    localHomeDirectoryPromise = appServerRequest("config/read", {
+      includeLayers: true,
+    }).then(result => {
+      const userLayer = result?.layers?.find(layer =>
+        layer?.name?.type === "user" &&
+        typeof layer.name.file === "string"
+      );
+      const match =
+        /^(\/(?:Users|home)\/[^/]+)\/\.codex\/config\.toml$/u
+          .exec(userLayer?.name?.file ?? "");
+      return match ? match[1] : null;
+    }).catch(error => {
+      localHomeDirectoryPromise = null;
+      throw error;
+    });
+    return localHomeDirectoryPromise;
+  }
+
   async function issueBindingForThread(threadId, title) {
-    const bridge = globalThis.__smartShadowHostBridge;
-    if (typeof bridge?.issueBindingForThread !== "function") {
-      return {target: null, reason: "host-bridge-unavailable"};
+    if (!threadID(threadId)) {
+      return {target: null, reason: "thread-binding-invalid"};
+    }
+    let home;
+    try {
+      home = await localHomeDirectory();
+    } catch {
+      return {target: null, reason: "local-home-unavailable"};
+    }
+    if (!home) {
+      return {target: null, reason: "local-home-unavailable"};
+    }
+    let result;
+    try {
+      result = await appServerRequest("fs/readFile", {
+        path:
+          `${home}/Library/Application Support/codex-turn-close-hook/` +
+          `title-bindings/${threadId}.json`,
+      });
+    } catch (error) {
+      return {
+        target: null,
+        reason: isMissingFile(error)
+          ? "issue-binding-absent"
+          : "issue-binding-read-failed",
+      };
+    }
+    if (typeof result?.dataBase64 !== "string") {
+      return {target: null, reason: "issue-binding-invalid"};
     }
     let binding;
     try {
-      binding = await bridge.issueBindingForThread(threadId);
+      const bytes = Uint8Array.from(
+        atob(result.dataBase64),
+        character => character.charCodeAt(0)
+      );
+      binding = JSON.parse(new TextDecoder().decode(bytes));
     } catch {
-      return {target: null, reason: "host-bridge-failed"};
+      return {target: null, reason: "issue-binding-invalid"};
     }
-    if (!binding || typeof binding !== "object") {
-      return {target: null, reason: "issue-binding-absent"};
+    if (
+      !binding ||
+      typeof binding !== "object" ||
+      binding.thread_id !== threadId
+    ) {
+      return {target: null, reason: "issue-binding-invalid"};
     }
     if (binding.title !== title) {
       return {target: null, reason: "issue-binding-title-mismatch"};
@@ -1280,6 +1385,16 @@
     issueNavigationTitle = null;
     issueNavigationGeneration += 1;
     sidebarBootstrapPromise = null;
+    localHomeDirectoryPromise = null;
+    if (appServerMessageListener) {
+      window.removeEventListener("message", appServerMessageListener);
+      appServerMessageListener = null;
+    }
+    for (const pending of appServerPending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error("Codex Plus 已卸载"));
+    }
+    appServerPending.clear();
     globalThis.__codexPlusProjectOrder?.dispose?.();
     style.remove();
     notice?.remove();
