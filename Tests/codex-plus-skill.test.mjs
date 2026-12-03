@@ -6,13 +6,22 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
+const manifest = JSON.parse(
+  readFileSync(
+    path.resolve(import.meta.dirname, '../skill/manifest.json'),
+    'utf8',
+  ),
+);
 const RUNTIME = readFileSync(
   path.resolve(
     import.meta.dirname,
     '../skill/runtime/codex-plus.js',
   ),
   'utf8',
-).replaceAll('"__CODEX_PLUS_VERSION__"', '"1.2.3"');
+).replaceAll(
+  '"__CODEX_PLUS_VERSION__"',
+  JSON.stringify(manifest.version),
+);
 const CHROME = process.env.CHROME_BIN
   ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const MANAGED_SETTINGS_BUTTON = `<button type="button"
@@ -194,7 +203,7 @@ test('Codex Plus Skill reuses one settings entry and disposes cleanly', async t 
   );
   const parsed = JSON.parse(status);
   assert.equal(parsed.installed, true);
-  assert.equal(parsed.version, '1.2.3');
+  assert.equal(parsed.version, manifest.version);
   assert.equal(parsed.phase, 'ready');
   assert.deepEqual(parsed.entries.sort(), ['settings', 'snake']);
 
@@ -436,4 +445,140 @@ test('project new task waits until a thread exists, then opens split', async t =
   assert.equal(withExistingChat.split.pending, false);
   assert.equal(withExistingChat.split.lastResult, 'opened');
   assert.equal(withExistingChat.split.last.attempts, 1);
+});
+
+test('department manager tasks open and reuse their Issue list tab', async t => {
+  const {cdp} = await launchRuntime(t);
+  await cdp.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(FIXTURE)} + \`
+      <div id="browser-tabs" role="tablist"></div>
+      <div id="browser-pages"></div>
+      <button id="side-chat-tab" type="button" role="tab"
+        aria-label="Side chat" aria-selected="true">Side chat</button>
+    \`;
+    globalThis.__smartShadowManagedWindow = {
+      open() {},
+    };
+    globalThis.__managerIssueOpens = [];
+    globalThis.__managerIssueTabClicks = 0;
+    globalThis.__browserTabSequence = 0;
+    globalThis.__activateBrowserTab = tab => {
+      for (const item of document.querySelectorAll(
+        '#browser-tabs [role="tab"], #side-chat-tab'
+      )) {
+        item.setAttribute('aria-selected', 'false');
+      }
+      tab.setAttribute('aria-selected', 'true');
+    };
+    globalThis.__addBrowserTab = (url, label = 'github.com') => {
+      const id = 'browser-tab-' + (++globalThis.__browserTabSequence);
+      const tab = document.createElement('button');
+      tab.type = 'button';
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-label', label);
+      tab.setAttribute('aria-selected', 'false');
+      tab.addEventListener('click', () => {
+        globalThis.__managerIssueTabClicks++;
+        globalThis.__activateBrowserTab(tab);
+      });
+      const shell = document.createElement('div');
+      shell.dataset.tabId = id;
+      shell.append(tab);
+      document.querySelector('#browser-tabs').append(shell);
+      const webview = document.createElement('webview');
+      webview.setAttribute(
+        'data-browser-sidebar-browser-tab-id',
+        id
+      );
+      webview.getURL = () => url;
+      document.querySelector('#browser-pages').append(webview);
+    };
+    const nativeAnchorClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function() {
+      if (!this.target) return nativeAnchorClick.call(this);
+      globalThis.__managerIssueOpens.push({
+        url: this.href,
+        target: this.target,
+        rel: this.rel,
+      });
+      globalThis.__addBrowserTab(this.href);
+      globalThis.__activateBrowserTab(
+        document.querySelector('#browser-tabs [role="tab"]')
+      );
+    };
+    document.title = '主管｜业务部';
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.managerIssueTab?.phase === 'opened';
+  });
+  const opened = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    status: globalThis.__codexPlusSkill.status().managerIssueTab,
+    opens: globalThis.__managerIssueOpens,
+    selected: document.querySelector(
+      '#browser-tabs [role="tab"]'
+    ).getAttribute('aria-selected'),
+  })`));
+  assert.equal(opened.status.department, '业务部');
+  assert.equal(opened.status.repositoryPath, 'smart-shadow/Business');
+  assert.equal(
+    opened.status.url,
+    'https://github.com/smart-shadow/Business/issues',
+  );
+  assert.deepEqual(opened.opens, [{
+    url: 'https://github.com/smart-shadow/Business/issues',
+    target: '_blank',
+    rel: 'noopener noreferrer',
+  }]);
+  assert.equal(opened.selected, 'true');
+
+  await cdp.evaluate(`(() => {
+    document.title = '主管｜chat-type';
+    return true;
+  })()`);
+  await waitFor(async () => await cdp.evaluate(
+    'globalThis.__codexPlusSkill.status().managerIssueTab === null',
+  ));
+  assert.equal(
+    JSON.parse(await cdp.evaluate('JSON.stringify(__managerIssueOpens)'))
+      .length,
+    1,
+  );
+
+  await cdp.evaluate(`(() => {
+    document.querySelector('#side-chat-tab').setAttribute(
+      'aria-selected',
+      'true'
+    );
+    document.querySelector('#browser-tabs [role="tab"]').setAttribute(
+      'aria-selected',
+      'false'
+    );
+    globalThis.__managerIssueTabClicks = 0;
+    document.title = '主管｜业务部';
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.managerIssueTab?.phase === 'switched';
+  });
+  const switched = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__managerIssueOpens.length,
+    clicks: globalThis.__managerIssueTabClicks,
+    selected: document.querySelector(
+      '#browser-tabs [role="tab"]'
+    ).getAttribute('aria-selected'),
+  })`));
+  assert.deepEqual(switched, {
+    opens: 1,
+    clicks: 1,
+    selected: 'true',
+  });
 });

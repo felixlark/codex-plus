@@ -17,3 +17,4 @@ trap - EXIT
 
 printf 'SKILL_INSTALLED=%s\n' "$TARGET"
 jq -r '"SKILL_VERSION=" + .version' "$TARGET/manifest.json"
+CODEX_PLUS_SKILL_ROOT="$TARGET" "$ROOT/scripts/reload-codex-plus"

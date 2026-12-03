@@ -21,7 +21,21 @@
   let newTaskSplit = null;
   let newTaskSplitTimer = null;
   let lastNewTaskSplit = null;
+  let managerIssueTask = null;
   let lastRoute = new URL(location.href).searchParams.get("initialRoute") ?? "/";
+
+  const managerIssueRepositories = new Map([
+    ["办公室", "smart-shadow/Cabinet"],
+    ["人事部", "smart-shadow/Networking"],
+    ["财务部", "smart-shadow/Finance"],
+    ["行政部", "smart-shadow/Executive"],
+    ["业务部", "smart-shadow/Business"],
+    ["科研部", "smart-shadow/Research"],
+    ["工程部", "smart-shadow/Development"],
+    ["宣传部", "smart-shadow/Publication"],
+    ["审计部", "smart-shadow/Censorate"],
+    ["信息部", "smart-shadow/Transmission"],
+  ]);
 
   const style = document.createElement("style");
   style.dataset.codexPlusSkill = "";
@@ -449,6 +463,148 @@
       computed.visibility !== "hidden";
   }
 
+  function managerIssueRepository(title = document.title) {
+    const match = title.trim().match(/^主管｜(.+)$/u);
+    return match ? managerIssueRepositories.get(match[1].trim()) ?? null : null;
+  }
+
+  function normalizedBrowserURL(value) {
+    try {
+      const url = new URL(value);
+      return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+    } catch {
+      return "";
+    }
+  }
+
+  function managerIssueTab(repositoryPath) {
+    const targetURL = normalizedBrowserURL(
+      `https://github.com/${repositoryPath}/issues`
+    );
+    const tabs = [...document.querySelectorAll('[role="tab"]')];
+    const webviews = [
+      ...document.querySelectorAll(
+        "webview[data-browser-sidebar-browser-tab-id]"
+      ),
+    ];
+    const issueLabel = `Issues · ${repositoryPath}`;
+
+    for (const tab of tabs) {
+      const shell = tab.closest("[data-tab-id]");
+      const tabID = shell?.getAttribute("data-tab-id");
+      const webview = tabID
+        ? webviews.find(
+          view => view.getAttribute(
+            "data-browser-sidebar-browser-tab-id"
+          ) === tabID
+        )
+        : null;
+      let currentURL = "";
+      try {
+        currentURL = webview?.getURL?.() ?? webview?.src ?? "";
+      } catch {}
+      if (
+        normalizedBrowserURL(currentURL) === targetURL ||
+        tab.getAttribute("aria-label")?.trim() === issueLabel
+      ) {
+        return tab;
+      }
+    }
+    return null;
+  }
+
+  function activateManagerIssueTab(tab) {
+    const showTabs = [...document.querySelectorAll("button")]
+      .find(button =>
+        button.getAttribute("aria-label") === "Show tabs"
+      );
+    showTabs?.click();
+    tab.scrollIntoView?.({block: "nearest", inline: "nearest"});
+    if (tab.getAttribute("aria-selected") !== "true") tab.click();
+  }
+
+  async function waitForCondition(predicate, timeout = 3_000) {
+    const deadline = Date.now() + timeout;
+    while (!disposed && Date.now() < deadline) {
+      const value = predicate();
+      if (value) return value;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    return null;
+  }
+
+  async function ensureManagerIssueTab(task) {
+    const tabsReady = await waitForCondition(
+      () => document.querySelector(
+        '[role="tab"],[data-app-shell-tab-row="true"],' +
+        'button[aria-label="New tab"]'
+      ),
+      5_000
+    );
+    if (disposed || managerIssueTask !== task) return;
+    if (!tabsReady) {
+      task.phase = "failed";
+      task.lastResult = "tabs-not-ready";
+      return;
+    }
+
+    const existing = managerIssueTab(task.repositoryPath);
+    if (existing) {
+      const selected = existing.getAttribute("aria-selected") === "true";
+      activateManagerIssueTab(existing);
+      task.phase = selected ? "selected" : "switched";
+      task.lastResult = task.phase;
+      task.tabLabel = existing.getAttribute("aria-label");
+      return;
+    }
+
+    task.phase = "opening";
+    const link = document.createElement("a");
+    link.href = task.url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    document.body.append(link);
+    link.click();
+    link.remove();
+
+    const opened = await waitForCondition(
+      () => managerIssueTab(task.repositoryPath),
+      5_000
+    );
+    if (disposed || managerIssueTask !== task) return;
+    if (!opened) {
+      task.phase = "failed";
+      task.lastResult = "tab-not-found";
+      return;
+    }
+    activateManagerIssueTab(opened);
+    task.phase = "opened";
+    task.lastResult = "opened";
+    task.tabLabel = opened.getAttribute("aria-label");
+  }
+
+  function checkManagerIssueTask() {
+    const title = document.title.trim();
+    const repositoryPath = managerIssueRepository(title);
+    if (!repositoryPath) {
+      managerIssueTask = null;
+      return;
+    }
+    if (managerIssueTask?.taskTitle === title) return;
+
+    const task = {
+      taskTitle: title,
+      department: title.slice(title.indexOf("｜") + 1).trim(),
+      repositoryPath,
+      url: `https://github.com/${repositoryPath}/issues`,
+      phase: "pending",
+      lastResult: null,
+      tabLabel: null,
+    };
+    managerIssueTask = task;
+    void ensureManagerIssueTab(task);
+  }
+
   function sideChatTabs() {
     return [...document.querySelectorAll('[role="tab"][aria-label^="Side chat"]')]
       .filter(visible);
@@ -656,6 +812,7 @@
   function mount() {
     queued = false;
     if (disposed) return;
+    checkManagerIssueTask();
     const rails = [
       ...document.querySelectorAll('nav[data-app-navigation-rail="true"]')
     ];
@@ -750,6 +907,11 @@
   function observe() {
     observer?.disconnect();
     observer = new MutationObserver(schedule);
+    observer.observe(document.head ?? document.documentElement, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
     if (footer && toolGroup) {
       observer.observe(footer, { childList: true, subtree: true });
       observer.observe(toolGroup, { childList: true });
@@ -786,6 +948,8 @@
     clearTimeout(newTaskSplitTimer);
     newTaskSplitTimer = null;
     newTaskSplit = null;
+    managerIssueTask = null;
+    globalThis.__codexPlusProjectOrder?.dispose?.();
     style.remove();
     notice?.remove();
     clearTimeout(noticeTimer);
@@ -825,6 +989,8 @@
             button.dataset.smartShadowEntry
           ),
         game: game?.status?.() ?? null,
+        projectOrder:
+          globalThis.__codexPlusProjectOrder?.status?.() ?? null,
         newTaskSplit: {
           pending: Boolean(newTaskSplit),
           attempts: newTaskSplit?.attempts ?? 0,
@@ -832,6 +998,13 @@
             lastNewTaskSplit?.result ?? null,
           last: lastNewTaskSplit,
         },
+        managerIssueTab: managerIssueTask
+          ? {
+            ...managerIssueTask,
+            tabLabel: managerIssueTab(managerIssueTask.repositoryPath)
+              ?.getAttribute("aria-label") ?? managerIssueTask.tabLabel,
+          }
+          : null,
       };
     },
     dispose,

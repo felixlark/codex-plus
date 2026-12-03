@@ -21,10 +21,10 @@ const bundle = readFileSync(
 );
 
 test('Skill bundle contains the full managed window and Codex Plus runtime', () => {
-  assert.equal(manifest.version, '1.1.0');
   assert.equal(bundle.includes('__CODEX_PLUS_VERSION__'), false);
   assert.equal(bundle.includes('__smartShadowManagedWindow'), true);
   assert.equal(bundle.includes('__codexPlusSkill'), true);
+  assert.equal(bundle.includes('__codexPlusProjectOrder'), true);
   assert.equal(bundle.includes(`const VERSION = "${manifest.version}"`), true);
   assert.equal(
     bundle.includes(
