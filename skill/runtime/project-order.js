@@ -307,13 +307,53 @@
     return {priority, labels, unread};
   }
 
-  function apiThreadState(id) {
+  function nativeThreadUnread(row) {
+    const key = Object.keys(row ?? {}).find(name =>
+      name.startsWith("__reactFiber$"),
+    );
+    let fiber = key ? row[key] : null;
+    for (let depth = 0; fiber && depth < 60; depth += 1, fiber = fiber.return) {
+      const props = fiber.memoizedProps;
+      if (typeof props?.isUnread === "boolean") return props.isUnread;
+      if (typeof props?.hasUnreadTurn === "boolean") {
+        return props.hasUnreadTurn;
+      }
+      const summary =
+        props?.threadSummary ??
+        props?.summary ??
+        props?.thread;
+      if (typeof summary?.hasUnreadTurn === "boolean") {
+        return summary.hasUnreadTurn;
+      }
+    }
+    return undefined;
+  }
+
+  function nativeUnreadByThread(scope) {
+    const states = new Map();
+    for (const row of scope?.querySelectorAll?.(
+      "[data-app-action-sidebar-thread-id]",
+    ) ?? []) {
+      const id = threadID(
+        row.getAttribute("data-app-action-sidebar-thread-id"),
+      );
+      if (!id) continue;
+      const unread = nativeThreadUnread(row);
+      if (typeof unread !== "boolean") continue;
+      states.set(id, unread || states.get(id) === true);
+    }
+    return states;
+  }
+
+  function apiThreadState(id, nativeUnread) {
     const record = threadStates.get(id);
     const status = record?.status;
     const unread =
-      typeof record?.unread === "boolean"
-        ? record.unread
-        : Boolean(unreadByThread.get(id));
+      typeof nativeUnread === "boolean"
+        ? nativeUnread
+        : typeof record?.unread === "boolean"
+          ? record.unread
+          : Boolean(unreadByThread.get(id));
     if (status?.type === "systemError") {
       return {
         known: true,
@@ -349,7 +389,12 @@
     }
     if (unread) {
       return {
-        known: Boolean(status || record?.readStateKnown || unreadByThread.has(id)),
+        known: Boolean(
+          status ||
+          record?.readStateKnown ||
+          unreadByThread.has(id) ||
+          typeof nativeUnread === "boolean",
+        ),
         kind: "unread",
         labels: ["unread"],
         priority: 2,
@@ -357,7 +402,11 @@
       };
     }
     return {
-      known: Boolean(status || record?.readStateKnown),
+      known: Boolean(
+        status ||
+        record?.readStateKnown ||
+        typeof nativeUnread === "boolean",
+      ),
       kind: "idle",
       labels: ["idle"],
       priority: 3,
@@ -365,16 +414,17 @@
     };
   }
 
-  function groupActivity(group, header = null) {
+  function groupActivity(group, header = null, scope = null) {
     let priority = 3;
     let unread = false;
     let apiKnown = false;
     const labels = [];
     const keys = Array.isArray(group?.threadKeys) ? group.threadKeys : [];
+    const nativeUnread = nativeUnreadByThread(scope);
     for (const key of keys) {
       const id = threadID(key);
       if (!id) continue;
-      const state = apiThreadState(id);
+      const state = apiThreadState(id, nativeUnread.get(id));
       if (state.known) apiKnown = true;
       priority = Math.min(priority, state.priority);
       unread = unread || state.unread;
@@ -783,7 +833,7 @@
       const identity = identityFor(container, label);
       const group = readGroup(header, label);
       const paths = pathsForProject(label, group);
-      const state = groupActivity(group, header);
+      const state = groupActivity(group, header, item);
       const observed = times.get(identity) ?? 0;
       const catalog = latestCatalogTime(group, paths);
       const timestamp = Math.max(observed, catalog);
@@ -831,7 +881,7 @@
       const identity = projectId
         ? `table:${projectId}`
         : `table-label:${label}`;
-      const state = groupActivity(group);
+      const state = groupActivity(group, null, item);
       const observed = times.get(identity) ?? 0;
       const catalog = Math.max(
         milliseconds(row.modifiedAt),

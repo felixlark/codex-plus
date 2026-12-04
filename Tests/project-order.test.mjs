@@ -33,6 +33,17 @@ function project(name, body = '') {
   `;
 }
 
+function threadRow(threadId, label, unread) {
+  return `
+    <div data-test-thread-row="${label}"
+      data-app-action-sidebar-thread-row=""
+      data-app-action-sidebar-thread-id="local:${threadId}">
+      <span>${label}</span>
+      ${unread ? '<span class="sr-only">Unread</span>' : ''}
+    </div>
+  `;
+}
+
 function section(title, rows) {
   return `
     <div>
@@ -398,6 +409,166 @@ test('Projects prioritizes pending and unread work, then uses update time', asyn
   assert.equal(
     status.details.find(project => project.label === 'idle-unknown').source,
     'none',
+  );
+});
+
+test('native thread-row unread fills an empty app-server read state', async t => {
+  const cdp = await launchRuntime(t);
+  const threadIds = {
+    active: '00000000-0000-4000-8000-000000000041',
+    idle: '00000000-0000-4000-8000-000000000042',
+    unread: '00000000-0000-4000-8000-000000000043',
+  };
+  await cdp.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(
+      section('Projects', [
+        project('unread-only', threadRow(threadIds.unread, 'Unread task', true)),
+        project('idle', threadRow(threadIds.idle, 'Idle task', false)),
+        project('active', threadRow(threadIds.active, 'Active task', false)),
+      ]),
+    )};
+    const groups = {
+      active: {
+        label: 'active',
+        projectId: 'project:active',
+        threadKeys: ['local:${threadIds.active}'],
+      },
+      idle: {
+        label: 'idle',
+        projectId: 'project:idle',
+        threadKeys: ['local:${threadIds.idle}'],
+      },
+      'unread-only': {
+        label: 'unread-only',
+        projectId: 'project:unread-only',
+        threadKeys: ['local:${threadIds.unread}'],
+      },
+    };
+    for (const header of document.querySelectorAll(
+      '[data-app-action-sidebar-project-label][data-app-action-sidebar-project-row]'
+    )) {
+      const label = header.getAttribute(
+        'data-app-action-sidebar-project-label'
+      );
+      header.__reactFiber$test = {
+        memoizedProps: {group: groups[label]},
+        return: null,
+      };
+    }
+    for (const row of document.querySelectorAll(
+      '[data-app-action-sidebar-thread-row]'
+    )) {
+      row.__reactFiber$test = {
+        memoizedProps: {
+          isUnread: row.getAttribute(
+            'data-app-action-sidebar-thread-id'
+          ) === 'local:${threadIds.unread}',
+        },
+        return: null,
+      };
+    }
+    globalThis.electronBridge = {
+      async getInitialSidebarBootstrap() {
+        return {
+          catalogEntries: [
+            {
+              hostId: 'local',
+              threadId: '${threadIds.active}',
+              cwd: '/work/active',
+              sourceUpdatedAt: 100,
+              sourceRecencyAt: 100,
+            },
+            {
+              hostId: 'local',
+              threadId: '${threadIds.idle}',
+              cwd: '/work/idle',
+              sourceUpdatedAt: 900,
+              sourceRecencyAt: 900,
+            },
+            {
+              hostId: 'local',
+              threadId: '${threadIds.unread}',
+              cwd: '/work/unread-only',
+              sourceUpdatedAt: 500,
+              sourceRecencyAt: 500,
+            },
+          ],
+          workspaceRootOptions: {
+            labels: {
+              '/work/active': 'active',
+              '/work/idle': 'idle',
+              '/work/unread-only': 'unread-only',
+            },
+          },
+        };
+      },
+      async sendMessageFromView(message) {
+        const request = message.request;
+        const ids = request.params?.includedThreadIds ?? [];
+        const response = {
+          id: request.id,
+          result: {
+            data: ids.map(id => ({
+              id,
+              recencyAt: id === '${threadIds.active}'
+                ? 100
+                : id === '${threadIds.idle}'
+                  ? 900
+                  : 500,
+              status: id === '${threadIds.active}'
+                ? {activeFlags: [], type: 'active'}
+                : {type: 'idle'},
+              updatedAt: id === '${threadIds.active}'
+                ? 100
+                : id === '${threadIds.idle}'
+                  ? 900
+                  : 500,
+            })),
+            readStates: Object.fromEntries(ids.map(id => [
+              id,
+              {firstUnread: null, revision: 'initial:' + id},
+            ])),
+          },
+        };
+        queueMicrotask(() => window.dispatchEvent(new MessageEvent(
+          'message',
+          {data: {hostId: 'local', message: response, type: 'mcp-response'}},
+        )));
+        return undefined;
+      },
+    };
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = await cdp.evaluate(
+      'globalThis.__codexPlusProjectOrder.status()',
+    );
+    return status.phase === 'active' &&
+      status.threadStatus.ready &&
+      JSON.stringify(
+        await cdp.evaluate(visibleOrderExpression('Projects')),
+      ) === JSON.stringify(['active', 'unread-only', 'idle']);
+  });
+  const status = await cdp.evaluate(
+    'globalThis.__codexPlusProjectOrder.status()',
+  );
+  const unread = status.details.find(project => project.label === 'unread-only');
+  assert.equal(unread.priority, 2);
+  assert.equal(unread.unread, true);
+
+  await cdp.evaluate(`(() => {
+    const row = document.querySelector(
+      '[data-test-thread-row="Unread task"]'
+    );
+    row.__reactFiber$test.memoizedProps.isUnread = false;
+    row.classList.add('is-read');
+    return true;
+  })()`);
+  await waitFor(async () =>
+    JSON.stringify(
+      await cdp.evaluate(visibleOrderExpression('Projects')),
+    ) === JSON.stringify(['active', 'idle', 'unread-only']),
   );
 });
 
@@ -1260,6 +1431,20 @@ async function installTableFixture(cdp, definitions = TABLE_DEFINITIONS) {
       const row = wrapper.querySelector('[data-project-row]');
       const toggle = wrapper.querySelector('[data-action="toggle"]');
       const content = wrapper.querySelector('[data-expanded-content]');
+      if (typeof definition.domUnread === 'boolean') {
+        const child = document.createElement('div');
+        child.dataset.testThreadRow = definition.id;
+        child.dataset.appActionSidebarThreadRow = '';
+        child.dataset.appActionSidebarThreadId =
+          'local:' + definition.threadId;
+        child.innerHTML = '<span>Child task</span>' +
+          (definition.domUnread ? '<span class="sr-only">Unread</span>' : '');
+        child.__reactFiber$test = {
+          memoizedProps: {isUnread: definition.domUnread},
+          return: null,
+        };
+        content.prepend(child);
+      }
       row.__reactFiber$test = {
         memoizedProps: {
           row: {
@@ -1516,6 +1701,53 @@ test('new Projects table keeps visual, DOM, and Tab order aligned', async t => {
       `Tab ${index + 1} follows the updated order`,
     );
   }
+});
+
+test('the new Projects table reads native child unread state', async t => {
+  const cdp = await launchRuntime(t);
+  await installTableFixture(cdp, [
+    {
+      domUnread: false,
+      id: 'idle',
+      modifiedAt: 900,
+      name: 'Idle',
+      status: {type: 'idle'},
+      threadId: TABLE_THREAD.idle,
+      unread: false,
+      updatedAt: 900,
+    },
+    {
+      domUnread: true,
+      id: 'unread-only',
+      modifiedAt: 500,
+      name: 'Unread Only',
+      status: {type: 'idle'},
+      threadId: TABLE_THREAD.unreadOne,
+      unread: false,
+      updatedAt: 500,
+    },
+    {
+      domUnread: false,
+      id: 'codex-plus',
+      modifiedAt: 90,
+      name: 'Codex Plus',
+      status: {type: 'active', activeFlags: []},
+      threadId: TABLE_THREAD.codexPlus,
+      unread: false,
+      updatedAt: 90,
+    },
+  ]);
+  await cdp.evaluate(RUNTIME);
+  const expected = ['codex-plus', 'unread-only', 'idle'];
+  await waitForOrderedTable(cdp, expected);
+  const status = await cdp.evaluate(
+    'globalThis.__codexPlusProjectOrder.status()',
+  );
+  const unread = status.surfaces.table.projects.find(
+    project => project.label === 'Unread Only',
+  );
+  assert.equal(unread.priority, 2);
+  assert.equal(unread.unread, true);
 });
 
 test('new rows, React-style rerenders, and dispose preserve node identity', async t => {
