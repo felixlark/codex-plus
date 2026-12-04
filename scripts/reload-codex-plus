@@ -29,7 +29,16 @@ tell application "System Events"
     repeat with candidateWindow in windows
       set reloadButton to missing value
       try
-        set reloadButton to first button of toolbar 1 of candidateWindow whose description is "重载 Codex Plus"
+        repeat with candidateButton in buttons of toolbar 1 of candidateWindow
+          set buttonDescription to missing value
+          try
+            set buttonDescription to description of candidateButton as text
+          end try
+          if buttonDescription is not missing value and (buttonDescription is "重载 Codex Plus" or buttonDescription starts with "重载 Codex Plus (") then
+            set reloadButton to candidateButton
+            exit repeat
+          end if
+        end repeat
       end try
       if reloadButton is not missing value then
         set buttonStatus to missing value
@@ -70,7 +79,16 @@ tell application "System Events"
     repeat with candidateWindow in windows
       set reloadButton to missing value
       try
-        set reloadButton to first button of toolbar 1 of candidateWindow whose description is "重载 Codex Plus"
+        repeat with candidateButton in buttons of toolbar 1 of candidateWindow
+          set buttonDescription to missing value
+          try
+            set buttonDescription to description of candidateButton as text
+          end try
+          if buttonDescription is not missing value and (buttonDescription is "重载 Codex Plus" or buttonDescription starts with "重载 Codex Plus (") then
+            set reloadButton to candidateButton
+            exit repeat
+          end if
+        end repeat
       end try
       if reloadButton is not missing value then
         set buttonStatus to missing value
