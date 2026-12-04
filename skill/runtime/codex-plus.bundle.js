@@ -4004,6 +4004,7 @@
     const signature = ids.join("|");
     if (!signature || signature === statusSignature) return;
     statusSignature = signature;
+    statusGeneration += 1;
     statusPending = true;
     statusError = "";
     clearTimeout(statusTimer);
