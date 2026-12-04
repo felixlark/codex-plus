@@ -1098,6 +1098,7 @@
   let disposed = false;
   let queued = false;
   let observer = null;
+  let mainThreadObserver = null;
   let footer = null;
   let toolGroup = null;
   let settingsButton = null;
@@ -1112,7 +1113,7 @@
   let lastNewTaskSplit = null;
   let issueNavigationTask = null;
   let issueNavigationState = null;
-  let issueNavigationTitle = null;
+  let issueNavigationKey = null;
   let issueNavigationGeneration = 0;
   let localHomeDirectoryPromise = null;
   let appServerRequestSequence = 0;
@@ -1581,6 +1582,23 @@
     return match?.[1].toLowerCase() ?? "";
   }
 
+  function visibleMainThreadIDs() {
+    const ids = [];
+    for (const host of [...document.querySelectorAll(
+      '[data-pip-anchor-host="codex-main-thread"]'
+    )].filter(visible)) {
+      for (const node of host.querySelectorAll(
+        "[data-above-composer-conversation-id]"
+      )) {
+        const id = threadID(
+          node.getAttribute("data-above-composer-conversation-id")
+        );
+        if (id) ids.push(id);
+      }
+    }
+    return [...new Set(ids)];
+  }
+
   function activityThreadIDs(title) {
     const buttons = [...document.querySelectorAll(
       '[data-slot="thread-summary-panel-item-button"]'
@@ -1708,8 +1726,19 @@
       .catch(() => null);
   }
 
-  async function currentTaskIdentity(title) {
+  async function currentTaskIdentity(title, mainThreadId = "") {
     const rows = currentTaskRows(title);
+    if (mainThreadId) {
+      const bootstrap = await sidebarBootstrap();
+      const entry = bootstrap?.catalogEntries?.find(
+        candidate => threadID(candidate.threadId) === mainThreadId
+      );
+      return {
+        threadId: mainThreadId,
+        cwd: typeof entry?.cwd === "string" ? entry.cwd : "",
+        rows,
+      };
+    }
     const selectedIDs = uniqueThreadIDs(rows);
     if (selectedIDs.length > 1) {
       return {
@@ -1987,10 +2016,10 @@
     };
   }
 
-  async function resolveIssueNavigation(title) {
+  async function resolveIssueNavigation(title, mainThreadId = "") {
     const specialist = title.match(/^专员 #([1-9][0-9]*)｜(.+)$/u);
     if (specialist) {
-      const identity = await currentTaskIdentity(title);
+      const identity = await currentTaskIdentity(title, mainThreadId);
       if (!identity.threadId) {
         return {target: null, reason: identity.reason};
       }
@@ -2032,7 +2061,7 @@
       };
     }
 
-    const identity = await currentTaskIdentity(title);
+    const identity = await currentTaskIdentity(title, mainThreadId);
     if (!identity.threadId) {
       return {target: null, reason: identity.reason};
     }
@@ -2168,8 +2197,16 @@
 
   async function checkIssueNavigation() {
     const title = document.title.trim();
-    if (issueNavigationTitle === title) return;
-    issueNavigationTitle = title;
+    const mainThreadIDs = visibleMainThreadIDs();
+    const mainThreadId = mainThreadIDs.length === 1
+      ? mainThreadIDs[0]
+      : "";
+    const mainThreadState = mainThreadIDs.length === 1
+      ? mainThreadId
+      : mainThreadIDs.length === 0 ? "$none" : "$ambiguous";
+    const navigationKey = `${mainThreadState}\n${title}`;
+    if (issueNavigationKey === navigationKey) return;
+    issueNavigationKey = navigationKey;
     const generation = ++issueNavigationGeneration;
     issueNavigationTask = null;
     issueNavigationState = {
@@ -2177,11 +2214,18 @@
       phase: "resolving",
       lastResult: null,
     };
-    const resolution = await resolveIssueNavigation(title);
+    const resolution = mainThreadIDs.length > 1
+      ? {target: null, reason: "thread-binding-ambiguous"}
+      : await resolveIssueNavigation(title, mainThreadId);
+    const currentMainThreadIDs = visibleMainThreadIDs();
+    const currentMainThreadState = currentMainThreadIDs.length === 1
+      ? currentMainThreadIDs[0]
+      : currentMainThreadIDs.length === 0 ? "$none" : "$ambiguous";
     if (
       disposed ||
       generation !== issueNavigationGeneration ||
-      document.title.trim() !== title
+      document.title.trim() !== title ||
+      currentMainThreadState !== mainThreadState
     ) {
       return;
     }
@@ -2336,6 +2380,7 @@
 
   function handleNewTaskClick(event) {
     if (disposed) return;
+    schedule();
     const button = event.target?.closest?.("button[aria-label]");
     if (!button || button.disabled ||
         button.getAttribute("aria-disabled") === "true") {
@@ -2525,6 +2570,17 @@
         subtree: true,
       });
     }
+    mainThreadObserver?.disconnect();
+    mainThreadObserver = new MutationObserver(schedule);
+    for (const host of document.querySelectorAll(
+      '[data-pip-anchor-host="codex-main-thread"]'
+    )) {
+      mainThreadObserver.observe(host, {
+        attributes: true,
+        attributeFilter: ["data-above-composer-conversation-id"],
+        subtree: true,
+      });
+    }
   }
 
   function dispose() {
@@ -2532,6 +2588,8 @@
     disposed = true;
     observer?.disconnect();
     observer = null;
+    mainThreadObserver?.disconnect();
+    mainThreadObserver = null;
     game?.dispose?.();
     game = null;
     if (ownsSettingsButton) settingsButton?.remove();
@@ -2550,7 +2608,7 @@
     newTaskSplit = null;
     issueNavigationTask = null;
     issueNavigationState = null;
-    issueNavigationTitle = null;
+    issueNavigationKey = null;
     issueNavigationGeneration += 1;
     localHomeDirectoryPromise = null;
     if (appServerMessageListener) {
