@@ -30,6 +30,7 @@
   let appServerRequestSequence = 0;
   let appServerMessageListener = null;
   const appServerPending = new Map();
+  const issueTargetByTabID = new Map();
   let lastRoute = new URL(location.href).searchParams.get("initialRoute") ?? "/";
 
   const departmentIssueRepositories = new Map([
@@ -1007,25 +1008,50 @@
       ?.click();
   }
 
+  function browserTabID(tab) {
+    return tab.closest("[data-tab-id]")
+      ?.getAttribute("data-tab-id") ?? "";
+  }
+
+  function browserTabWebview(tab) {
+    const tabID = browserTabID(tab);
+    return tabID
+      ? [...document.querySelectorAll(
+        "webview[data-browser-sidebar-browser-tab-id]"
+      )].find(
+        view => view.getAttribute(
+          "data-browser-sidebar-browser-tab-id"
+        ) === tabID
+      ) ?? null
+      : null;
+  }
+
+  function browserTabIDs() {
+    return new Set(
+      [...document.querySelectorAll('[role="tab"]')]
+        .map(browserTabID)
+        .filter(Boolean)
+    );
+  }
+
+  function newBrowserTabs(tabsBefore) {
+    return [...document.querySelectorAll('[role="tab"]')]
+      .filter(tab => {
+        const tabID = browserTabID(tab);
+        return tabID && !tabsBefore.has(tabID);
+      });
+  }
+
   function issueTab(task) {
     const targetURL = normalizedBrowserURL(task.targetURL);
     const tabs = [...document.querySelectorAll('[role="tab"]')];
-    const webviews = [
-      ...document.querySelectorAll(
-        "webview[data-browser-sidebar-browser-tab-id]"
-      ),
-    ];
 
     for (const tab of tabs) {
-      const shell = tab.closest("[data-tab-id]");
-      const tabID = shell?.getAttribute("data-tab-id");
-      const webview = tabID
-        ? webviews.find(
-          view => view.getAttribute(
-            "data-browser-sidebar-browser-tab-id"
-          ) === tabID
-        )
-        : null;
+      const tabID = browserTabID(tab);
+      if (tabID && issueTargetByTabID.get(tabID) === targetURL) {
+        return tab;
+      }
+      const webview = browserTabWebview(tab);
       let currentURL = "";
       try {
         currentURL = webview?.getURL?.() ?? webview?.src ?? "";
@@ -1037,10 +1063,106 @@
           tab.getAttribute("aria-label")?.trim() === task.tabLabel
         )
       ) {
+        if (tabID) issueTargetByTabID.set(tabID, targetURL);
         return tab;
       }
     }
     return null;
+  }
+
+  function waitForNewTabNavigation(task, tab, tabsBefore, timeout = 5_000) {
+    const targetURL = normalizedBrowserURL(task.targetURL);
+    const navigationEvents = [
+      "did-start-navigation",
+      "did-navigate",
+      "did-navigate-in-page",
+    ];
+    return new Promise(resolve => {
+      let webview = null;
+      let settled = false;
+      let timer = null;
+      let poll = null;
+
+      const detach = () => {
+        if (!webview) return;
+        for (const type of navigationEvents) {
+          webview.removeEventListener(type, handleNavigation);
+        }
+        webview = null;
+      };
+      const finish = matched => {
+        if (settled) return;
+        settled = true;
+        clearInterval(poll);
+        clearTimeout(timer);
+        detach();
+        resolve(matched);
+      };
+      const markTarget = () => {
+        const tabID = browserTabID(tab);
+        if (tabID) issueTargetByTabID.set(tabID, targetURL);
+      };
+      const handleNavigation = event => {
+        if (event?.isMainFrame === false) return;
+        if (
+          normalizedBrowserURL(event?.url ?? event?.validatedURL) ===
+            targetURL
+        ) {
+          markTarget();
+          finish(true);
+        }
+      };
+      const check = () => {
+        if (disposed || issueNavigationTask !== task || !tab.isConnected) {
+          finish(false);
+          return;
+        }
+        const created = newBrowserTabs(tabsBefore);
+        if (created.length !== 1 || created[0] !== tab) {
+          finish(false);
+          return;
+        }
+        const candidate = browserTabWebview(tab);
+        if (candidate && candidate !== webview) {
+          detach();
+          webview = candidate;
+          for (const type of navigationEvents) {
+            webview.addEventListener(type, handleNavigation);
+          }
+        }
+        let currentURL = "";
+        try {
+          currentURL = webview?.getURL?.() ?? "";
+        } catch {}
+        if (normalizedBrowserURL(currentURL) === targetURL) {
+          markTarget();
+          finish(true);
+        }
+      };
+
+      poll = setInterval(check, 50);
+      timer = setTimeout(() => finish(false), timeout);
+      check();
+    });
+  }
+
+  async function waitForOpenedIssueTab(task, tabsBefore) {
+    const opened = await waitForCondition(
+      () => {
+        const existing = issueTab(task);
+        if (existing) return {tab: existing, created: false};
+        const created = newBrowserTabs(tabsBefore);
+        return created.length === 1
+          ? {tab: created[0], created: true}
+          : null;
+      },
+      5_000
+    );
+    if (!opened) return null;
+    if (!opened.created) return opened.tab;
+    return await waitForNewTabNavigation(task, opened.tab, tabsBefore)
+      ? opened.tab
+      : null;
   }
 
   function activateIssueTab(tab) {
@@ -1089,6 +1211,7 @@
     }
 
     task.phase = "opening";
+    const tabsBefore = browserTabIDs();
     const link = document.createElement("a");
     link.href = task.url;
     link.target = "_blank";
@@ -1097,10 +1220,7 @@
     link.click();
     link.remove();
 
-    const opened = await waitForCondition(
-      () => issueTab(task),
-      5_000
-    );
+    const opened = await waitForOpenedIssueTab(task, tabsBefore);
     if (disposed || issueNavigationTask !== task) return;
     if (!opened) {
       task.phase = "failed";
@@ -1554,6 +1674,7 @@
       pending.reject(new Error("Codex Plus 已卸载"));
     }
     appServerPending.clear();
+    issueTargetByTabID.clear();
     globalThis.__codexPlusProjectOrder?.dispose?.();
     style.remove();
     notice?.remove();

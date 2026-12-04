@@ -492,6 +492,75 @@ async function installRightPanelThread(cdp, {
   })()`);
 }
 
+async function installDelayedBrowserTabBehavior(cdp, {
+  finalURL,
+  finalLabel,
+}) {
+  await cdp.evaluate(`(() => {
+    const nativeAnchorClick = HTMLAnchorElement.prototype.click;
+    globalThis.__delayedTabNavigation = {
+      eventAt: null,
+      eventURL: null,
+      finalURL: null,
+    };
+    HTMLAnchorElement.prototype.click = function() {
+      if (!this.target) return nativeAnchorClick.call(this);
+      const openedURL = this.href;
+      globalThis.__issueNavigationOpens.push({
+        url: openedURL,
+        target: this.target,
+        rel: this.rel,
+      });
+      const id = 'browser-tab-delayed-navigation';
+      const tab = document.createElement('button');
+      tab.type = 'button';
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-label', 'github.com');
+      tab.setAttribute('aria-selected', 'false');
+      tab.addEventListener('click', () => {
+        globalThis.__issueNavigationTabClicks++;
+        globalThis.__activateBrowserTab(tab);
+      });
+      const shell = document.createElement('div');
+      shell.dataset.tabId = id;
+      shell.append(tab);
+      document.querySelector('#browser-tabs').append(shell);
+      globalThis.__activateBrowserTab(tab);
+      setTimeout(() => {
+        const webview = document.createElement('webview');
+        webview.setAttribute(
+          'data-browser-sidebar-browser-tab-id',
+          id
+        );
+        let finalURL = '';
+        let ready = false;
+        webview.getURL = () => {
+          if (!ready) throw new Error('webview-not-ready');
+          return finalURL;
+        };
+        document.querySelector('#browser-pages').append(webview);
+        setTimeout(() => {
+          const event = new Event('did-start-navigation');
+          Object.defineProperties(event, {
+            url: {value: openedURL},
+            isMainFrame: {value: true},
+          });
+          globalThis.__delayedTabNavigation.eventAt = performance.now();
+          globalThis.__delayedTabNavigation.eventURL = openedURL;
+          webview.dispatchEvent(event);
+        }, 50);
+        setTimeout(() => {
+          finalURL = ${JSON.stringify(finalURL)};
+          ready = true;
+          globalThis.__delayedTabNavigation.finalURL = finalURL;
+          tab.setAttribute('aria-label', ${JSON.stringify(finalLabel)});
+        }, 1_000);
+      }, 100);
+    };
+    return true;
+  })()`);
+}
+
 test('Codex Plus Skill reuses one settings entry and disposes cleanly', async t => {
   const {cdp} = await launchRuntime(t);
   await cdp.evaluate(`(() => {
@@ -1228,6 +1297,192 @@ test('specialists open only their verified Issue detail and reuse that tab', asy
       clicks: globalThis.__issueNavigationTabClicks,
     })`)),
     {opens: 1, clicks: 1},
+  );
+});
+
+test('new Issue tabs are claimed from navigation before the webview URL is readable', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜导航事件归属';
+  const threadId = '00000000-0000-4000-8000-000000000193';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await installDelayedBrowserTabBehavior(cdp, {
+    finalURL: 'https://github.com/example/alpha/pull/67',
+    finalLabel: 'Pull #67 · example/alpha',
+  });
+  await cdp.evaluate(RUNTIME);
+
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  const opened = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    status: globalThis.__codexPlusSkill.status().issueNavigation,
+    opens: globalThis.__issueNavigationOpens.map(item => item.url),
+    tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+      .map(tab => ({
+        label: tab.getAttribute('aria-label'),
+        selected: tab.getAttribute('aria-selected'),
+      })),
+    navigation: globalThis.__delayedTabNavigation,
+  })`));
+  assert.deepEqual(opened.opens, [targetURL]);
+  assert.equal(opened.navigation.eventURL, targetURL);
+  assert.equal(opened.navigation.finalURL, null);
+  assert.equal(opened.tabs.length, 1);
+  assert.equal(opened.tabs[0].selected, 'true');
+  assert.equal(opened.status.phase, 'opened');
+
+  await wait(1_100);
+  assert.equal(
+    JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__delayedTabNavigation.finalURL)',
+    )),
+    'https://github.com/example/alpha/pull/67',
+  );
+  await cdp.evaluate('globalThis.__issueNavigationOpens = []');
+  await cdp.evaluate(`(() => {
+    document.title = '普通任务';
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'ordinary-task';
+  });
+  await cdp.evaluate(`(() => {
+    document.title = ${JSON.stringify(title)};
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'selected';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens,
+      tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+        .map(tab => ({
+          label: tab.getAttribute('aria-label'),
+          selected: tab.getAttribute('aria-selected'),
+        })),
+    })`)),
+    {
+      opens: [],
+      tabs: [{
+        label: 'Pull #67 · example/alpha',
+        selected: 'true',
+      }],
+    },
+  );
+});
+
+test('manager Issue lists use navigation events when the new tab URL is not ready', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '主管｜Codex Plus';
+  const threadId = '00000000-0000-4000-8000-000000000194';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/beta',
+    project: {
+      projectId: 'project-beta',
+      label: 'beta',
+      path: '/work/beta',
+      rootPaths: ['/work/beta'],
+      threadKeys: [`local:${threadId}`],
+      gitRepos: [{
+        ownerRepo: {owner: 'example', repoName: 'beta'},
+        root: '/work/beta',
+        repoPath: '',
+      }],
+    },
+  });
+  await installDelayedBrowserTabBehavior(cdp, {
+    finalURL: 'https://github.com/example/beta/issues?q=is%3Aopen',
+    finalLabel: 'example/beta: Issues',
+  });
+  await cdp.evaluate(RUNTIME);
+
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened' &&
+      status.issueNavigation?.repositoryPath === 'example/beta';
+  });
+  const opened = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    status: globalThis.__codexPlusSkill.status().issueNavigation,
+    opens: globalThis.__issueNavigationOpens.map(item => item.url),
+    tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+      .map(tab => ({
+        label: tab.getAttribute('aria-label'),
+        selected: tab.getAttribute('aria-selected'),
+      })),
+    navigation: globalThis.__delayedTabNavigation,
+  })`));
+  assert.equal(opened.status.source, 'project-cwd');
+  assert.deepEqual(opened.opens, [
+    'https://github.com/example/beta/issues',
+  ]);
+  assert.equal(
+    opened.navigation.eventURL,
+    'https://github.com/example/beta/issues',
+  );
+  assert.equal(opened.navigation.finalURL, null);
+  assert.equal(opened.tabs.length, 1);
+  assert.equal(opened.tabs[0].selected, 'true');
+
+  await wait(1_100);
+  await cdp.evaluate('globalThis.__issueNavigationOpens = []');
+  await cdp.evaluate(`(() => {
+    document.title = '普通任务';
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'ordinary-task';
+  });
+  await cdp.evaluate(`(() => {
+    document.title = ${JSON.stringify(title)};
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'selected';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens,
+      tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+        .map(tab => tab.getAttribute('aria-label')),
+    })`)),
+    {
+      opens: [],
+      tabs: ['example/beta: Issues'],
+    },
   );
 });
 
