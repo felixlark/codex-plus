@@ -387,6 +387,7 @@ async function switchToActivityTask(cdp, {
   mainThreadId = threadId,
   preserveRows = false,
   dispatchRoute = true,
+  replaceMainThreadAfterClick = false,
 }) {
   await cdp.evaluate(`(() => {
     if (!${JSON.stringify(preserveRows)}) {
@@ -395,17 +396,20 @@ async function switchToActivityTask(cdp, {
     for (const node of document.querySelectorAll(
       '[data-fixture-activity-task]'
     )) node.remove();
-    document.querySelector('[data-fixture-main-thread]')?.remove();
-    if (${JSON.stringify(mainThreadId)}) {
+    const installMainThread = id => {
+      document.querySelector('[data-fixture-main-thread]')?.remove();
+      if (!id) return;
       const host = document.createElement('div');
       host.dataset.fixtureMainThread = '';
       host.dataset.pipAnchorHost = 'codex-main-thread';
       host.style.cssText = 'position:fixed;inset:0;pointer-events:none;';
       const marker = document.createElement('div');
-      marker.dataset.aboveComposerConversationId =
-        ${JSON.stringify(mainThreadId)};
+      marker.dataset.aboveComposerConversationId = id;
       host.append(marker);
       document.body.append(host);
+    };
+    if (!${JSON.stringify(replaceMainThreadAfterClick)}) {
+      installMainThread(${JSON.stringify(mainThreadId)});
     }
     const button = document.createElement('button');
     button.type = 'button';
@@ -427,6 +431,14 @@ async function switchToActivityTask(cdp, {
     };
     document.body.append(button);
     document.title = ${JSON.stringify(title)};
+    if (${JSON.stringify(replaceMainThreadAfterClick)}) {
+      button.addEventListener('click', () => {
+        setTimeout(
+          () => installMainThread(${JSON.stringify(mainThreadId)}),
+          0
+        );
+      }, {once: true});
+    }
     if (${JSON.stringify(dispatchRoute)}) {
       window.dispatchEvent(new Event('popstate'));
     } else {
@@ -1314,6 +1326,7 @@ test('Activity View uses the visible main-thread identity for same-title switche
     threadId: secondThreadId,
     preserveRows: true,
     dispatchRoute: false,
+    replaceMainThreadAfterClick: true,
   });
   await waitFor(async () => {
     const status = JSON.parse(await cdp.evaluate(
@@ -1397,6 +1410,7 @@ test('same-title manager switches cannot reuse another project row', async t => 
     threadId: secondThreadId,
     preserveRows: true,
     dispatchRoute: false,
+    replaceMainThreadAfterClick: true,
   });
   await waitFor(async () => {
     const status = JSON.parse(await cdp.evaluate(

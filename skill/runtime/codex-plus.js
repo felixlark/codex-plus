@@ -1462,6 +1462,22 @@
     queueMicrotask(mount);
   }
 
+  function mainThreadMutation(record) {
+    if (record.type === "attributes") {
+      return record.target.hasAttribute(
+        "data-above-composer-conversation-id"
+      );
+    }
+    if (record.type !== "childList") return false;
+    const selector =
+      '[data-pip-anchor-host="codex-main-thread"],' +
+      "[data-above-composer-conversation-id]";
+    return [...record.addedNodes, ...record.removedNodes].some(node =>
+      node.nodeType === Node.ELEMENT_NODE &&
+      (node.matches(selector) || node.querySelector(selector))
+    );
+  }
+
   function observe() {
     observer?.disconnect();
     observer = new MutationObserver(schedule);
@@ -1484,16 +1500,19 @@
       });
     }
     mainThreadObserver?.disconnect();
-    mainThreadObserver = new MutationObserver(schedule);
-    for (const host of document.querySelectorAll(
-      '[data-pip-anchor-host="codex-main-thread"]'
-    )) {
-      mainThreadObserver.observe(host, {
-        attributes: true,
-        attributeFilter: ["data-above-composer-conversation-id"],
-        subtree: true,
-      });
-    }
+    mainThreadObserver = new MutationObserver(records => {
+      if (records.some(mainThreadMutation)) schedule();
+    });
+    const mainRoot =
+      document.querySelector('[data-app-shell-focus-area="main"]') ??
+      document.querySelector("[data-app-shell-main-content-layout]") ??
+      document.body;
+    mainThreadObserver.observe(mainRoot, {
+      attributes: true,
+      attributeFilter: ["data-above-composer-conversation-id"],
+      childList: true,
+      subtree: true,
+    });
   }
 
   function dispose() {
