@@ -1088,7 +1088,7 @@
 })()
 ;
 (() => {
-  const VERSION = "1.3.2";
+  const VERSION = "1.3.3";
   const old = globalThis.__codexPlusSkill;
   old?.dispose?.();
   try {
@@ -1583,10 +1583,15 @@
   }
 
   function visibleMainThreadIDs() {
-    const ids = [];
+    const mainIDs = [];
+    const unclassifiedIDs = [];
     for (const host of [...document.querySelectorAll(
       '[data-pip-anchor-host="codex-main-thread"]'
     )].filter(visible)) {
+      const focusArea = host.closest("[data-app-shell-focus-area]")
+        ?.getAttribute("data-app-shell-focus-area");
+      if (focusArea === "right-panel") continue;
+      const ids = focusArea === "main" ? mainIDs : unclassifiedIDs;
       for (const node of host.querySelectorAll(
         "[data-above-composer-conversation-id]"
       )) {
@@ -1596,7 +1601,7 @@
         if (id) ids.push(id);
       }
     }
-    return [...new Set(ids)];
+    return [...new Set(mainIDs.length ? mainIDs : unclassifiedIDs)];
   }
 
   function activityThreadIDs(title) {
