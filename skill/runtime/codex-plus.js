@@ -25,7 +25,6 @@
   let issueNavigationState = null;
   let issueNavigationTitle = null;
   let issueNavigationGeneration = 0;
-  let sidebarBootstrapPromise = null;
   let localHomeDirectoryPromise = null;
   let appServerRequestSequence = 0;
   let appServerMessageListener = null;
@@ -493,6 +492,34 @@
     return match?.[1].toLowerCase() ?? "";
   }
 
+  function activityThreadIDs(title) {
+    const buttons = [...document.querySelectorAll(
+      '[data-slot="thread-summary-panel-item-button"]'
+    )].filter(button =>
+      (
+        button.querySelector(
+          '[data-slot="thread-summary-panel-item-label"]'
+        )?.textContent ?? ""
+      ).trim() === title
+    );
+    const ids = [];
+    for (const button of buttons) {
+      const key = Object.keys(button).find(
+        name => name.startsWith("__reactFiber$")
+      );
+      let fiber = key ? button[key] : null;
+      for (let depth = 0; fiber && depth < 8; depth += 1, fiber = fiber.return) {
+        const task = fiber.memoizedProps?.task;
+        if (task?.kind === "codex" && task?.target === "local") {
+          const id = threadID(task.id);
+          if (id) ids.push(id);
+          break;
+        }
+      }
+    }
+    return [...new Set(ids)];
+  }
+
   function currentTaskRows(title) {
     const rows = [...document.querySelectorAll(
       "[data-app-action-sidebar-thread-row]"
@@ -587,12 +614,9 @@
   }
 
   async function sidebarBootstrap() {
-    if (!sidebarBootstrapPromise) {
-      sidebarBootstrapPromise = Promise.resolve()
-        .then(() => globalThis.electronBridge?.getInitialSidebarBootstrap?.())
-        .catch(() => null);
-    }
-    return sidebarBootstrapPromise;
+    return Promise.resolve()
+      .then(() => globalThis.electronBridge?.getInitialSidebarBootstrap?.())
+      .catch(() => null);
   }
 
   async function currentTaskIdentity(title) {
@@ -612,6 +636,25 @@
       );
       return {
         threadId: selectedIDs[0],
+        cwd: typeof entry?.cwd === "string" ? entry.cwd : "",
+        rows,
+      };
+    }
+    const activityIDs = activityThreadIDs(title);
+    if (activityIDs.length > 1) {
+      return {
+        threadId: null,
+        reason: "thread-binding-ambiguous",
+        rows,
+      };
+    }
+    if (activityIDs.length === 1) {
+      const bootstrap = await sidebarBootstrap();
+      const entry = bootstrap?.catalogEntries?.find(
+        candidate => threadID(candidate.threadId) === activityIDs[0]
+      );
+      return {
+        threadId: activityIDs[0],
         cwd: typeof entry?.cwd === "string" ? entry.cwd : "",
         rows,
       };
@@ -660,6 +703,41 @@
       };
     }
     return null;
+  }
+
+  function githubRepositoryPath(remoteURL) {
+    if (typeof remoteURL !== "string") return null;
+    const value = remoteURL.trim();
+    const match =
+      /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https:\/\/github\.com\/)([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/u
+        .exec(value);
+    if (!match || [".", ".."].includes(match[2])) return null;
+    return `${match[1]}/${match[2]}`;
+  }
+
+  async function repositoryForThread(threadId, title) {
+    if (!threadID(threadId)) return null;
+    try {
+      const result = await appServerRequest("thread/read", {
+        threadId,
+        includeTurns: false,
+      });
+      const thread = result?.thread;
+      if (
+        threadID(thread?.id) !== threadId ||
+        (thread?.name ?? "").trim() !== title
+      ) {
+        return null;
+      }
+      const repositoryPath = githubRepositoryPath(
+        thread?.gitInfo?.originUrl
+      );
+      return repositoryPath
+        ? {repositoryPath, source: "thread-git"}
+        : null;
+    } catch {
+      return null;
+    }
   }
 
   function issueURL(value) {
@@ -869,7 +947,8 @@
     if (!identity.threadId) {
       return {target: null, reason: identity.reason};
     }
-    const repository = projectIssueRepository(identity);
+    const repository = projectIssueRepository(identity) ??
+      await repositoryForThread(identity.threadId, title);
     if (!repository) {
       return {target: null, reason: "project-repository-unavailable"};
     }
@@ -1384,7 +1463,6 @@
     issueNavigationState = null;
     issueNavigationTitle = null;
     issueNavigationGeneration += 1;
-    sidebarBootstrapPromise = null;
     localHomeDirectoryPromise = null;
     if (appServerMessageListener) {
       window.removeEventListener("message", appServerMessageListener);

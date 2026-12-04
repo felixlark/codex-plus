@@ -193,11 +193,13 @@ async function installIssueNavigationFixture(cdp, {
   project = null,
   catalogCwd = '',
   binding = null,
+  threadResponses = null,
 }) {
   const resolvedCwd = catalogCwd || project?.path || '';
   await cdp.evaluate(`(() => {
     const project = ${JSON.stringify(project)};
     const threadId = ${JSON.stringify(threadId)};
+    const threadResponses = ${JSON.stringify(threadResponses)};
     document.body.innerHTML = ${JSON.stringify(FIXTURE)} + \`
       <button id="show-tabs" type="button" aria-label="Show tabs">Show tabs</button>
       <div id="browser-tabs" role="tablist" style="display:none"></div>
@@ -332,6 +334,14 @@ async function installIssueNavigationFixture(cdp, {
             id: request.id,
             result: {dataBase64: btoa(binary)},
           };
+        } else if (
+          request.method === 'thread/read' &&
+          threadResponses?.[request.params?.threadId]
+        ) {
+          response = {
+            id: request.id,
+            result: threadResponses[request.params.threadId],
+          };
         } else {
           response = {
             id: request.id,
@@ -347,6 +357,37 @@ async function installIssueNavigationFixture(cdp, {
       },
     };
     document.title = ${JSON.stringify(title)};
+    return true;
+  })()`);
+}
+
+async function switchToActivityTask(cdp, {title, threadId}) {
+  await cdp.evaluate(`(() => {
+    document.querySelector('#project-fixture')?.replaceChildren();
+    for (const node of document.querySelectorAll(
+      '[data-fixture-activity-task]'
+    )) node.remove();
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.slot = 'thread-summary-panel-item-button';
+    button.dataset.fixtureActivityTask = '';
+    const label = document.createElement('span');
+    label.dataset.slot = 'thread-summary-panel-item-label';
+    label.textContent = ${JSON.stringify(title)};
+    button.append(label);
+    button['__reactFiber$fixture'] = {
+      memoizedProps: {
+        task: {
+          id: ${JSON.stringify(threadId)},
+          kind: 'codex',
+          target: 'local',
+        },
+      },
+      return: null,
+    };
+    document.body.append(button);
+    document.title = ${JSON.stringify(title)};
+    window.dispatchEvent(new Event('popstate'));
     return true;
   })()`);
 }
@@ -800,6 +841,183 @@ test('project managers do not borrow an unrelated project repository', async t =
   );
 });
 
+test('Activity View managers resolve the repository from the current thread workspace', async t => {
+  const {cdp} = await launchRuntime(t);
+  const initialTitle = '主管｜wechat-use';
+  const initialThreadId = '00000000-0000-4000-8000-000000000170';
+  const activityTitle = '主管｜Codex Plus';
+  const activityThreadId = '00000000-0000-4000-8000-000000000171';
+  await installIssueNavigationFixture(cdp, {
+    title: initialTitle,
+    threadId: initialThreadId,
+    catalogCwd: '/work/wechat-use',
+    project: {
+      projectId: 'project-wechat-use',
+      label: 'wechat-use',
+      path: '/work/wechat-use',
+      rootPaths: ['/work/wechat-use'],
+      threadKeys: [`local:${initialThreadId}`],
+      gitRepos: [{
+        ownerRepo: {owner: 'felixlark', repoName: 'wechat-use'},
+        root: '/work/wechat-use',
+        repoPath: '',
+      }],
+    },
+    threadResponses: {
+      [activityThreadId]: {
+        thread: {
+          id: activityThreadId,
+          name: activityTitle,
+          cwd: '/work/codex-plus',
+          gitInfo: {
+            originUrl: 'git@github.com:felixlark/codex-plus.git',
+          },
+        },
+      },
+    },
+  });
+  await cdp.evaluate(RUNTIME);
+
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  await cdp.evaluate('globalThis.__issueNavigationOpens = []');
+
+  await switchToActivityTask(cdp, {
+    title: activityTitle,
+    threadId: activityThreadId,
+  });
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened' &&
+      status.issueNavigation?.repositoryPath === 'felixlark/codex-plus';
+  });
+
+  const opened = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    status: globalThis.__codexPlusSkill.status().issueNavigation,
+    opens: globalThis.__issueNavigationOpens,
+    calls: globalThis.__issueBindingCalls,
+    browserTabsVisible:
+      document.querySelector('#browser-tabs').style.display !== 'none',
+    tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+      .map(tab => ({
+        label: tab.getAttribute('aria-label'),
+        selected: tab.getAttribute('aria-selected'),
+      })),
+  })`));
+  assert.equal(opened.status.role, 'manager');
+  assert.equal(opened.status.source, 'thread-git');
+  assert.equal(opened.status.repositoryPath, 'felixlark/codex-plus');
+  assert.deepEqual(opened.opens.map(item => item.url), [
+    'https://github.com/felixlark/codex-plus/issues',
+  ]);
+  assert.ok(opened.calls.some(call => call.method === 'thread/read'));
+  assert.equal(opened.browserTabsVisible, true);
+  assert.equal(
+    opened.tabs.find(tab => tab.selected === 'true')?.label,
+    'Issues · felixlark/codex-plus',
+  );
+});
+
+test('a superseded Activity View workspace lookup cannot open an Issue tab', async t => {
+  const {cdp} = await launchRuntime(t);
+  const initialTitle = '主管｜wechat-use';
+  const initialThreadId = '00000000-0000-4000-8000-000000000174';
+  const activityTitle = '主管｜Codex Plus';
+  const activityThreadId = '00000000-0000-4000-8000-000000000175';
+  await installIssueNavigationFixture(cdp, {
+    title: initialTitle,
+    threadId: initialThreadId,
+    catalogCwd: '/work/wechat-use',
+    project: {
+      projectId: 'project-wechat-use',
+      label: 'wechat-use',
+      path: '/work/wechat-use',
+      rootPaths: ['/work/wechat-use'],
+      threadKeys: [`local:${initialThreadId}`],
+      gitRepos: [{
+        ownerRepo: {owner: 'felixlark', repoName: 'wechat-use'},
+        root: '/work/wechat-use',
+        repoPath: '',
+      }],
+    },
+  });
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  await cdp.evaluate(`(() => {
+    globalThis.__issueNavigationOpens = [];
+    globalThis.__pendingThreadRead = null;
+    const original = globalThis.electronBridge.sendMessageFromView;
+    globalThis.electronBridge.sendMessageFromView = message => {
+      if (message.request.method === 'thread/read') {
+        globalThis.__pendingThreadRead = message.request;
+        return Promise.resolve();
+      }
+      return original(message);
+    };
+    return true;
+  })()`);
+
+  await switchToActivityTask(cdp, {
+    title: activityTitle,
+    threadId: activityThreadId,
+  });
+  await waitFor(
+    () => cdp.evaluate('Boolean(globalThis.__pendingThreadRead)'),
+  );
+  await cdp.evaluate(`(() => {
+    document.title = '普通任务';
+    window.dispatchEvent(new Event('popstate'));
+    const request = globalThis.__pendingThreadRead;
+    window.dispatchEvent(new MessageEvent('message', {
+      data: {
+        type: 'mcp-response',
+        hostId: 'local',
+        message: {
+          id: request.id,
+          result: {
+            thread: {
+              id: ${JSON.stringify(activityThreadId)},
+              name: ${JSON.stringify(activityTitle)},
+              cwd: '/work/codex-plus',
+              gitInfo: {
+                originUrl: 'git@github.com:felixlark/codex-plus.git',
+              },
+            },
+          },
+        },
+      },
+    }));
+    return true;
+  })()`);
+  await wait(400);
+
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens,
+      status: globalThis.__codexPlusSkill.status().issueNavigation,
+    })`)),
+    {
+      opens: [],
+      status: {
+        taskTitle: '普通任务',
+        phase: 'unmatched',
+        lastResult: 'ordinary-task',
+      },
+    },
+  );
+});
+
 test('specialists open only their verified Issue detail and reuse that tab', async t => {
   const {cdp} = await launchRuntime(t);
   const title = '专员 #67｜侧栏默认打开主管和专员对应的 GitHub Issue';
@@ -910,6 +1128,178 @@ test('specialists open only their verified Issue detail and reuse that tab', asy
       clicks: globalThis.__issueNavigationTabClicks,
     })`)),
     {opens: 1, clicks: 1},
+  );
+});
+
+test('Activity View specialists recover the current task after the sidebar bootstrap is stale', async t => {
+  const {cdp} = await launchRuntime(t);
+  const managerTitle = '主管｜Codex Plus';
+  const managerThreadId = '00000000-0000-4000-8000-000000000172';
+  const specialistTitle = '专员 #67｜修复 Activity View 的 GitHub 分屏';
+  const specialistThreadId = '00000000-0000-4000-8000-000000000173';
+  await installIssueNavigationFixture(cdp, {
+    title: managerTitle,
+    threadId: managerThreadId,
+    catalogCwd: '/work/codex-plus',
+    project: {
+      projectId: 'project-codex-plus',
+      label: 'codex-plus',
+      path: '/work/codex-plus',
+      rootPaths: ['/work/codex-plus'],
+      threadKeys: [`local:${managerThreadId}`],
+      gitRepos: [{
+        ownerRepo: {owner: 'felixlark', repoName: 'codex-plus'},
+        root: '/work/codex-plus',
+        repoPath: '',
+      }],
+    },
+    binding: {
+      issue: 'https://github.com/felixlark/codex-plus/issues/67',
+      title: specialistTitle,
+      thread_id: specialistThreadId,
+    },
+  });
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  await cdp.evaluate('globalThis.__issueNavigationOpens = []');
+
+  await switchToActivityTask(cdp, {
+    title: specialistTitle,
+    threadId: specialistThreadId,
+  });
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__issueNavigationOpens.map(item => item.url))',
+    )),
+    ['https://github.com/felixlark/codex-plus/issues/67'],
+  );
+
+  await cdp.evaluate(`(() => {
+    document.title = '普通任务';
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'ordinary-task';
+  });
+  await cdp.evaluate(`(() => {
+    document.title = ${JSON.stringify(specialistTitle)};
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'selected';
+  });
+
+  const reused = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.length,
+    tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+      .filter(tab =>
+        tab.getAttribute('aria-label') ===
+          'Issue #67 · felixlark/codex-plus'
+      )
+      .map(tab => tab.getAttribute('aria-selected')),
+  })`));
+  assert.equal(reused.opens, 1);
+  assert.deepEqual(reused.tabs, ['true']);
+});
+
+test('Activity View refreshes the sidebar catalog when task rows are unavailable', async t => {
+  const {cdp} = await launchRuntime(t);
+  const managerTitle = '主管｜Codex Plus';
+  const managerThreadId = '00000000-0000-4000-8000-000000000176';
+  const specialistTitle = '专员 #67｜修复 Activity View 的 GitHub 分屏';
+  const specialistThreadId = '00000000-0000-4000-8000-000000000177';
+  await installIssueNavigationFixture(cdp, {
+    title: managerTitle,
+    threadId: managerThreadId,
+    catalogCwd: '/work/codex-plus',
+    project: {
+      projectId: 'project-codex-plus',
+      label: 'codex-plus',
+      path: '/work/codex-plus',
+      rootPaths: ['/work/codex-plus'],
+      threadKeys: [`local:${managerThreadId}`],
+      gitRepos: [{
+        ownerRepo: {owner: 'felixlark', repoName: 'codex-plus'},
+        root: '/work/codex-plus',
+        repoPath: '',
+      }],
+    },
+    binding: {
+      issue: 'https://github.com/felixlark/codex-plus/issues/67',
+      title: specialistTitle,
+      thread_id: specialistThreadId,
+    },
+  });
+  await cdp.evaluate(`(() => {
+    globalThis.__bootstrapReads = 0;
+    const original = globalThis.electronBridge.getInitialSidebarBootstrap;
+    globalThis.electronBridge.getInitialSidebarBootstrap = async () => {
+      globalThis.__bootstrapReads++;
+      const result = await original();
+      if (globalThis.__bootstrapReads === 1) return result;
+      return {
+        ...result,
+        catalogEntries: [
+          ...(result.catalogEntries ?? []),
+          {
+            threadId: ${JSON.stringify(specialistThreadId)},
+            displayTitle: ${JSON.stringify(specialistTitle)},
+            cwd: '/work/codex-plus',
+          },
+        ],
+      };
+    };
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  await cdp.evaluate(`(() => {
+    globalThis.__issueNavigationOpens = [];
+    document.querySelector('#project-fixture').replaceChildren();
+    document.title = ${JSON.stringify(specialistTitle)};
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      reads: globalThis.__bootstrapReads,
+      opens: globalThis.__issueNavigationOpens.map(item => item.url),
+    })`)),
+    {
+      reads: 2,
+      opens: ['https://github.com/felixlark/codex-plus/issues/67'],
+    },
   );
 });
 
