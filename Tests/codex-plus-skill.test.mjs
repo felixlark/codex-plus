@@ -226,7 +226,10 @@ async function installIssueNavigationFixture(cdp, {
       const marker = document.createElement('div');
       marker.dataset.aboveComposerConversationId = mainThreadId;
       host.append(marker);
-      document.querySelector('#root').append(host);
+      const area = document.createElement('div');
+      area.dataset.appShellFocusArea = 'main';
+      area.append(host);
+      document.querySelector('#root').append(area);
     }
     if (project) {
       const section = document.createElement('section');
@@ -412,7 +415,10 @@ async function switchToActivityTask(cdp, {
       const marker = document.createElement('div');
       marker.dataset.aboveComposerConversationId = id;
       host.append(marker);
-      document.querySelector('#root').append(host);
+      const area = document.createElement('div');
+      area.dataset.appShellFocusArea = 'main';
+      area.append(host);
+      document.querySelector('#root').append(area);
     };
     if (!${JSON.stringify(replaceMainThreadAfterClick)}) {
       installMainThread(${JSON.stringify(mainThreadId)});
@@ -450,6 +456,38 @@ async function switchToActivityTask(cdp, {
     } else {
       button.click();
     }
+    return true;
+  })()`);
+}
+
+async function installRightPanelThread(cdp, {
+  threadId,
+  title,
+  content = '保留的右栏内容',
+}) {
+  await cdp.evaluate(`(() => {
+    document.querySelector('[data-fixture-right-panel]')?.remove();
+    const area = document.createElement('div');
+    area.dataset.appShellFocusArea = 'right-panel';
+    area.style.cssText = 'position:fixed;inset:0;pointer-events:none;';
+    const panel = document.createElement('div');
+    panel.dataset.fixtureRightPanel = '';
+    panel.setAttribute('role', 'tabpanel');
+    panel.setAttribute('aria-label', ${JSON.stringify(title)});
+    panel.style.cssText = 'position:fixed;inset:0;pointer-events:none;';
+    const host = document.createElement('div');
+    host.dataset.fixtureRightPanelThread = '';
+    host.dataset.pipAnchorHost = 'codex-main-thread';
+    host.style.cssText = 'position:fixed;inset:0;pointer-events:none;';
+    const marker = document.createElement('div');
+    marker.dataset.aboveComposerConversationId = ${JSON.stringify(threadId)};
+    const copy = document.createElement('p');
+    copy.dataset.fixtureRightPanelContent = '';
+    copy.textContent = ${JSON.stringify(content)};
+    host.append(marker);
+    panel.append(host, copy);
+    area.append(panel);
+    document.querySelector('#root').append(area);
     return true;
   })()`);
 }
@@ -1193,6 +1231,131 @@ test('specialists open only their verified Issue detail and reuse that tab', asy
   );
 });
 
+test('a visible right-panel thread does not hide the main task Issue', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜右侧会话不干扰';
+  const mainThreadId = '00000000-0000-4000-8000-000000000184';
+  const rightPanelThreadId = '00000000-0000-4000-8000-000000000185';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId: mainThreadId,
+    catalogCwd: '/work/codex-plus',
+    bindings: {
+      [mainThreadId]: {
+        issue: 'https://github.com/felixlark/codex-plus/issues/67',
+        title,
+        thread_id: mainThreadId,
+      },
+      [rightPanelThreadId]: {
+        issue: 'https://github.com/example/other/issues/67',
+        title,
+        thread_id: rightPanelThreadId,
+      },
+    },
+  });
+  await installRightPanelThread(cdp, {
+    threadId: rightPanelThreadId,
+    title,
+  });
+  await cdp.evaluate(`(() => {
+    globalThis.__addBrowserTab(
+      'https://example.test/right-panel',
+      'Right panel'
+    );
+    globalThis.__activateBrowserTab(
+      document.querySelector('#browser-tabs [role="tab"]')
+    );
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened' &&
+      status.issueNavigation?.repositoryPath === 'felixlark/codex-plus';
+  });
+
+  const evidence = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.map(item => item.url),
+    tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+      .map(tab => ({
+        label: tab.getAttribute('aria-label'),
+        selected: tab.getAttribute('aria-selected'),
+      })),
+    rightPanelThread: document.querySelector(
+      '[data-fixture-right-panel-thread] ' +
+      '[data-above-composer-conversation-id]'
+    )?.getAttribute('data-above-composer-conversation-id'),
+    rightPanelContent: document.querySelector(
+      '[data-fixture-right-panel-content]'
+    )?.textContent,
+  })`));
+  assert.deepEqual(evidence.opens, [
+    'https://github.com/felixlark/codex-plus/issues/67',
+  ]);
+  assert.equal(evidence.rightPanelThread, rightPanelThreadId);
+  assert.equal(evidence.rightPanelContent, '保留的右栏内容');
+  assert.deepEqual(
+    evidence.tabs.map(tab => tab.label),
+    ['Right panel', 'Issue #67 · felixlark/codex-plus'],
+  );
+  assert.equal(
+    evidence.tabs.find(tab => tab.selected === 'true')?.label,
+    'Issue #67 · felixlark/codex-plus',
+  );
+});
+
+test('a right-panel binding cannot stand in for the main body', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜右栏不能冒用身份';
+  const mainThreadId = '00000000-0000-4000-8000-000000000186';
+  const rightPanelThreadId = '00000000-0000-4000-8000-000000000187';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId: mainThreadId,
+    catalogCwd: '/work/codex-plus',
+    bindings: {
+      [rightPanelThreadId]: {
+        issue: 'https://github.com/example/other/issues/67',
+        title,
+        thread_id: rightPanelThreadId,
+      },
+    },
+  });
+  await installRightPanelThread(cdp, {
+    threadId: rightPanelThreadId,
+    title,
+  });
+  await cdp.evaluate(RUNTIME);
+
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'issue-binding-absent';
+  });
+
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens,
+      reads: globalThis.__issueBindingCalls.filter(
+        call => call.method === 'fs/readFile'
+      ),
+    })`)),
+    {
+      opens: [],
+      reads: [{
+        method: 'fs/readFile',
+        path:
+          '/Users/test/Library/Application Support/codex-turn-close-hook/' +
+          'title-bindings/00000000-0000-4000-8000-000000000186.json',
+      }],
+    },
+  );
+});
+
 test('Activity View specialists recover the current task after the sidebar bootstrap is stale', async t => {
   const {cdp} = await launchRuntime(t);
   const managerTitle = '主管｜Codex Plus';
@@ -1367,6 +1530,93 @@ test('Activity View uses the visible main-thread identity for same-title switche
   );
 });
 
+test('Activity View same-title switches preserve the right-panel tab and content', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜同名切换保留右栏';
+  const firstThreadId = '00000000-0000-4000-8000-000000000188';
+  const secondThreadId = '00000000-0000-4000-8000-000000000189';
+  const rightPanelThreadId = '00000000-0000-4000-8000-000000000190';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId: firstThreadId,
+    catalogCwd: '/work/alpha',
+    bindings: {
+      [firstThreadId]: {
+        issue: 'https://github.com/example/alpha/issues/67',
+        title,
+        thread_id: firstThreadId,
+      },
+      [secondThreadId]: {
+        issue: 'https://github.com/example/beta/issues/67',
+        title,
+        thread_id: secondThreadId,
+      },
+      [rightPanelThreadId]: {
+        issue: 'https://github.com/example/other/issues/67',
+        title,
+        thread_id: rightPanelThreadId,
+      },
+    },
+  });
+  await installRightPanelThread(cdp, {
+    threadId: rightPanelThreadId,
+    title,
+  });
+  await cdp.evaluate(`(() => {
+    globalThis.__addBrowserTab('https://example.test/keep-open', 'Keep this tab');
+    globalThis.__activateBrowserTab(
+      document.querySelector('#browser-tabs [role="tab"]')
+    );
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened' &&
+      status.issueNavigation?.repositoryPath === 'example/alpha';
+  });
+  await cdp.evaluate('globalThis.__issueNavigationOpens = []');
+
+  await switchToActivityTask(cdp, {
+    title,
+    threadId: secondThreadId,
+    preserveRows: true,
+    dispatchRoute: false,
+    replaceMainThreadAfterClick: true,
+  });
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened' &&
+      status.issueNavigation?.repositoryPath === 'example/beta';
+  });
+
+  const evidence = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.map(item => item.url),
+    tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+      .map(tab => tab.getAttribute('aria-label')),
+    rightPanelThread: document.querySelector(
+      '[data-fixture-right-panel-thread] ' +
+      '[data-above-composer-conversation-id]'
+    )?.getAttribute('data-above-composer-conversation-id'),
+    rightPanelContent: document.querySelector(
+      '[data-fixture-right-panel-content]'
+    )?.textContent,
+    sideChatPresent: Boolean(document.querySelector('#side-chat-tab')),
+  })`));
+  assert.deepEqual(evidence.opens, [
+    'https://github.com/example/beta/issues/67',
+  ]);
+  assert.ok(evidence.tabs.includes('Keep this tab'));
+  assert.ok(evidence.tabs.includes('Issue #67 · example/beta'));
+  assert.equal(evidence.rightPanelThread, rightPanelThreadId);
+  assert.equal(evidence.rightPanelContent, '保留的右栏内容');
+  assert.equal(evidence.sideChatPresent, true);
+});
+
 test('same-title manager switches cannot reuse another project row', async t => {
   const {cdp} = await launchRuntime(t);
   const title = '主管｜Codex Plus';
@@ -1473,7 +1723,10 @@ test('ambiguous visible main threads stay fail-closed', async t => {
     marker.dataset.aboveComposerConversationId =
       ${JSON.stringify(otherThreadId)};
     host.append(marker);
-    document.body.append(host);
+    const area = document.createElement('div');
+    area.dataset.appShellFocusArea = 'main';
+    area.append(host);
+    document.querySelector('#root').append(area);
     window.dispatchEvent(new Event('popstate'));
     return true;
   })()`);
@@ -1484,6 +1737,46 @@ test('ambiguous visible main threads stay fail-closed', async t => {
     return status.issueNavigation?.lastResult === 'thread-binding-ambiguous';
   });
 
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__issueNavigationOpens)',
+    )),
+    [],
+  );
+});
+
+test('visible threads without a trusted main area stay fail-closed', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜没有可信主区';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId: null,
+    mainThreadId: null,
+  });
+  await cdp.evaluate(`(() => {
+    for (const id of [
+      '00000000-0000-4000-8000-000000000191',
+      '00000000-0000-4000-8000-000000000192',
+    ]) {
+      const host = document.createElement('div');
+      host.dataset.pipAnchorHost = 'codex-main-thread';
+      host.style.cssText =
+        'position:fixed;inset:0;pointer-events:none;display:block;';
+      const marker = document.createElement('div');
+      marker.dataset.aboveComposerConversationId = id;
+      host.append(marker);
+      document.body.append(host);
+    }
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'thread-binding-ambiguous';
+  });
   assert.deepEqual(
     JSON.parse(await cdp.evaluate(
       'JSON.stringify(globalThis.__issueNavigationOpens)',
