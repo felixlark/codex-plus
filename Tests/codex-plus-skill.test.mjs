@@ -386,7 +386,6 @@ async function switchToActivityTask(cdp, {
   threadId,
   mainThreadId = threadId,
   preserveRows = false,
-  updateMainThreadInPlace = false,
   dispatchRoute = true,
 }) {
   await cdp.evaluate(`(() => {
@@ -396,19 +395,8 @@ async function switchToActivityTask(cdp, {
     for (const node of document.querySelectorAll(
       '[data-fixture-activity-task]'
     )) node.remove();
-    const existingHost = document.querySelector(
-      '[data-fixture-main-thread]'
-    );
-    const existingMarker = existingHost?.querySelector(
-      '[data-above-composer-conversation-id]'
-    );
-    if (${JSON.stringify(updateMainThreadInPlace)} && existingMarker) {
-      existingMarker.setAttribute(
-        'data-above-composer-conversation-id',
-        ${JSON.stringify(mainThreadId ?? '')}
-      );
-    } else if (${JSON.stringify(mainThreadId)}) {
-      existingHost?.remove();
+    document.querySelector('[data-fixture-main-thread]')?.remove();
+    if (${JSON.stringify(mainThreadId)}) {
       const host = document.createElement('div');
       host.dataset.fixtureMainThread = '';
       host.dataset.pipAnchorHost = 'codex-main-thread';
@@ -418,8 +406,6 @@ async function switchToActivityTask(cdp, {
         ${JSON.stringify(mainThreadId)};
       host.append(marker);
       document.body.append(host);
-    } else {
-      existingHost?.remove();
     }
     const button = document.createElement('button');
     button.type = 'button';
@@ -1327,7 +1313,6 @@ test('Activity View uses the visible main-thread identity for same-title switche
     title,
     threadId: secondThreadId,
     preserveRows: true,
-    updateMainThreadInPlace: true,
     dispatchRoute: false,
   });
   await waitFor(async () => {
@@ -1359,6 +1344,79 @@ test('Activity View uses the visible main-thread identity for same-title switche
         phase: 'opened',
         lastResult: 'opened',
       },
+    },
+  );
+});
+
+test('same-title manager switches cannot reuse another project row', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '主管｜Codex Plus';
+  const firstThreadId = '00000000-0000-4000-8000-000000000182';
+  const secondThreadId = '00000000-0000-4000-8000-000000000183';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId: firstThreadId,
+    catalogCwd: '/work/alpha',
+    project: {
+      projectId: 'project-alpha',
+      label: 'alpha',
+      path: '/work/alpha',
+      rootPaths: ['/work/alpha'],
+      threadKeys: [`local:${firstThreadId}`],
+      gitRepos: [{
+        ownerRepo: {owner: 'example', repoName: 'alpha'},
+        root: '/work/alpha',
+        repoPath: '',
+      }],
+    },
+    threadResponses: {
+      [secondThreadId]: {
+        thread: {
+          id: secondThreadId,
+          name: title,
+          cwd: '/work/beta',
+          gitInfo: {
+            originUrl: 'git@github.com:example/beta.git',
+          },
+        },
+      },
+    },
+  });
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened' &&
+      status.issueNavigation?.repositoryPath === 'example/alpha';
+  });
+  await cdp.evaluate('globalThis.__issueNavigationOpens = []');
+
+  await switchToActivityTask(cdp, {
+    title,
+    threadId: secondThreadId,
+    preserveRows: true,
+    dispatchRoute: false,
+  });
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened' &&
+      status.issueNavigation?.repositoryPath === 'example/beta';
+  });
+
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens.map(item => item.url),
+      repositoryPath:
+        globalThis.__codexPlusSkill.status().issueNavigation.repositoryPath,
+      source: globalThis.__codexPlusSkill.status().issueNavigation.source,
+    })`)),
+    {
+      opens: ['https://github.com/example/beta/issues'],
+      repositoryPath: 'example/beta',
+      source: 'thread-git',
     },
   );
 });

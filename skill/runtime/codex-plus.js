@@ -647,7 +647,9 @@
       return {
         threadId: mainThreadId,
         cwd: typeof entry?.cwd === "string" ? entry.cwd : "",
-        rows,
+        rows: rows.filter(
+          row => threadIDFromRow(row) === mainThreadId
+        ),
       };
     }
     const selectedIDs = uniqueThreadIDs(rows);
