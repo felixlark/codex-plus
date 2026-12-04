@@ -1088,7 +1088,7 @@
 })()
 ;
 (() => {
-  const VERSION = "1.3.0";
+  const VERSION = "1.3.1";
   const old = globalThis.__codexPlusSkill;
   old?.dispose?.();
   try {
@@ -2583,6 +2583,10 @@
   let storageKey = "";
   let navigationRoot = null;
   let navigationRef = null;
+  let interactionIdentity = null;
+  let interactionSource = "";
+  let lastReleaseReason = "";
+  let tabFocusPending = false;
 
   try {
     storage = globalThis.localStorage;
@@ -2826,6 +2830,80 @@
     });
   }
 
+  function projectContainerFrom(target) {
+    const node =
+      target?.nodeType === 1 ? target : target?.parentElement ?? null;
+    return node?.closest?.("[data-sidebar-project-container-id]") ?? null;
+  }
+
+  function identityFor(container, label = "") {
+    return (
+      text(container?.getAttribute?.("data-sidebar-project-container-id")) ||
+      `label:${label}`
+    );
+  }
+
+  function isProjectsContainer(container) {
+    const list = container?.closest?.('[role="list"]');
+    return Boolean(list && PROJECTS_SECTION.test(sectionTitle(list)));
+  }
+
+  function currentInteractionContainer() {
+    if (!interactionIdentity) return null;
+    for (const list of targetLists()) {
+      const container = [
+        ...list.querySelectorAll("[data-sidebar-project-container-id]"),
+      ].find(item => identityFor(item) === interactionIdentity);
+      if (container) return container;
+    }
+    return null;
+  }
+
+  function releaseInteraction(releaseReason, reschedule = true) {
+    if (!interactionIdentity) return false;
+    interactionIdentity = null;
+    interactionSource = "";
+    lastReleaseReason = releaseReason || "released";
+    tabFocusPending = false;
+    if (reschedule) schedule();
+    return true;
+  }
+
+  function beginInteraction(container, source) {
+    if (!container || !isProjectsContainer(container)) {
+      releaseInteraction(`${source}-outside`);
+      return false;
+    }
+    interactionIdentity = identityFor(container);
+    interactionSource = source;
+    lastReleaseReason = "";
+    tabFocusPending = false;
+    return true;
+  }
+
+  function interactionIsOpen() {
+    if (!interactionIdentity) return false;
+    const container = currentInteractionContainer();
+    if (!container) {
+      interactionIdentity = null;
+      interactionSource = "";
+      lastReleaseReason = "container-left";
+      tabFocusPending = false;
+      return false;
+    }
+    const header = container.querySelector(
+      "[data-app-action-sidebar-project-label][data-app-action-sidebar-project-row]",
+    );
+    if (header?.getAttribute("aria-expanded") === "false") {
+      interactionIdentity = null;
+      interactionSource = "";
+      lastReleaseReason = "collapsed";
+      tabFocusPending = false;
+      return false;
+    }
+    return true;
+  }
+
   function nativeNavigationRef() {
     const root = document.querySelector("[data-sidebar-navigation-root]");
     if (!root) return null;
@@ -2947,9 +3025,7 @@
         text(header.getAttribute("data-app-action-sidebar-project-label")) ||
         text(container.getAttribute("aria-label")) ||
         "(unnamed project)";
-      const identity =
-        text(container.getAttribute("data-sidebar-project-container-id")) ||
-        `label:${label}`;
+      const identity = identityFor(container, label);
       const group = readGroup(header, label);
       const paths = pathsForProject(label, group);
       const state = taskPriority(header);
@@ -2980,9 +3056,11 @@
     return rows;
   }
 
-  function applyList(list) {
+  function applyList(list, reorder) {
     const rows = projectRows(list);
-    if (rows.length < 2) return {count: 0, ordered: []};
+    if (rows.length < 2) {
+      return {count: 0, ordered: [], current: [], moved: false};
+    }
     observeProjects(rows);
     for (const row of rows) {
       const observed = times.get(row.identity) ?? 0;
@@ -3001,6 +3079,11 @@
         left.base - right.base,
     );
     const count = ordered.length;
+    const current = rows.map(row => row.label);
+    if (!reorder) {
+      return {count, ordered, current, moved: false};
+    }
+    let moved = false;
     for (const row of ordered) {
       if (!appliedItems.has(row.item)) {
         appliedItems.set(row.item, {
@@ -3024,6 +3107,7 @@
       const active = document.activeElement;
       const focused = active && list.contains(active) ? active : null;
       list.append(...orderedItems);
+      moved = true;
       if (scroll && scroll.scrollTop !== scrollTop) scroll.scrollTop = scrollTop;
       if (focused?.isConnected && !focused.contains(document.activeElement)) {
         focused.focus({preventScroll: true});
@@ -3033,16 +3117,17 @@
         const order = String(index - count);
         if (row.item.style.getPropertyValue("order") !== order) {
           row.item.style.setProperty("order", order);
+          moved = true;
         }
       }
     }
-    return {count, ordered};
+    return {count, ordered, current, moved};
   }
 
   function apply() {
     timer = null;
     if (disposed) return;
-    clearNativeNavigationCache();
+    const deferred = interactionIsOpen();
     mergeStored();
     const lists = targetLists();
     if (lists.length === 0) {
@@ -3052,12 +3137,14 @@
     }
     let count = 0;
     let index = 0;
+    let moved = false;
     for (const list of lists) {
-      const applied = applyList(list);
+      const applied = applyList(list, !deferred);
       if (applied.count) {
         count += applied.count;
+        moved = moved || applied.moved;
         if (index === 0) {
-          lastOrder = applied.ordered.map(row => row.label);
+          lastOrder = deferred ? applied.current : applied.ordered.map(row => row.label);
           lastProjects = applied.ordered.map(row => ({
             label: row.label,
             priority: row.priority,
@@ -3070,8 +3157,17 @@
         index += 1;
       }
     }
-    phase = count > 0 ? "active" : "waiting-for-projects";
-    reason = count > 0 ? "" : "no-project-rows";
+    if (moved) clearNativeNavigationCache();
+    phase = deferred
+      ? "deferred"
+      : count > 0
+        ? "active"
+        : "waiting-for-projects";
+    reason = deferred
+      ? interactionSource || "project-interaction"
+      : count > 0
+        ? ""
+        : "no-project-rows";
   }
 
   function schedule() {
@@ -3095,6 +3191,9 @@
         labels: labelPaths.size,
       },
       observed: ownTimes.size,
+      interaction: interactionIdentity,
+      deferred: phase === "deferred",
+      releaseReason: lastReleaseReason,
     };
   }
 
@@ -3105,6 +3204,10 @@
     observer = null;
     clearTimeout(timer);
     timer = null;
+    document.removeEventListener("click", handleProjectClick);
+    document.removeEventListener("focusin", handleProjectFocusIn);
+    document.removeEventListener("keydown", handleProjectKeyDown);
+    document.removeEventListener("keyup", handleProjectKeyUp);
     window.removeEventListener("focus", schedule);
     document.removeEventListener("visibilitychange", schedule);
     for (const item of document.querySelectorAll(
@@ -3133,6 +3236,10 @@
     }
     appliedItems = new WeakMap();
     managedLists = new Set();
+    interactionIdentity = null;
+    interactionSource = "";
+    lastReleaseReason = "";
+    tabFocusPending = false;
     if (globalThis.__codexPlusProjectOrder === api) {
       delete globalThis.__codexPlusProjectOrder;
     }
@@ -3147,6 +3254,44 @@
     },
     dispose,
   });
+
+  function handleProjectClick(event) {
+    const container = projectContainerFrom(event.target);
+    if (container && isProjectsContainer(container)) {
+      beginInteraction(container, "click");
+      return;
+    }
+    releaseInteraction("click-outside");
+  }
+
+  function handleProjectFocusIn(event) {
+    if (!interactionIdentity || !tabFocusPending) return;
+    tabFocusPending = false;
+    const container = currentInteractionContainer();
+    if (!container || !container.contains(event.target)) {
+      releaseInteraction("tab-focus-left");
+    }
+  }
+
+  function handleProjectKeyDown(event) {
+    if (event.key === "Escape") {
+      releaseInteraction("escape");
+      return;
+    }
+    if (event.key === "Tab") {
+      tabFocusPending = true;
+      return;
+    }
+    if (!["Enter", " ", "Spacebar"].includes(event.key)) return;
+    const container = projectContainerFrom(event.target);
+    if (container && isProjectsContainer(container)) {
+      beginInteraction(container, "keyboard");
+    }
+  }
+
+  function handleProjectKeyUp(event) {
+    if (event.key === "Tab") tabFocusPending = false;
+  }
 
   mergeStored();
   globalThis.__codexPlusProjectOrder = api;
@@ -3168,6 +3313,10 @@
     attributes: true,
     attributeFilter: ["class", "aria-label", "aria-expanded", "aria-current"],
   });
+  document.addEventListener("click", handleProjectClick);
+  document.addEventListener("focusin", handleProjectFocusIn);
+  document.addEventListener("keydown", handleProjectKeyDown);
+  document.addEventListener("keyup", handleProjectKeyUp);
   window.addEventListener("focus", schedule);
   document.addEventListener("visibilitychange", schedule);
   void loadBootstrap();

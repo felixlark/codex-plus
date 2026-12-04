@@ -48,6 +48,51 @@ function section(title, rows) {
 
 const UNREAD = '<span aria-hidden="true" class="block size-2 shrink-0 rounded-full bg-accent"></span>';
 const WORKING = '<span role="status" aria-label="Working"><span data-loading-indicator></span></span>';
+const BOOTSTRAP = {
+  catalogEntries: [
+    {
+      hostId: 'local',
+      threadId: '00000000-0000-4000-8000-000000000001',
+      cwd: '/work/unread-a',
+      sourceUpdatedAt: 300,
+      sourceRecencyAt: 300,
+    },
+    {
+      hostId: 'local',
+      threadId: '00000000-0000-4000-8000-000000000002',
+      cwd: '/work/unread-b',
+      sourceUpdatedAt: 200,
+      sourceRecencyAt: 200,
+    },
+    {
+      hostId: 'local',
+      threadId: '00000000-0000-4000-8000-000000000003',
+      cwd: '/work/idle-a',
+      sourceUpdatedAt: 500,
+      sourceRecencyAt: 500,
+    },
+    {
+      hostId: 'local',
+      threadId: '00000000-0000-4000-8000-000000000004',
+      cwd: '/work/idle-b',
+      sourceUpdatedAt: 100,
+      sourceRecencyAt: 100,
+    },
+  ],
+  workspaceRootOptions: {
+    labels: Object.fromEntries([
+      'attention',
+      'unread-a',
+      'unread-b',
+      'working',
+      'idle-a',
+      'idle-b',
+      'idle-unknown',
+      'pinned-idle',
+      'pinned-unread',
+    ].map(label => ['/work/' + label, label])),
+  },
+};
 
 const FIXTURE = `
   <div id="sidebar">
@@ -209,6 +254,42 @@ async function launchRuntime(t) {
       Boolean(document.body)`,
   ));
   return cdp;
+}
+
+async function prepareProjectInteraction(cdp) {
+  await cdp.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(FIXTURE)};
+    globalThis.electronBridge = {
+      async getInitialSidebarBootstrap() {
+        return ${JSON.stringify(BOOTSTRAP)};
+      },
+    };
+    for (const header of document.querySelectorAll(
+      '[data-app-action-sidebar-project-label]'
+    )) {
+      header.setAttribute('aria-expanded', 'false');
+      header.addEventListener('click', () => {
+        const opened = header.getAttribute('aria-expanded') !== 'true';
+        header.setAttribute('aria-expanded', String(opened));
+        if (opened) {
+          header.querySelector(
+            'span[aria-hidden="true"].bg-accent'
+          )?.remove();
+        }
+      });
+    }
+    const outside = document.createElement('button');
+    outside.id = 'outside-action';
+    outside.textContent = 'outside';
+    document.body.append(outside);
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () =>
+    (await cdp.evaluate(
+      'globalThis.__codexPlusProjectOrder?.status?.().phase',
+    )) === 'active',
+  );
 }
 
 function visibleOrderExpression(title) {
@@ -590,4 +671,415 @@ test('reordering clears the native sidebar navigation cache', async t => {
     return globalThis.__cpNavigationPicked;
   })()`);
   assert.equal(picked, 'C');
+});
+
+test('opening a project keeps its row stable until the interaction ends', async t => {
+  const cdp = await launchRuntime(t);
+  await prepareProjectInteraction(cdp);
+  const initial = [
+    'attention',
+    'unread-a',
+    'unread-b',
+    'working',
+    'idle-a',
+    'idle-b',
+    'idle-unknown',
+  ];
+  assert.deepEqual(
+    await cdp.evaluate(visibleOrderExpression('Projects')),
+    initial,
+  );
+
+  await cdp.evaluate(`(() => {
+    document.querySelector(
+      '[data-app-action-sidebar-project-label="unread-a"]'
+    ).click();
+    return true;
+  })()`);
+  await wait(200);
+  assert.deepEqual(
+    await cdp.evaluate(visibleOrderExpression('Projects')),
+    initial,
+    'opening a project must not reorder the clicked row',
+  );
+
+  await cdp.evaluate(`(() => {
+    document.querySelector(
+      '[data-app-action-sidebar-project-label="idle-unknown"]'
+    ).insertAdjacentHTML(
+      'beforeend',
+      '<span aria-hidden="true" class="rounded-full bg-accent" ' +
+      'style="width:8px;height:8px"></span>'
+    );
+    return true;
+  })()`);
+  await wait(200);
+  assert.deepEqual(
+    await cdp.evaluate(visibleOrderExpression('Projects')),
+    initial,
+    'background changes stay deferred while the project is open',
+  );
+
+  await cdp.evaluate(`(() => {
+    document.querySelector(
+      '[data-app-action-sidebar-project-label="unread-a"]'
+    ).click();
+    return true;
+  })()`);
+  await waitFor(async () =>
+    JSON.stringify(
+      await cdp.evaluate(visibleOrderExpression('Projects')),
+    ) === JSON.stringify([
+      'attention',
+      'idle-unknown',
+      'unread-b',
+      'working',
+      'idle-a',
+      'unread-a',
+      'idle-b',
+    ]),
+  );
+});
+
+test('switching projects keeps the next click target fixed', async t => {
+  const cdp = await launchRuntime(t);
+  await prepareProjectInteraction(cdp);
+  const initial = [
+    'attention',
+    'unread-a',
+    'unread-b',
+    'working',
+    'idle-a',
+    'idle-b',
+    'idle-unknown',
+  ];
+
+  await cdp.evaluate(`(() => {
+    document.querySelector(
+      '[data-app-action-sidebar-project-label="unread-b"]'
+    ).click();
+    return true;
+  })()`);
+  await wait(150);
+  await cdp.evaluate(`(() => {
+    document.querySelector(
+      '[data-app-action-sidebar-project-label="idle-a"]'
+    ).click();
+    return true;
+  })()`);
+  await wait(200);
+  assert.deepEqual(
+    await cdp.evaluate(visibleOrderExpression('Projects')),
+    initial,
+    'the clicked destination must stay under the pointer',
+  );
+
+  await cdp.evaluate(`(() => {
+    document.querySelector(
+      '[data-app-action-sidebar-project-label="idle-a"]'
+    ).click();
+    return true;
+  })()`);
+  await waitFor(async () =>
+    JSON.stringify(
+      await cdp.evaluate(visibleOrderExpression('Projects')),
+    ) === JSON.stringify([
+      'attention',
+      'unread-a',
+      'working',
+      'idle-a',
+      'unread-b',
+      'idle-b',
+      'idle-unknown',
+    ]),
+  );
+});
+
+test('keyboard interaction defers ordering and Escape releases it', async t => {
+  const cdp = await launchRuntime(t);
+  await prepareProjectInteraction(cdp);
+  const initial = [
+    'attention',
+    'unread-a',
+    'unread-b',
+    'working',
+    'idle-a',
+    'idle-b',
+    'idle-unknown',
+  ];
+
+  await cdp.evaluate(`(() => {
+    const header = document.querySelector(
+      '[data-app-action-sidebar-project-label="unread-a"]'
+    );
+    header.focus();
+    header.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+    }));
+    header.setAttribute('aria-expanded', 'true');
+    header.querySelector(
+      'span[aria-hidden="true"].bg-accent'
+    )?.remove();
+    return true;
+  })()`);
+  await wait(200);
+  assert.deepEqual(
+    await cdp.evaluate(visibleOrderExpression('Projects')),
+    initial,
+  );
+
+  await cdp.evaluate(`(() => {
+    document.querySelector(
+      '[data-app-action-sidebar-project-label="unread-a"]'
+    ).dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+    }));
+    return true;
+  })()`);
+  await waitFor(async () =>
+    JSON.stringify(
+      await cdp.evaluate(visibleOrderExpression('Projects')),
+    ) === JSON.stringify([
+      'attention',
+      'unread-b',
+      'working',
+      'idle-a',
+      'unread-a',
+      'idle-b',
+      'idle-unknown',
+    ]),
+  );
+});
+
+test('programmatic focus outside does not release; an explicit click does', async t => {
+  const cdp = await launchRuntime(t);
+  await prepareProjectInteraction(cdp);
+  const initial = [
+    'attention',
+    'unread-a',
+    'unread-b',
+    'working',
+    'idle-a',
+    'idle-b',
+    'idle-unknown',
+  ];
+
+  await cdp.evaluate(`(() => {
+    const header = document.querySelector(
+      '[data-app-action-sidebar-project-label="unread-a"]'
+    );
+    header.click();
+    document.querySelector('#outside-action').focus();
+    return true;
+  })()`);
+  await wait(200);
+  assert.deepEqual(
+    await cdp.evaluate(visibleOrderExpression('Projects')),
+    initial,
+    'the same navigation may move focus to the page body',
+  );
+  const deferred = await cdp.evaluate(
+    'globalThis.__codexPlusProjectOrder.status()',
+  );
+  assert.equal(deferred.phase, 'deferred');
+  assert.equal(deferred.interaction, 'project:unread-a');
+  assert.equal(deferred.deferred, true);
+  assert.equal(deferred.releaseReason, '');
+
+  await cdp.evaluate(`(() => {
+    document.querySelector('#outside-action').click();
+    return true;
+  })()`);
+  await waitFor(async () =>
+    JSON.stringify(
+      await cdp.evaluate(visibleOrderExpression('Projects')),
+    ) === JSON.stringify([
+      'attention',
+      'unread-b',
+      'working',
+      'idle-a',
+      'unread-a',
+      'idle-b',
+      'idle-unknown',
+    ]),
+  );
+  assert.equal(
+    await cdp.evaluate(
+      'globalThis.__codexPlusProjectOrder.status().releaseReason',
+    ),
+    'click-outside',
+  );
+});
+
+test('Tab focus leaving the project is an explicit release', async t => {
+  const cdp = await launchRuntime(t);
+  await prepareProjectInteraction(cdp);
+  const initial = [
+    'attention',
+    'unread-a',
+    'unread-b',
+    'working',
+    'idle-a',
+    'idle-b',
+    'idle-unknown',
+  ];
+
+  await cdp.evaluate(`(() => {
+    const header = document.querySelector(
+      '[data-app-action-sidebar-project-label="unread-a"]'
+    );
+    header.click();
+    header.focus();
+    header.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Tab',
+      bubbles: true,
+    }));
+    return true;
+  })()`);
+  await cdp.evaluate(`(() => {
+    document.querySelector('#outside-action').focus();
+    document.dispatchEvent(new KeyboardEvent('keyup', {
+      key: 'Tab',
+      bubbles: true,
+    }));
+    return true;
+  })()`);
+  await waitFor(async () =>
+    JSON.stringify(
+      await cdp.evaluate(visibleOrderExpression('Projects')),
+    ) === JSON.stringify([
+      'attention',
+      'unread-b',
+      'working',
+      'idle-a',
+      'unread-a',
+      'idle-b',
+      'idle-unknown',
+    ]),
+  );
+});
+
+test('an intercepted Tab cannot make a later page focus look like leaving', async t => {
+  const cdp = await launchRuntime(t);
+  await prepareProjectInteraction(cdp);
+  const initial = [
+    'attention',
+    'unread-a',
+    'unread-b',
+    'working',
+    'idle-a',
+    'idle-b',
+    'idle-unknown',
+  ];
+
+  await cdp.evaluate(`(() => {
+    const header = document.querySelector(
+      '[data-app-action-sidebar-project-label="unread-a"]'
+    );
+    header.click();
+    header.focus();
+    header.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Tab',
+      bubbles: true,
+    }));
+    document.dispatchEvent(new KeyboardEvent('keyup', {
+      key: 'Tab',
+      bubbles: true,
+    }));
+    return true;
+  })()`);
+  await wait(150);
+  assert.deepEqual(
+    await cdp.evaluate(visibleOrderExpression('Projects')),
+    initial,
+  );
+
+  await cdp.evaluate(`(() => {
+    document.querySelector('#outside-action').focus();
+    return true;
+  })()`);
+  await wait(200);
+  assert.deepEqual(
+    await cdp.evaluate(visibleOrderExpression('Projects')),
+    initial,
+    'a later programmatic focus must not consume a stale Tab intent',
+  );
+  assert.equal(
+    await cdp.evaluate(
+      'globalThis.__codexPlusProjectOrder.status().phase',
+    ),
+    'deferred',
+  );
+
+  await cdp.evaluate(`(() => {
+    document.querySelector('#outside-action').click();
+    return true;
+  })()`);
+  await waitFor(async () =>
+    JSON.stringify(
+      await cdp.evaluate(visibleOrderExpression('Projects')),
+    ) === JSON.stringify([
+      'attention',
+      'unread-b',
+      'working',
+      'idle-a',
+      'unread-a',
+      'idle-b',
+      'idle-unknown',
+    ]),
+  );
+});
+
+test('the same project identity outside Projects cannot release the anchor', async t => {
+  const cdp = await launchRuntime(t);
+  await prepareProjectInteraction(cdp);
+  const initial = [
+    'attention',
+    'unread-a',
+    'unread-b',
+    'working',
+    'idle-a',
+    'idle-b',
+    'idle-unknown',
+  ];
+  const duplicate = section('Departments', [project('unread-a')]);
+  await cdp.evaluate(`(() => {
+    document.querySelector(
+      '[data-app-action-sidebar-scroll]'
+    ).insertAdjacentHTML('afterbegin', ${JSON.stringify(duplicate)});
+    const projectsToggle = [...document.querySelectorAll(
+      '[data-app-action-sidebar-section-toggle]'
+    )].find(toggle => toggle.innerText.trim() === 'Projects');
+    const list = projectsToggle.parentElement.querySelector('[role="list"]');
+    list.querySelector(
+      '[data-app-action-sidebar-project-label="unread-a"]'
+    ).click();
+    return true;
+  })()`);
+  await wait(200);
+  assert.deepEqual(
+    await cdp.evaluate(visibleOrderExpression('Projects')),
+    initial,
+    'a same-ID row in another section must not end the interaction',
+  );
+
+  await cdp.evaluate(`(() => {
+    document.querySelector('#outside-action').click();
+    return true;
+  })()`);
+  await waitFor(async () =>
+    JSON.stringify(
+      await cdp.evaluate(visibleOrderExpression('Projects')),
+    ) === JSON.stringify([
+      'attention',
+      'unread-b',
+      'working',
+      'idle-a',
+      'unread-a',
+      'idle-b',
+      'idle-unknown',
+    ]),
+  );
 });
