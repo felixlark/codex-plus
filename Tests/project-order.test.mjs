@@ -1756,3 +1756,121 @@ test('three Working child tasks identify a header without its own badge', async 
     ['active'],
   );
 });
+
+test('a failed status request retries after the next external change', async t => {
+  const cdp = await launchRuntime(t);
+  const activeThread = '00000000-0000-4000-8000-000000000031';
+  const unreadThread = '00000000-0000-4000-8000-000000000032';
+  await cdp.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(
+      section('Projects', [
+        project('unread-only', UNREAD),
+        project('codex-plus'),
+      ]),
+    )};
+    const groups = {
+      'codex-plus': {
+        label: 'codex-plus',
+        projectId: 'project:codex-plus',
+        threadKeys: ['local:${activeThread}'],
+      },
+      'unread-only': {
+        label: 'unread-only',
+        projectId: 'project:unread-only',
+        threadKeys: ['local:${unreadThread}'],
+      },
+    };
+    for (const header of document.querySelectorAll(
+      '[data-app-action-sidebar-project-label]'
+    )) {
+      const label = header.getAttribute(
+        'data-app-action-sidebar-project-label'
+      );
+      header.__reactFiber$test = {
+        memoizedProps: {group: groups[label]},
+        return: null,
+      };
+    }
+    globalThis.__retryQueryCount = 0;
+    globalThis.electronBridge = {
+      async getInitialSidebarBootstrap() {
+        return {catalogEntries: [], workspaceRootOptions: {labels: {}}};
+      },
+      async sendMessageFromView(message) {
+        const request = message.request;
+        globalThis.__retryQueryCount += 1;
+        const ids = request.params?.includedThreadIds ?? [];
+        const response = globalThis.__retryQueryCount === 1
+          ? {
+              id: request.id,
+              error: {
+                code: -32603,
+                message: 'temporary status failure',
+              },
+            }
+          : {
+              id: request.id,
+              result: {
+                data: ids.map(id => ({
+                  id,
+                  recencyAt: id === '${activeThread}' ? 10 : 20,
+                  status: id === '${activeThread}'
+                    ? {activeFlags: [], type: 'active'}
+                    : {type: 'idle'},
+                  updatedAt: id === '${activeThread}' ? 10 : 20,
+                })),
+                readStates: Object.fromEntries(ids.map(id => [
+                  id,
+                  {
+                    firstUnread: id === '${unreadThread}'
+                      ? {type: 'threadStart'}
+                      : null,
+                    revision: '1',
+                  },
+                ])),
+              },
+            };
+        queueMicrotask(() => window.dispatchEvent(new MessageEvent(
+          'message',
+          {data: {hostId: 'local', message: response, type: 'mcp-response'}},
+        )));
+        return undefined;
+      },
+    };
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = await cdp.evaluate(
+      'globalThis.__codexPlusProjectOrder.status()',
+    );
+    return !status.threadStatus.pending &&
+      status.threadStatus.error.includes('temporary status failure');
+  });
+  assert.deepEqual(
+    await cdp.evaluate(visibleOrderExpression('Projects')),
+    ['unread-only', 'codex-plus'],
+    'without a second status result, only the DOM unread state is available',
+  );
+
+  await cdp.evaluate(`(() => {
+    document.querySelector(
+      '[data-app-action-sidebar-project-label="codex-plus"]'
+    ).classList.add('retry-status');
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = await cdp.evaluate(
+      'globalThis.__codexPlusProjectOrder.status()',
+    );
+    return status.threadStatus.ready &&
+      status.threadStatus.error === '' &&
+      JSON.stringify(
+        await cdp.evaluate(visibleOrderExpression('Projects')),
+      ) === JSON.stringify(['codex-plus', 'unread-only']);
+  });
+  assert.ok(
+    (await cdp.evaluate('globalThis.__retryQueryCount')) >= 2,
+    'the next external change retries the failed status request',
+  );
+});

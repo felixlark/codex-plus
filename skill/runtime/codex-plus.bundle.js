@@ -4131,10 +4131,12 @@
       if (disposed || generation !== statusGeneration) return;
       statusError =
         error instanceof Error ? error.message : String(error ?? "unknown");
+      statusSignature = "";
+      statusReady = threadStates.size > 0;
     } finally {
       if (!disposed && generation === statusGeneration) {
         statusPending = false;
-        schedule();
+        if (!statusError) schedule();
       }
     }
   }
