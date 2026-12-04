@@ -4196,7 +4196,8 @@
         }
         if (
           readState &&
-          threadRevision(id, "read") === readRevisions.get(id)
+          threadRevision(id, "read") === readRevisions.get(id) &&
+          previous.readExplicit !== true
         ) {
           next.readStateKnown = true;
           next.unread = Boolean(readState.firstUnread);

@@ -1805,6 +1805,40 @@ test('explicit unread outranks a stale rendered read row', async t => {
     return true;
   })()`);
   await waitForOrderedTable(cdp, ['codex-plus', 'incoming', 'idle']);
+  const queriesBeforeRefresh = await cdp.evaluate(
+    'globalThis.__codexPlusProjectOrder.status().threadStatus.queries',
+  );
+  await cdp.evaluate(`(() => {
+    const row = document.querySelector(
+      '[data-test-project="idle"] [data-project-row]'
+    );
+    row.__reactFiber$test.memoizedProps.row.group.threadKeys.push(
+      'local:00000000-0000-4000-8000-000000000099'
+    );
+    row.classList.add('additional-task-mounted');
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const state = await cdp.evaluate(
+      'globalThis.__codexPlusProjectOrder.status()',
+    );
+    return state.threadStatus.queries > queriesBeforeRefresh &&
+      !state.threadStatus.pending;
+  });
+  await wait(300);
+  const refreshedStatus = await cdp.evaluate(
+    'globalThis.__codexPlusProjectOrder.status()',
+  );
+  const incoming = refreshedStatus.surfaces.table.projects.find(
+    project => project.label === 'Incoming',
+  );
+  assert.equal(incoming.priority, 2);
+  assert.equal(incoming.unread, true);
+  assert.deepEqual(
+    await cdp.evaluate(tableProjectOrderExpression()),
+    ['codex-plus', 'incoming', 'idle'],
+    'a later empty catalog snapshot cannot undo the explicit unread',
+  );
 });
 
 test('explicit read outranks a stale rendered unread row', async t => {
