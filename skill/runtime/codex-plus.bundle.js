@@ -2142,11 +2142,14 @@
     }
   }
 
-  function claimIssueTabTarget(tab, targetURL) {
+  function claimIssueTabTarget(tab, targetURL, {pending = false} = {}) {
     const tabID = browserTabID(tab);
     if (!tabID) return null;
     const current = issueTargetByTabID.get(tabID);
-    if (current?.targetURL === targetURL) return current;
+    if (current?.targetURL === targetURL) {
+      if (pending) current.locked = false;
+      return current;
+    }
     current?.dispose?.();
 
     const events = [
@@ -2158,7 +2161,7 @@
     const claim = {
       targetURL,
       canonicalURL: initialURL || targetURL,
-      locked: Boolean(initialURL),
+      locked: !pending && Boolean(initialURL),
       webview: null,
       attach: null,
       dispose: null,
@@ -2205,7 +2208,7 @@
     return claim;
   }
 
-  function issueTab(task) {
+  function issueTab(task, tabsBefore = null) {
     const targetURL = normalizedBrowserURL(task.targetURL);
     const tabs = [...document.querySelectorAll('[role="tab"]')];
     const openTabIDs = new Set(tabs.map(browserTabID).filter(Boolean));
@@ -2217,8 +2220,10 @@
 
     for (const tab of tabs) {
       const tabID = browserTabID(tab);
+      const pending = Boolean(tabID && tabsBefore?.has(tabID));
       const claimed = tabID ? issueTargetByTabID.get(tabID) : null;
       if (claimed?.targetURL === targetURL) {
+        if (pending) claimed.locked = false;
         claimed.attach?.();
         const currentURL = browserTabURL(tab);
         if (
@@ -2243,7 +2248,7 @@
           tab.getAttribute("aria-label")?.trim() === task.tabLabel
         )
       ) {
-        claimIssueTabTarget(tab, targetURL);
+        claimIssueTabTarget(tab, targetURL, {pending});
         return tab;
       }
     }
@@ -2285,7 +2290,7 @@
           normalizedBrowserURL(event?.url ?? event?.validatedURL) ===
             targetURL
         ) {
-          claimIssueTabTarget(tab, targetURL);
+          claimIssueTabTarget(tab, targetURL, {pending: true});
           finish({tab, created: true});
         }
       };
@@ -2303,7 +2308,10 @@
           finish(null);
           return;
         }
-        const existing = issueTab(task);
+        const pendingIDs = new Set(
+          newBrowserTabs(tabsBefore).map(browserTabID).filter(Boolean)
+        );
+        const existing = issueTab(task, pendingIDs);
         if (existing) {
           finish({tab: existing, created: false});
           return;
@@ -2312,7 +2320,7 @@
           if (!tab.isConnected) continue;
           watch(tab);
           if (browserTabURL(tab) === targetURL) {
-            claimIssueTabTarget(tab, targetURL);
+            claimIssueTabTarget(tab, targetURL, {pending: true});
             finish({tab, created: true});
             return;
           }

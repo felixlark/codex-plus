@@ -496,6 +496,7 @@ async function installDelayedBrowserTabBehavior(cdp, {
   finalURL,
   finalLabel,
   unrelatedAfterMs = null,
+  urlReadableAtNavigation = false,
 }) {
   await cdp.evaluate(`(() => {
     const nativeAnchorClick = HTMLAnchorElement.prototype.click;
@@ -552,8 +553,9 @@ async function installDelayedBrowserTabBehavior(cdp, {
           'data-browser-sidebar-browser-tab-id',
           id
         );
-        let finalURL = '';
-        let ready = false;
+        let finalURL =
+          ${JSON.stringify(urlReadableAtNavigation)} ? openedURL : '';
+        let ready = ${JSON.stringify(urlReadableAtNavigation)};
         webview.getURL = () => {
           if (!ready) throw new Error('webview-not-ready');
           return finalURL;
@@ -574,6 +576,17 @@ async function installDelayedBrowserTabBehavior(cdp, {
           ready = true;
           navigation.finalURL = finalURL;
           tab.setAttribute('aria-label', ${JSON.stringify(finalLabel)});
+          if (
+            ${JSON.stringify(urlReadableAtNavigation)} &&
+            finalURL !== openedURL
+          ) {
+            const event = new Event('did-navigate');
+            Object.defineProperties(event, {
+              url: {value: finalURL},
+              isMainFrame: {value: true},
+            });
+            webview.dispatchEvent(event);
+          }
           webview.dispatchEvent(new Event('did-stop-loading'));
         }, 1_000);
         navigation.navigate = (nextURL, nextLabel) => {
@@ -1566,6 +1579,83 @@ test('a later unrelated tab cannot revoke the target tab navigation', async t =>
   assert.equal(
     evidence.tabs.find(tab => tab.label === 'Unrelated')?.selected,
     'false',
+  );
+});
+
+test('an initially readable URL may redirect on the same load and still be reused', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜初始可读后重定向';
+  const threadId = '00000000-0000-4000-8000-000000000197';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  const redirectedURL = 'https://github.com/example/alpha/pull/67';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await installDelayedBrowserTabBehavior(cdp, {
+    finalURL: redirectedURL,
+    finalLabel: 'Pull #67 · example/alpha',
+    urlReadableAtNavigation: true,
+  });
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  await wait(1_100);
+  assert.equal(
+    JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__delayedTabNavigation.finalURL)',
+    )),
+    redirectedURL,
+  );
+  await cdp.evaluate('globalThis.__issueNavigationOpens = []');
+  await cdp.evaluate(`(() => {
+    document.title = '普通任务';
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'ordinary-task';
+  });
+  await cdp.evaluate(`(() => {
+    document.title = ${JSON.stringify(title)};
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'selected';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens,
+      tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+        .map(tab => ({
+          label: tab.getAttribute('aria-label'),
+          selected: tab.getAttribute('aria-selected'),
+        })),
+    })`)),
+    {
+      opens: [],
+      tabs: [{
+        label: 'Pull #67 · example/alpha',
+        selected: 'true',
+      }],
+    },
   );
 });
 
