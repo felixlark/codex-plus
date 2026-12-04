@@ -1076,6 +1076,7 @@
 
     const events = [
       "did-start-navigation",
+      "did-redirect-navigation",
       "did-navigate",
       "did-navigate-in-page",
     ];
@@ -1084,6 +1085,7 @@
     const claim = {
       targetURL,
       canonicalURL: initialURL || targetURL,
+      redirectURL: "",
       locked: !(pending && loading) && Boolean(initialURL),
       webview: null,
       attach: null,
@@ -1107,11 +1109,33 @@
       claim.locked = true;
     };
     const handleNavigation = event => {
-      if (!claim.locked || event?.isMainFrame === false) return;
       const navigationURL = normalizedBrowserURL(
         event?.url ?? event?.validatedURL
       );
-      if (navigationURL && navigationURL !== claim.canonicalURL) {
+      if (!navigationURL) return;
+      if (
+        event?.type === "did-redirect-navigation" &&
+        event?.isMainFrame !== false &&
+        !claim.locked
+      ) {
+        if (navigationURL !== targetURL) claim.redirectURL = navigationURL;
+        return;
+      }
+      const startsAnotherNavigation =
+        event?.type === "did-start-navigation" &&
+        event?.isMainFrame !== false &&
+        !claim.locked &&
+        navigationURL !== targetURL &&
+        navigationURL !== claim.redirectURL;
+      if (startsAnotherNavigation) {
+        invalidate();
+        return;
+      }
+      if (
+        claim.locked &&
+        event?.isMainFrame !== false &&
+        navigationURL !== claim.canonicalURL
+      ) {
         invalidate();
       }
     };

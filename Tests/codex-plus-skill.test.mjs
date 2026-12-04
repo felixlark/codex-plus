@@ -563,6 +563,7 @@ async function installDelayedBrowserTabBehavior(cdp, {
         };
         webview.isLoadingMainFrame = () => loadingMainFrame;
         document.querySelector('#browser-pages').append(webview);
+        let firstLoadTimer = null;
         setTimeout(() => {
           const event = new Event('did-start-navigation');
           Object.defineProperties(event, {
@@ -573,7 +574,7 @@ async function installDelayedBrowserTabBehavior(cdp, {
           navigation.eventURL = openedURL;
           webview.dispatchEvent(event);
         }, 50);
-        setTimeout(() => {
+        firstLoadTimer = setTimeout(() => {
           finalURL = ${JSON.stringify(finalURL)};
           ready = true;
           navigation.finalURL = finalURL;
@@ -582,17 +583,36 @@ async function installDelayedBrowserTabBehavior(cdp, {
             ${JSON.stringify(urlReadableAtNavigation)} &&
             finalURL !== openedURL
           ) {
-            const event = new Event('did-navigate');
-            Object.defineProperties(event, {
+            const redirect = new Event('did-redirect-navigation');
+            Object.defineProperties(redirect, {
               url: {value: finalURL},
               isMainFrame: {value: true},
             });
-            webview.dispatchEvent(event);
+            webview.dispatchEvent(redirect);
+            const navigate = new Event('did-navigate');
+            Object.defineProperties(navigate, {
+              url: {value: finalURL},
+              isMainFrame: {value: true},
+            });
+            webview.dispatchEvent(navigate);
+            const start = new Event('did-start-navigation');
+            Object.defineProperties(start, {
+              url: {value: finalURL},
+              isMainFrame: {value: true},
+            });
+            webview.dispatchEvent(start);
+            const inPage = new Event('did-navigate-in-page');
+            Object.defineProperties(inPage, {
+              url: {value: finalURL},
+              isMainFrame: {value: true},
+            });
+            webview.dispatchEvent(inPage);
           }
           loadingMainFrame = false;
           webview.dispatchEvent(new Event('did-stop-loading'));
         }, 1_000);
         navigation.navigate = (nextURL, nextLabel) => {
+          clearTimeout(firstLoadTimer);
           finalURL = nextURL;
           ready = true;
           loadingMainFrame = true;
@@ -1732,6 +1752,92 @@ test('an initially readable URL may redirect on the same load and still be reuse
         selected: 'true',
       }],
     },
+  );
+});
+
+test('manual navigation can replace a still-loading first navigation', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜首次加载中改页';
+  const threadId = '00000000-0000-4000-8000-000000000199';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  const otherURL = 'https://github.com/example/alpha/issues/66';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await installDelayedBrowserTabBehavior(cdp, {
+    finalURL: targetURL,
+    finalLabel: 'Issue #67 · example/alpha',
+  });
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  assert.equal(
+    await cdp.evaluate(
+      'globalThis.__delayedTabNavigation.finalURL === null',
+    ),
+    true,
+  );
+  await cdp.evaluate(`(() => {
+    globalThis.__delayedTabNavigation.navigate(
+      ${JSON.stringify(otherURL)},
+      'Issue #66 · example/alpha'
+    );
+    globalThis.__issueNavigationOpens = [];
+    document.title = '普通任务';
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'ordinary-task';
+  });
+  await cdp.evaluate(`(() => {
+    document.title = ${JSON.stringify(title)};
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened' &&
+      status.issueNavigation?.targetURL === targetURL;
+  });
+  await wait(1_100);
+  const evidence = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.map(item => item.url),
+    tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+      .map(tab => ({
+        label: tab.getAttribute('aria-label'),
+        selected: tab.getAttribute('aria-selected'),
+      })),
+  })`));
+  assert.deepEqual(evidence.opens, [targetURL]);
+  assert.equal(evidence.tabs.length, 2);
+  assert.equal(
+    evidence.tabs.find(tab =>
+      tab.label === 'Issue #66 · example/alpha'
+    )?.selected,
+    'false',
+  );
+  assert.equal(
+    evidence.tabs.find(tab =>
+      tab.label === 'Issue #67 · example/alpha'
+    )?.selected,
+    'true',
   );
 });
 
