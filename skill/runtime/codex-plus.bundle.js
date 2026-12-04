@@ -3303,15 +3303,43 @@
     return states;
   }
 
+  function reconcileNativeUnread(id, nativeUnread) {
+    if (typeof nativeUnread !== "boolean") {
+      return {explicit: false, value: undefined};
+    }
+    const record = threadStates.get(id);
+    if (
+      record?.readExplicit === true &&
+      typeof record.unread === "boolean" &&
+      record.unread === nativeUnread
+    ) {
+      threadStates.set(id, {...record, readExplicit: false});
+      return {explicit: false, value: nativeUnread};
+    }
+    return {
+      explicit: record?.readExplicit === true,
+      value: nativeUnread,
+    };
+  }
+
   function apiThreadState(id, nativeUnread) {
     const record = threadStates.get(id);
     const status = record?.status;
+    const native = reconcileNativeUnread(id, nativeUnread);
+    const protocolUnread =
+      typeof record?.unread === "boolean"
+        ? record.unread
+        : unreadByThread.has(id)
+          ? Boolean(unreadByThread.get(id))
+          : undefined;
     const unread =
-      typeof nativeUnread === "boolean"
-        ? nativeUnread
-        : typeof record?.unread === "boolean"
-          ? record.unread
-          : Boolean(unreadByThread.get(id));
+      native.explicit && typeof record?.unread === "boolean"
+        ? record.unread
+        : native.value === true
+          ? true
+          : typeof protocolUnread === "boolean"
+            ? protocolUnread
+            : false;
     if (status?.type === "systemError") {
       return {
         known: true,
@@ -4224,6 +4252,7 @@
       bumpThreadRevision(id, "read");
       threadStates.set(id, {
         ...previous,
+        readExplicit: true,
         readStateKnown: true,
         unread: Boolean(data.params?.readState?.firstUnread),
       });

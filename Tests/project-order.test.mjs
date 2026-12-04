@@ -1750,6 +1750,117 @@ test('the new Projects table reads native child unread state', async t => {
   assert.equal(unread.unread, true);
 });
 
+test('explicit unread outranks a stale rendered read row', async t => {
+  const cdp = await launchRuntime(t);
+  await installTableFixture(cdp, [
+    {
+      domUnread: false,
+      id: 'idle',
+      modifiedAt: 900,
+      name: 'Idle',
+      status: {type: 'idle'},
+      threadId: TABLE_THREAD.idle,
+      unread: false,
+    },
+    {
+      domUnread: false,
+      id: 'incoming',
+      modifiedAt: 500,
+      name: 'Incoming',
+      status: {type: 'idle'},
+      threadId: TABLE_THREAD.unreadOne,
+      unread: false,
+    },
+    {
+      domUnread: false,
+      id: 'codex-plus',
+      modifiedAt: 90,
+      name: 'Codex Plus',
+      status: {type: 'active', activeFlags: []},
+      threadId: TABLE_THREAD.codexPlus,
+      unread: false,
+    },
+  ]);
+  await cdp.evaluate(`(() => {
+    document.querySelector(
+      '[data-test-project="incoming"] [data-expanded-content]'
+    ).hidden = false;
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await waitForOrderedTable(cdp, ['codex-plus', 'idle', 'incoming']);
+  await cdp.evaluate(`(() => {
+    window.dispatchEvent(new MessageEvent('message', {data: {
+      type: 'mcp-notification',
+      hostId: 'local',
+      method: 'thread/readState/changed',
+      params: {
+        threadId: '${TABLE_THREAD.unreadOne}',
+        readState: {
+          firstUnread: {type: 'threadStart'},
+          revision: '2',
+        },
+      },
+    }}));
+    return true;
+  })()`);
+  await waitForOrderedTable(cdp, ['codex-plus', 'incoming', 'idle']);
+});
+
+test('explicit read outranks a stale rendered unread row', async t => {
+  const cdp = await launchRuntime(t);
+  await installTableFixture(cdp, [
+    {
+      domUnread: false,
+      id: 'idle',
+      modifiedAt: 900,
+      name: 'Idle',
+      status: {type: 'idle'},
+      threadId: TABLE_THREAD.idle,
+      unread: false,
+    },
+    {
+      domUnread: true,
+      id: 'unread-only',
+      modifiedAt: 500,
+      name: 'Unread Only',
+      status: {type: 'idle'},
+      threadId: TABLE_THREAD.unreadOne,
+      unread: false,
+    },
+    {
+      domUnread: false,
+      id: 'codex-plus',
+      modifiedAt: 90,
+      name: 'Codex Plus',
+      status: {type: 'active', activeFlags: []},
+      threadId: TABLE_THREAD.codexPlus,
+      unread: false,
+    },
+  ]);
+  await cdp.evaluate(`(() => {
+    document.querySelector(
+      '[data-test-project="unread-only"] [data-expanded-content]'
+    ).hidden = false;
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await waitForOrderedTable(cdp, ['codex-plus', 'unread-only', 'idle']);
+  await cdp.evaluate(`(() => {
+    window.dispatchEvent(new MessageEvent('message', {data: {
+      type: 'mcp-notification',
+      hostId: 'local',
+      method: 'thread/readState/changed',
+      params: {
+        threadId: '${TABLE_THREAD.unreadOne}',
+        readState: {firstUnread: null, revision: '3'},
+      },
+    }}));
+    return true;
+  })()`);
+  await waitForOrderedTable(cdp, ['codex-plus', 'idle', 'unread-only']);
+});
+
 test('new rows, React-style rerenders, and dispose preserve node identity', async t => {
   const cdp = await launchRuntime(t);
   await installTableFixture(cdp);

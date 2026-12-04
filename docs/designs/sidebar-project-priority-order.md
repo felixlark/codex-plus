@@ -10,7 +10,7 @@ Codex Plus Skill 1.3.6 在 `skill/runtime/project-order.js` 内直接处理 Proj
 
 - 待决／需要处理、有进行中任务、仅有未读、其余，依次排列；同一级按最近更新时间倒序。项目内任务排序不变。
 - 待决包含原生状态中的输入、批准、等待、错误或失败类状态；未知状态不冒充普通项目。
-- 新版表格从原生 React 行数据读取 `projectId`、`threadKeys`、`modifiedAt`；旧侧栏从项目分组读取同一组线程身份。项目状态按 `threadKeys` 连接 app-server `thread/list` 的 `status` 和 `readStates`，并监听 `thread/status/changed`、`thread/readState/changed` 保持动态更新。当前宿主把未读挂在原生线程行 `isUnread`、而 `readStates.firstUnread` 可能为空，因此同组可见线程行的 `isUnread`／`hasUnreadTurn` 优先作为未读采样，协议与启动目录状态作为折叠或尚未渲染线程的兜底。
+- 新版表格从原生 React 行数据读取 `projectId`、`threadKeys`、`modifiedAt`；旧侧栏从项目分组读取同一组线程身份。项目状态按 `threadKeys` 连接 app-server `thread/list` 的 `status` 和 `readStates`，并监听 `thread/status/changed`、`thread/readState/changed` 保持动态更新。当前宿主把未读挂在原生线程行 `isUnread`、而 `readStates.firstUnread` 可能为空，因此同组可见线程行的 `isUnread`／`hasUnreadTurn` 可补初始空快照；收到后来明确的 `thread/readState/changed` 后先以后端变更方向为准，直到原生行重渲染追上该值。
 - 更新时间优先取项目行 `modifiedAt`、原生启动目录的 `sourceUpdatedAt`／`sourceRecencyAt` 和线程状态中的有效时间；目录未覆盖的项目保留原生相对位置，并在运行时观察未读或状态变化，以本机观察时间参与后续排序。
 - 只调整 Projects 默认区；Pinned、Departments、Recents 和自定义分区不改顺序。
 - 当前实现移动已有项目行节点，使视觉、DOM 和 Tab 顺序一致；新版表格使用 `moveBefore` 保留节点状态，不支持时回退 `append`。不重建或改写 React 行内部，不写回原生项目或任务数据。重排保留滚动位置和当前焦点，清理时恢复进入前的 DOM 顺序。
@@ -22,7 +22,7 @@ Codex Plus Skill 1.3.6 在 `skill/runtime/project-order.js` 内直接处理 Proj
 
 ## 验证
 
-- `Tests/project-order.test.mjs` 覆盖待决／进行中／仅有未读／普通分组、更新时间、动态状态和未读、读后降级、原生线程行未读覆盖空 `readStates`、打开项目延后、同一次导航程序化聚焦正文不释放、Tab 被宿主拦截后不遗留释放意图、点击外部／Escape／Tab 释放、连续项目切换、跨分区同 ID 隔离、清理恢复和原生侧栏导航缓存清理。
+- `Tests/project-order.test.mjs` 覆盖待决／进行中／仅有未读／普通分组、更新时间、动态状态和未读、读后降级、原生线程行未读覆盖空 `readStates`、原生滞后时新的未读／已读通知均优先、打开项目延后、同一次导航程序化聚焦正文不释放、Tab 被宿主拦截后不遗留释放意图、点击外部／Escape／Tab 释放、连续项目切换、跨分区同 ID 隔离、清理恢复和原生侧栏导航缓存清理。
 - 新版表格回归固定覆盖视觉顺序、DOM 顺序、真实 Tab 顺序和 Enter 原生操作一致；打开项目及操作子任务期间状态变化不移动行，收起后刷新。另覆盖新增行、React 式重渲染节点身份、dispose 恢复，以及“标题行没有 Working、三个展开子任务均为 Working 且对应线程 active”的真实 Codex Plus 形态。
 - `./scripts/test` 通过 Python、全部 Node 页面与 Skill 回归及无 GUI Swift 测试。
 - 历史（1.3.1）：发布候选为 `~/.agents/skills/codex-plus` 1.3.1，bundle SHA-256 `31d729d61145ee91bc0befe441eb7a0d1d340933cebfd94d6703a67486e692a0`，与源码一致；安装后读回 `Codex Plus 1.3.1 已重载` 和受管页面 `__codexPlusSkill.version=1.3.1`、`phase=ready`。
