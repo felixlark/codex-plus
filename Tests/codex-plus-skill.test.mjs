@@ -495,14 +495,11 @@ async function installRightPanelThread(cdp, {
 async function installDelayedBrowserTabBehavior(cdp, {
   finalURL,
   finalLabel,
+  unrelatedAfterMs = null,
 }) {
   await cdp.evaluate(`(() => {
     const nativeAnchorClick = HTMLAnchorElement.prototype.click;
-    globalThis.__delayedTabNavigation = {
-      eventAt: null,
-      eventURL: null,
-      finalURL: null,
-    };
+    globalThis.__delayedTabSequence ??= 0;
     HTMLAnchorElement.prototype.click = function() {
       if (!this.target) return nativeAnchorClick.call(this);
       const openedURL = this.href;
@@ -511,7 +508,15 @@ async function installDelayedBrowserTabBehavior(cdp, {
         target: this.target,
         rel: this.rel,
       });
-      const id = 'browser-tab-delayed-navigation';
+      const id = 'browser-tab-delayed-' + (++globalThis.__delayedTabSequence);
+      const navigation = {
+        tabId: id,
+        eventAt: null,
+        eventURL: null,
+        finalURL: null,
+        navigate: null,
+      };
+      globalThis.__delayedTabNavigation = navigation;
       const tab = document.createElement('button');
       tab.type = 'button';
       tab.setAttribute('role', 'tab');
@@ -526,6 +531,21 @@ async function installDelayedBrowserTabBehavior(cdp, {
       shell.append(tab);
       document.querySelector('#browser-tabs').append(shell);
       globalThis.__activateBrowserTab(tab);
+      if (${JSON.stringify(unrelatedAfterMs)} !== null) {
+        setTimeout(() => {
+          const unrelatedID =
+            'browser-tab-unrelated-' + (++globalThis.__delayedTabSequence);
+          const unrelated = document.createElement('button');
+          unrelated.type = 'button';
+          unrelated.setAttribute('role', 'tab');
+          unrelated.setAttribute('aria-label', 'Unrelated');
+          unrelated.setAttribute('aria-selected', 'false');
+          const unrelatedShell = document.createElement('div');
+          unrelatedShell.dataset.tabId = unrelatedID;
+          unrelatedShell.append(unrelated);
+          document.querySelector('#browser-tabs').append(unrelatedShell);
+        }, ${JSON.stringify(unrelatedAfterMs)});
+      }
       setTimeout(() => {
         const webview = document.createElement('webview');
         webview.setAttribute(
@@ -545,16 +565,28 @@ async function installDelayedBrowserTabBehavior(cdp, {
             url: {value: openedURL},
             isMainFrame: {value: true},
           });
-          globalThis.__delayedTabNavigation.eventAt = performance.now();
-          globalThis.__delayedTabNavigation.eventURL = openedURL;
+          navigation.eventAt = performance.now();
+          navigation.eventURL = openedURL;
           webview.dispatchEvent(event);
         }, 50);
         setTimeout(() => {
           finalURL = ${JSON.stringify(finalURL)};
           ready = true;
-          globalThis.__delayedTabNavigation.finalURL = finalURL;
+          navigation.finalURL = finalURL;
           tab.setAttribute('aria-label', ${JSON.stringify(finalLabel)});
+          webview.dispatchEvent(new Event('did-stop-loading'));
         }, 1_000);
+        navigation.navigate = (nextURL, nextLabel) => {
+          finalURL = nextURL;
+          ready = true;
+          tab.setAttribute('aria-label', nextLabel);
+          const event = new Event('did-start-navigation');
+          Object.defineProperties(event, {
+            url: {value: nextURL},
+            isMainFrame: {value: true},
+          });
+          webview.dispatchEvent(event);
+        };
       }, 100);
     };
     return true;
@@ -1482,6 +1514,139 @@ test('manager Issue lists use navigation events when the new tab URL is not read
     {
       opens: [],
       tabs: ['example/beta: Issues'],
+    },
+  );
+});
+
+test('a later unrelated tab cannot revoke the target tab navigation', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜无关标签不抢归属';
+  const threadId = '00000000-0000-4000-8000-000000000196';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await installDelayedBrowserTabBehavior(cdp, {
+    finalURL: targetURL,
+    finalLabel: 'Issue #67 · example/alpha',
+    unrelatedAfterMs: 60,
+  });
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened' &&
+      status.issueNavigation?.targetURL === targetURL;
+  });
+  await wait(1_100);
+  const evidence = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.map(item => item.url),
+    tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+      .map(tab => ({
+        label: tab.getAttribute('aria-label'),
+        selected: tab.getAttribute('aria-selected'),
+      })),
+  })`));
+  assert.deepEqual(evidence.opens, [targetURL]);
+  assert.equal(evidence.tabs.length, 2);
+  assert.equal(
+    evidence.tabs.find(tab =>
+      tab.label === 'Issue #67 · example/alpha'
+    )?.selected,
+    'true',
+  );
+  assert.equal(
+    evidence.tabs.find(tab => tab.label === 'Unrelated')?.selected,
+    'false',
+  );
+});
+
+test('a tab navigated to another Issue is not reused as the original target', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜标签改页后重新归属';
+  const threadId = '00000000-0000-4000-8000-000000000195';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  const otherURL = 'https://github.com/example/alpha/issues/66';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await installDelayedBrowserTabBehavior(cdp, {
+    finalURL: targetURL,
+    finalLabel: 'Issue #67 · example/alpha',
+  });
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  await wait(1_100);
+  await cdp.evaluate(`(() => {
+    globalThis.__delayedTabNavigation.navigate(
+      ${JSON.stringify(otherURL)},
+      'Issue #66 · example/alpha'
+    );
+    globalThis.__issueNavigationOpens = [];
+    document.title = '普通任务';
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'ordinary-task';
+  });
+  await cdp.evaluate(`(() => {
+    document.title = ${JSON.stringify(title)};
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened' &&
+      status.issueNavigation?.targetURL === targetURL;
+  });
+  await wait(1_100);
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens.map(item => item.url),
+      tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+        .map(tab => ({
+          label: tab.getAttribute('aria-label'),
+          selected: tab.getAttribute('aria-selected'),
+        })),
+    })`)),
+    {
+      opens: [targetURL],
+      tabs: [
+        {
+          label: 'Issue #66 · example/alpha',
+          selected: 'false',
+        },
+        {
+          label: 'Issue #67 · example/alpha',
+          selected: 'true',
+        },
+      ],
     },
   );
 });
