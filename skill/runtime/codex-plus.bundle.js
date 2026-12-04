@@ -1088,7 +1088,7 @@
 })()
 ;
 (() => {
-  const VERSION = "1.3.4";
+  const VERSION = "1.3.5";
   const old = globalThis.__codexPlusSkill;
   old?.dispose?.();
   try {
@@ -2960,6 +2960,7 @@
   const PROTOCOL = 1;
   const STORAGE_PREFIX = "codex-plus.project-group-activity.v1.";
   const PROJECTS_SECTION = /^(projects?|项目)$/i;
+  const STATUS_CHUNK_SIZE = 100;
   const old = globalThis.__codexPlusProjectOrder;
   old?.dispose?.();
 
@@ -2971,22 +2972,37 @@
   let bootstrap = null;
   let catalogRows = [];
   let catalogByThread = new Map();
+  let unreadByThread = new Map();
+  let threadStates = new Map();
+  let threadRevisions = new Map();
   let labelPaths = new Map();
   let times = new Map();
   let ownTimes = new Map();
   let stateByProject = new Map();
-  let appliedItems = new WeakMap();
+  let listBases = new WeakMap();
   let managedLists = new Set();
   let lastOrder = [];
   let lastProjects = [];
+  let lastLegacy = null;
+  let lastTable = null;
   let storage = null;
   let storageKey = "";
   let navigationRoot = null;
   let navigationRef = null;
-  let interactionIdentity = null;
+  let interactionKind = "";
+  let interactionIdentity = "";
   let interactionSource = "";
   let lastReleaseReason = "";
   let tabFocusPending = false;
+  let appServerSequence = 0;
+  let appServerPending = new Map();
+  let statusTimer = null;
+  let statusGeneration = 0;
+  let statusSignature = "";
+  let statusPending = false;
+  let statusReady = false;
+  let statusError = "";
+  let statusQueries = 0;
 
   try {
     storage = globalThis.localStorage;
@@ -3060,14 +3076,26 @@
         )
       : [];
     catalogByThread = new Map();
+    unreadByThread = new Map();
     for (const entry of catalogRows) {
       const timestamp = Math.max(
         milliseconds(entry.sourceUpdatedAt),
         milliseconds(entry.sourceRecencyAt),
       );
       const id = threadID(entry.threadId);
-      if (!id || timestamp <= 0) continue;
-      catalogByThread.set(id, Math.max(catalogByThread.get(id) ?? 0, timestamp));
+      if (!id) continue;
+      if (timestamp > 0) {
+        catalogByThread.set(
+          id,
+          Math.max(catalogByThread.get(id) ?? 0, timestamp),
+        );
+      }
+      if (typeof entry.startupReadState?.hasUnreadTurn === "boolean") {
+        unreadByThread.set(
+          id,
+          Boolean(entry.startupReadState.hasUnreadTurn),
+        );
+      }
     }
     labelPaths = new Map();
     const labels = value.workspaceRootOptions?.labels;
@@ -3114,6 +3142,63 @@
     return null;
   }
 
+  function readTableRow(wrapper) {
+    const rowNode =
+      wrapper.querySelector?.("[data-project-row]") ?? wrapper;
+    const key = Object.keys(rowNode).find(name =>
+      name.startsWith("__reactFiber$"),
+    );
+    let fiber = key ? rowNode[key] : null;
+    for (let depth = 0; fiber && depth < 50; depth += 1, fiber = fiber.return) {
+      const props = fiber.memoizedProps;
+      const row = props?.row;
+      if (row?.group?.projectId) return row;
+      if (
+        row?.projectId &&
+        (Array.isArray(row.localThreadKeys) ||
+          Array.isArray(row.matchingThreadKeys))
+      ) {
+        return row;
+      }
+      const group = props?.group;
+      if (
+        group?.projectId &&
+        Array.isArray(group.threadKeys)
+      ) {
+        return {
+          group,
+          modifiedAt: props.modifiedAt,
+          name: props.name ?? group.label,
+          projectId: group.projectId,
+        };
+      }
+    }
+    return null;
+  }
+
+  function threadKeysForTableRow(row) {
+    const values = [];
+    if (Array.isArray(row?.group?.threadKeys)) {
+      values.push(...row.group.threadKeys);
+    }
+    if (Array.isArray(row?.localThreadKeys)) {
+      values.push(...row.localThreadKeys);
+    }
+    if (Array.isArray(row?.matchingThreadKeys)) {
+      values.push(...row.matchingThreadKeys);
+    }
+    return [...new Set(values.filter(value => typeof value === "string"))];
+  }
+
+  function tableGroup(row) {
+    if (row?.group) return row.group;
+    return {
+      label: text(row?.name),
+      projectId: text(row?.projectId),
+      threadKeys: threadKeysForTableRow(row),
+    };
+  }
+
   function hasUnread(header) {
     if (
       header.querySelector(
@@ -3145,7 +3230,10 @@
     );
   }
 
-  function taskPriority(header) {
+  function domTaskState(header) {
+    if (!header) {
+      return {priority: 3, labels: [], unread: false};
+    }
     const labels = [...header.querySelectorAll('[role="status"]')]
       .map(
         status =>
@@ -3157,21 +3245,130 @@
     const workingWithoutLabel = [...header.querySelectorAll('[role="status"]')]
       .some(status => Boolean(status.querySelector("[data-loading-indicator]")));
     const unread = hasUnread(header);
-    let priority = unread ? 1 : 3;
+    let priority = unread ? 2 : 3;
     for (const label of labels) {
       const value = label.toLowerCase();
       if (
+        /needs input|approval|attention|error|failed|待决|需要|审批|错误|失败/u
+          .test(value)
+      ) {
+        priority = Math.min(priority, 0);
+      } else if (
         /working|running|in progress|active|正在|运行中|工作中/u.test(value)
       ) {
-        priority = Math.min(priority, 2);
-      } else if (/unread|未读/u.test(value)) {
         priority = Math.min(priority, 1);
-      } else {
-        priority = 0;
+      } else if (/unread|未读/u.test(value)) {
+        priority = Math.min(priority, 2);
       }
     }
-    if (workingWithoutLabel) priority = Math.min(priority, 2);
+    if (workingWithoutLabel) priority = Math.min(priority, 1);
     return {priority, labels, unread};
+  }
+
+  function apiThreadState(id) {
+    const record = threadStates.get(id);
+    const status = record?.status;
+    const unread =
+      typeof record?.unread === "boolean"
+        ? record.unread
+        : Boolean(unreadByThread.get(id));
+    if (status?.type === "systemError") {
+      return {
+        known: true,
+        kind: "attention",
+        labels: ["error"],
+        priority: 0,
+        unread,
+      };
+    }
+    if (status?.type === "active") {
+      const flags = Array.isArray(status.activeFlags)
+        ? status.activeFlags
+        : [];
+      if (
+        flags.includes("waitingOnApproval") ||
+        flags.includes("waitingOnUserInput")
+      ) {
+        return {
+          known: true,
+          kind: "attention",
+          labels: flags,
+          priority: 0,
+          unread,
+        };
+      }
+      return {
+        known: true,
+        kind: "active",
+        labels: ["active"],
+        priority: 1,
+        unread,
+      };
+    }
+    if (unread) {
+      return {
+        known: Boolean(status || record?.readStateKnown || unreadByThread.has(id)),
+        kind: "unread",
+        labels: ["unread"],
+        priority: 2,
+        unread: true,
+      };
+    }
+    return {
+      known: Boolean(status || record?.readStateKnown),
+      kind: "idle",
+      labels: ["idle"],
+      priority: 3,
+      unread: false,
+    };
+  }
+
+  function groupActivity(group, header = null) {
+    let priority = 3;
+    let unread = false;
+    let apiKnown = false;
+    const labels = [];
+    const keys = Array.isArray(group?.threadKeys) ? group.threadKeys : [];
+    for (const key of keys) {
+      const id = threadID(key);
+      if (!id) continue;
+      const state = apiThreadState(id);
+      if (state.known) apiKnown = true;
+      priority = Math.min(priority, state.priority);
+      unread = unread || state.unread;
+      labels.push(...state.labels);
+    }
+    const dom = domTaskState(header);
+    priority = Math.min(priority, dom.priority);
+    unread = unread || dom.unread;
+    labels.push(...dom.labels);
+    const known = apiKnown || Boolean(header);
+    return {
+      apiKnown,
+      known,
+      labels: [...new Set(labels)],
+      priority,
+      source: known ? "app-server" : dom.labels.length || dom.unread ? "dom" : "none",
+      unread,
+    };
+  }
+
+  function threadTimestamp(record) {
+    if (!record) return 0;
+    return Math.max(
+      milliseconds(record.recencyAt),
+      milliseconds(record.updatedAt),
+    );
+  }
+
+  function latestThreadTime(group) {
+    let latest = 0;
+    for (const key of group?.threadKeys ?? []) {
+      const id = threadID(key);
+      if (!id) continue;
+      latest = Math.max(latest, threadTimestamp(threadStates.get(id)));
+    }
+    return latest;
   }
 
   function pathsForProject(label, group) {
@@ -3187,7 +3384,12 @@
     if (Array.isArray(group?.threadKeys)) {
       for (const key of group.threadKeys) {
         const id = threadID(key);
-        if (id) latest = Math.max(latest, catalogByThread.get(id) ?? 0);
+        if (!id) continue;
+        latest = Math.max(
+          latest,
+          catalogByThread.get(id) ?? 0,
+          threadTimestamp(threadStates.get(id)),
+        );
       }
     }
     if (latest > 0) return latest;
@@ -3230,10 +3432,22 @@
     });
   }
 
+  function tableLists() {
+    return [...document.querySelectorAll("[data-projects-rows]")].filter(
+      list => Boolean(list.querySelector("[data-project-row-wrapper]")),
+    );
+  }
+
   function projectContainerFrom(target) {
     const node =
       target?.nodeType === 1 ? target : target?.parentElement ?? null;
     return node?.closest?.("[data-sidebar-project-container-id]") ?? null;
+  }
+
+  function tableWrapperFrom(target) {
+    const node =
+      target?.nodeType === 1 ? target : target?.parentElement ?? null;
+    return node?.closest?.("[data-project-row-wrapper]") ?? null;
   }
 
   function identityFor(container, label = "") {
@@ -3243,13 +3457,26 @@
     );
   }
 
+  function tableIdentity(wrapper) {
+    const row = readTableRow(wrapper);
+    if (!row) return "";
+    const projectId =
+      text(row.group?.projectId) || text(row.projectId);
+    const label = text(row.name) || text(row.group?.label);
+    return projectId ? `table:${projectId}` : `table-label:${label}`;
+  }
+
   function isProjectsContainer(container) {
     const list = container?.closest?.('[role="list"]');
     return Boolean(list && PROJECTS_SECTION.test(sectionTitle(list)));
   }
 
+  function isTableWrapper(wrapper) {
+    return Boolean(wrapper?.closest?.("[data-projects-rows]"));
+  }
+
   function currentInteractionContainer() {
-    if (!interactionIdentity) return null;
+    if (interactionKind !== "legacy" || !interactionIdentity) return null;
     for (const list of targetLists()) {
       const container = [
         ...list.querySelectorAll("[data-sidebar-project-container-id]"),
@@ -3259,9 +3486,22 @@
     return null;
   }
 
+  function currentInteractionTable() {
+    if (interactionKind !== "table" || !interactionIdentity) return null;
+    for (const list of tableLists()) {
+      for (const wrapper of list.querySelectorAll(
+        "[data-project-row-wrapper]",
+      )) {
+        if (tableIdentity(wrapper) === interactionIdentity) return wrapper;
+      }
+    }
+    return null;
+  }
+
   function releaseInteraction(releaseReason, reschedule = true) {
     if (!interactionIdentity) return false;
-    interactionIdentity = null;
+    interactionKind = "";
+    interactionIdentity = "";
     interactionSource = "";
     lastReleaseReason = releaseReason || "released";
     tabFocusPending = false;
@@ -3274,6 +3514,7 @@
       releaseInteraction(`${source}-outside`);
       return false;
     }
+    interactionKind = "legacy";
     interactionIdentity = identityFor(container);
     interactionSource = source;
     lastReleaseReason = "";
@@ -3281,11 +3522,55 @@
     return true;
   }
 
+  function beginTableInteraction(wrapper, source) {
+    const identity = tableIdentity(wrapper);
+    if (!identity || !isTableWrapper(wrapper)) {
+      releaseInteraction(`${source}-outside`);
+      return false;
+    }
+    interactionKind = "table";
+    interactionIdentity = identity;
+    interactionSource = source;
+    lastReleaseReason = "";
+    tabFocusPending = false;
+    return true;
+  }
+
+  function tableExpansionControl(wrapper) {
+    return (
+      wrapper.querySelector('[class*="project-toggle"][aria-expanded]') ||
+      wrapper.querySelector("button[aria-expanded]") ||
+      wrapper.querySelector("[aria-expanded]")
+    );
+  }
+
   function interactionIsOpen() {
     if (!interactionIdentity) return false;
+    if (interactionKind === "table") {
+      const wrapper = currentInteractionTable();
+      if (!wrapper) {
+        interactionKind = "";
+        interactionIdentity = "";
+        interactionSource = "";
+        lastReleaseReason = "container-left";
+        tabFocusPending = false;
+        return false;
+      }
+      const toggle = tableExpansionControl(wrapper);
+      if (toggle?.getAttribute("aria-expanded") === "false") {
+        interactionKind = "";
+        interactionIdentity = "";
+        interactionSource = "";
+        lastReleaseReason = "collapsed";
+        tabFocusPending = false;
+        return false;
+      }
+      return true;
+    }
     const container = currentInteractionContainer();
     if (!container) {
-      interactionIdentity = null;
+      interactionKind = "";
+      interactionIdentity = "";
       interactionSource = "";
       lastReleaseReason = "container-left";
       tabFocusPending = false;
@@ -3295,7 +3580,8 @@
       "[data-app-action-sidebar-project-label][data-app-action-sidebar-project-row]",
     );
     if (header?.getAttribute("aria-expanded") === "false") {
-      interactionIdentity = null;
+      interactionKind = "";
+      interactionIdentity = "";
       interactionSource = "";
       lastReleaseReason = "collapsed";
       tabFocusPending = false;
@@ -3376,21 +3662,46 @@
     return true;
   }
 
+  function baseFor(list, item) {
+    let bases = listBases.get(list);
+    if (!bases) {
+      bases = new Map();
+      [...list.children].forEach((child, index) => bases.set(child, index));
+      listBases.set(list, bases);
+    }
+    if (!bases.has(item)) bases.set(item, bases.size);
+    managedLists.add(list);
+    return bases.get(item);
+  }
+
   function observeProjects(rows) {
     let changed = false;
     const current = new Map();
     for (const row of rows) {
-      const state = taskPriority(row.header);
-      const signature = `${state.priority}|${state.unread}|${state.labels.join(",")}`;
+      const signature =
+        `${row.priority}|${row.unread}|${row.labels.join(",")}`;
+      if (statusPending && !row.apiKnown) {
+        current.set(row.identity, {
+          apiKnown: row.apiKnown,
+          known: row.known,
+          priority: row.priority,
+          unread: row.unread,
+          signature,
+        });
+        continue;
+      }
       const previous = stateByProject.get(row.identity);
       if (
         previous &&
+        previous.known &&
+        row.known &&
+        !(row.apiKnown && !previous.apiKnown) &&
         previous.signature !== signature &&
         !(
           previous.unread &&
-          !state.unread &&
-          previous.priority === 1 &&
-          state.priority === 3
+          !row.unread &&
+          previous.priority === 2 &&
+          row.priority === 3
         )
       ) {
         const timestamp = Date.now();
@@ -3402,8 +3713,10 @@
         changed = true;
       }
       current.set(row.identity, {
-        priority: state.priority,
-        unread: state.unread,
+        apiKnown: row.apiKnown,
+        known: row.known,
+        priority: row.priority,
+        unread: row.unread,
         signature,
       });
     }
@@ -3411,9 +3724,9 @@
     if (changed) persistTimes();
   }
 
-  function projectRows(list) {
+  function projectRowsLegacy(list) {
     const rows = [];
-    for (const [base, item] of [...list.children].entries()) {
+    for (const item of [...list.children]) {
       const container = item.querySelector?.(
         "[data-sidebar-project-container-id]",
       );
@@ -3428,18 +3741,19 @@
       const identity = identityFor(container, label);
       const group = readGroup(header, label);
       const paths = pathsForProject(label, group);
-      const state = taskPriority(header);
+      const state = groupActivity(group, header);
       const observed = times.get(identity) ?? 0;
       const catalog = latestCatalogTime(group, paths);
       const timestamp = Math.max(observed, catalog);
-      const applied = appliedItems.get(item);
       rows.push({
-        item,
-        container,
+        base: baseFor(list, item),
+        group,
         header,
-        label,
         identity,
-        base: applied?.base ?? base,
+        apiKnown: state.apiKnown,
+        known: state.known,
+        item,
+        label,
         priority: state.priority,
         unread: state.unread,
         labels: state.labels,
@@ -3451,14 +3765,151 @@
             : catalog > 0
               ? "catalog"
               : "none",
+        surface: "legacy",
+        threadKeys: group?.threadKeys ?? [],
       });
     }
     return rows;
   }
 
-  function applyList(list, reorder) {
-    const rows = projectRows(list);
-    if (rows.length < 2) {
+  function projectRowsTable(list) {
+    const rows = [];
+    for (const item of [...list.children]) {
+      if (!item.matches?.("[data-project-row-wrapper]")) continue;
+      const row = readTableRow(item);
+      if (!row) continue;
+      const group = tableGroup(row);
+      const label =
+        text(row.name) ||
+        text(group.label) ||
+        text(row.projectId) ||
+        "(unnamed project)";
+      const projectId =
+        text(group.projectId) || text(row.projectId);
+      const identity = projectId
+        ? `table:${projectId}`
+        : `table-label:${label}`;
+      const state = groupActivity(group);
+      const observed = times.get(identity) ?? 0;
+      const catalog = Math.max(
+        milliseconds(row.modifiedAt),
+        latestCatalogTime(group, pathsForProject(label, group)),
+      );
+      const timestamp = Math.max(observed, catalog);
+      rows.push({
+        base: baseFor(list, item),
+        group,
+        header: null,
+        identity,
+        apiKnown: state.apiKnown,
+        known: state.known,
+        item,
+        label,
+        priority: state.priority,
+        unread: state.unread,
+        labels: state.labels,
+        catalog,
+        projectId,
+        timestamp,
+        source:
+          observed > 0 && observed >= catalog
+            ? "observed"
+            : catalog > 0
+              ? "catalog"
+              : "none",
+        surface: "table",
+        threadKeys: group.threadKeys,
+      });
+    }
+    return rows;
+  }
+
+  function rendered(element) {
+    if (!element?.isConnected) return false;
+    const style = getComputedStyle(element);
+    if (style.display === "none" || style.visibility === "hidden") {
+      return false;
+    }
+    return element.getClientRects().length > 0;
+  }
+
+  function scrollPositions(list) {
+    const positions = [];
+    for (
+      let node = list.parentElement;
+      node && node !== document.body;
+      node = node.parentElement
+    ) {
+      const style = getComputedStyle(node);
+      if (
+        node.scrollTop > 0 ||
+        /(auto|scroll)/u.test(style.overflowY)
+      ) {
+        positions.push([node, node.scrollTop]);
+      }
+    }
+    return {
+      positions,
+      windowX: globalThis.scrollX,
+      windowY: globalThis.scrollY,
+    };
+  }
+
+  function restoreScroll(saved) {
+    for (const [node, value] of saved.positions) {
+      if (node.scrollTop !== value) node.scrollTop = value;
+    }
+    if (
+      globalThis.scrollX !== saved.windowX ||
+      globalThis.scrollY !== saved.windowY
+    ) {
+      globalThis.scrollTo(saved.windowX, saved.windowY);
+    }
+  }
+
+  function reorderNodes(list, sequence) {
+    const current = [...list.children];
+    if (
+      current.length === sequence.length &&
+      current.every((node, index) => node === sequence[index])
+    ) {
+      return false;
+    }
+    const savedScroll = scrollPositions(list);
+    const active = document.activeElement;
+    const focused = active && list.contains(active) ? active : null;
+    if (typeof list.moveBefore === "function") {
+      for (const node of sequence) list.moveBefore(node, null);
+    } else {
+      list.append(...sequence);
+    }
+    restoreScroll(savedScroll);
+    if (
+      focused?.isConnected &&
+      document.activeElement !== focused
+    ) {
+      focused.focus({preventScroll: true});
+    }
+    return true;
+  }
+
+  function orderedSequence(list, rows, orderedItems) {
+    const rowItems = new Set(rows.map(row => row.item));
+    let index = 0;
+    return [...list.children].map(node => {
+      if (!rowItems.has(node)) return node;
+      const replacement = orderedItems[index];
+      index += 1;
+      return replacement;
+    });
+  }
+
+  function applyList(list, surface, reorder) {
+    const rows =
+      surface === "table"
+        ? projectRowsTable(list)
+        : projectRowsLegacy(list);
+    if (rows.length < 1) {
       return {count: 0, ordered: [], current: [], moved: false};
     }
     observeProjects(rows);
@@ -3478,50 +3929,266 @@
         (right.timestamp || 0) - (left.timestamp || 0) ||
         left.base - right.base,
     );
-    const count = ordered.length;
     const current = rows.map(row => row.label);
-    if (!reorder) {
-      return {count, ordered, current, moved: false};
+    if (!reorder || rows.length < 2) {
+      return {count: rows.length, ordered, current, moved: false};
     }
-    let moved = false;
     for (const row of ordered) {
-      if (!appliedItems.has(row.item)) {
-        appliedItems.set(row.item, {
-          order: row.item.style.getPropertyValue("order"),
-          priority: row.item.style.getPropertyPriority("order"),
-          base: row.base,
-        });
-        managedLists.add(list);
-        row.item.dataset.codexPlusProjectOrder = "";
-      }
+      row.item.dataset.codexPlusProjectOrder = "";
     }
-    const currentItems = rows.map(row => row.item);
     const orderedItems = ordered.map(row => row.item);
-    const changed = currentItems.some(
-      (item, index) => item !== orderedItems[index],
-    );
-    const canMove = list.children.length === rows.length;
-    if (changed && canMove) {
-      const scroll = list.closest("[data-app-action-sidebar-scroll]");
-      const scrollTop = scroll?.scrollTop;
-      const active = document.activeElement;
-      const focused = active && list.contains(active) ? active : null;
-      list.append(...orderedItems);
-      moved = true;
-      if (scroll && scroll.scrollTop !== scrollTop) scroll.scrollTop = scrollTop;
-      if (focused?.isConnected && !focused.contains(document.activeElement)) {
-        focused.focus({preventScroll: true});
-      }
-    } else if (!canMove) {
-      for (const [index, row] of ordered.entries()) {
-        const order = String(index - count);
-        if (row.item.style.getPropertyValue("order") !== order) {
-          row.item.style.setProperty("order", order);
-          moved = true;
+    const sequence = orderedSequence(list, rows, orderedItems);
+    const moved = reorderNodes(list, sequence);
+    return {
+      count: rows.length,
+      ordered,
+      current,
+      moved,
+    };
+  }
+
+  function surfaceDetails(applied, deferred) {
+    return {
+      order:
+        deferred
+          ? applied.current
+          : applied.ordered.map(row => row.label),
+      projects: applied.ordered.map(row => ({
+        label: row.label,
+        priority: row.priority,
+        projectId: row.projectId ?? "",
+        status: row.labels,
+        source: row.source,
+        timestamp: row.timestamp,
+        unread: row.unread,
+      })),
+    };
+  }
+
+  function collectThreadIDs() {
+    const ids = new Set();
+    for (const list of targetLists()) {
+      for (const item of list.children) {
+        const header = item.querySelector?.(
+          "[data-app-action-sidebar-project-label][data-app-action-sidebar-project-row]",
+        );
+        if (!header) continue;
+        const label =
+          text(header.getAttribute("data-app-action-sidebar-project-label")) ||
+          text(
+            item.querySelector("[data-sidebar-project-container-id]")
+              ?.getAttribute("aria-label"),
+          );
+        const group = readGroup(header, label);
+        for (const key of group?.threadKeys ?? []) {
+          const id = threadID(key);
+          if (id) ids.add(id);
         }
       }
     }
-    return {count, ordered, current, moved};
+    for (const list of tableLists()) {
+      for (const wrapper of list.querySelectorAll(
+        "[data-project-row-wrapper]",
+      )) {
+        const row = readTableRow(wrapper);
+        for (const key of threadKeysForTableRow(row)) {
+          const id = threadID(key);
+          if (id) ids.add(id);
+        }
+      }
+    }
+    return [...ids].sort();
+  }
+
+  function ensureThreadStatuses(ids) {
+    const signature = ids.join("|");
+    if (!signature || signature === statusSignature) return;
+    statusSignature = signature;
+    statusPending = true;
+    statusError = "";
+    clearTimeout(statusTimer);
+    statusTimer = setTimeout(refreshThreadStatuses, 60);
+  }
+
+  function appServerRequest(method, params) {
+    const bridge = globalThis.electronBridge;
+    if (typeof bridge?.sendMessageFromView !== "function") {
+      return Promise.reject(new Error("Codex 页面接口不可用"));
+    }
+    const id =
+      `codex-plus-project-order-${Date.now()}-${++appServerSequence}`;
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        appServerPending.delete(id);
+        reject(new Error("Codex 页面接口超时"));
+      }, 8_000);
+      appServerPending.set(id, {reject, resolve, timeout});
+      Promise.resolve(
+        bridge.sendMessageFromView({
+          type: "mcp-request",
+          hostId: "local",
+          request: {id, method, params},
+        }),
+      ).catch(error => {
+        clearTimeout(timeout);
+        appServerPending.delete(id);
+        reject(error);
+      });
+    });
+  }
+
+  function threadRevision(id, kind) {
+    return threadRevisions.get(id)?.[kind] ?? 0;
+  }
+
+  function bumpThreadRevision(id, kind) {
+    const previous = threadRevisions.get(id) ?? {};
+    threadRevisions.set(id, {
+      ...previous,
+      [kind]: (previous[kind] ?? 0) + 1,
+    });
+  }
+
+  async function queryThreadChunk(ids) {
+    const threads = new Map();
+    const readStates = new Map();
+    let cursor = null;
+    const seen = new Set();
+    do {
+      const result = await appServerRequest("thread/list", {
+        archived: false,
+        cursor,
+        includedThreadIds: ids,
+        limit: ids.length,
+        sortDirection: "desc",
+        sortKey: "updated_at",
+        useStateDbOnly: true,
+      });
+      for (const thread of result?.data ?? []) {
+        const id = threadID(thread?.id);
+        if (id) threads.set(id, thread);
+      }
+      for (const [id, readState] of Object.entries(
+        result?.readStates ?? {},
+      )) {
+        if (threadID(id)) readStates.set(threadID(id), readState);
+      }
+      cursor = result?.nextCursor ?? null;
+      if (cursor && seen.has(cursor)) break;
+      if (cursor) seen.add(cursor);
+    } while (cursor);
+    return {readStates, threads};
+  }
+
+  async function refreshThreadStatuses() {
+    statusTimer = null;
+    if (disposed || !statusSignature) return;
+    const ids = statusSignature.split("|");
+    const generation = ++statusGeneration;
+    statusPending = true;
+    const threads = new Map();
+    const readStates = new Map();
+    const statusRevisions = new Map(
+      ids.map(id => [id, threadRevision(id, "status")]),
+    );
+    const readRevisions = new Map(
+      ids.map(id => [id, threadRevision(id, "read")]),
+    );
+    try {
+      for (let index = 0; index < ids.length; index += STATUS_CHUNK_SIZE) {
+        const chunk = ids.slice(index, index + STATUS_CHUNK_SIZE);
+        const result = await queryThreadChunk(chunk);
+        for (const [id, thread] of result.threads) threads.set(id, thread);
+        for (const [id, state] of result.readStates) readStates.set(id, state);
+      }
+      if (disposed || generation !== statusGeneration) return;
+      for (const id of ids) {
+        const previous = threadStates.get(id) ?? {};
+        const thread = threads.get(id);
+        const readState = readStates.get(id);
+        const next = {...previous};
+        if (
+          thread &&
+          threadRevision(id, "status") === statusRevisions.get(id)
+        ) {
+          next.status = thread.status;
+          next.updatedAt = thread.updatedAt;
+          next.recencyAt = thread.recencyAt;
+        }
+        if (
+          readState &&
+          threadRevision(id, "read") === readRevisions.get(id)
+        ) {
+          next.readStateKnown = true;
+          next.unread = Boolean(readState.firstUnread);
+        }
+        if (thread || readState) threadStates.set(id, next);
+      }
+      statusQueries += 1;
+      statusReady = true;
+      statusError = "";
+    } catch (error) {
+      if (disposed || generation !== statusGeneration) return;
+      statusError =
+        error instanceof Error ? error.message : String(error ?? "unknown");
+    } finally {
+      if (!disposed && generation === statusGeneration) {
+        statusPending = false;
+        schedule();
+      }
+    }
+  }
+
+  function handleAppServerMessage(event) {
+    const data = event.data;
+    if (!data || typeof data !== "object") return;
+    if (data.type === "mcp-response") {
+      const pending = appServerPending.get(data.message?.id);
+      if (!pending) return;
+      appServerPending.delete(data.message.id);
+      clearTimeout(pending.timeout);
+      if (data.message.error) {
+        pending.reject(
+          new Error(
+            data.message.error.message || "Codex 页面接口失败",
+          ),
+        );
+      } else {
+        pending.resolve(data.message.result ?? {});
+      }
+      return;
+    }
+    if (data.type !== "mcp-notification") return;
+    if (data.hostId && data.hostId !== "local") return;
+    const id = threadID(data.params?.threadId ?? data.params?.thread?.id);
+    const previous = id ? threadStates.get(id) ?? {} : null;
+    let changed = false;
+    if (id && data.method === "thread/status/changed") {
+      bumpThreadRevision(id, "status");
+      threadStates.set(id, {...previous, status: data.params?.status});
+      changed = true;
+    } else if (id && data.method === "thread/readState/changed") {
+      bumpThreadRevision(id, "read");
+      threadStates.set(id, {
+        ...previous,
+        readStateKnown: true,
+        unread: Boolean(data.params?.readState?.firstUnread),
+      });
+      changed = true;
+    } else if (id && data.method === "thread/started") {
+      const thread = data.params?.thread;
+      if (thread) {
+        bumpThreadRevision(id, "status");
+        threadStates.set(id, {
+          ...previous,
+          recencyAt: thread.recencyAt,
+          status: thread.status,
+          updatedAt: thread.updatedAt,
+        });
+        changed = true;
+      }
+    }
+    if (changed) schedule();
   }
 
   function apply() {
@@ -3529,35 +4196,49 @@
     if (disposed) return;
     const deferred = interactionIsOpen();
     mergeStored();
-    const lists = targetLists();
-    if (lists.length === 0) {
+    const legacyLists = targetLists();
+    const projectTables = tableLists();
+    if (legacyLists.length === 0 && projectTables.length === 0) {
       phase = "waiting-for-projects";
       reason = "projects-section-not-found";
       return;
     }
+    ensureThreadStatuses(collectThreadIDs());
     let count = 0;
-    let index = 0;
     let moved = false;
-    for (const list of lists) {
-      const applied = applyList(list, !deferred);
+    let legacySurface = null;
+    let tableSurface = null;
+    for (const list of legacyLists) {
+      const applied = applyList(list, "legacy", !deferred);
       if (applied.count) {
         count += applied.count;
         moved = moved || applied.moved;
-        if (index === 0) {
-          lastOrder = deferred ? applied.current : applied.ordered.map(row => row.label);
-          lastProjects = applied.ordered.map(row => ({
-            label: row.label,
-            priority: row.priority,
-            unread: row.unread,
-            status: row.labels,
-            source: row.source,
-            timestamp: row.timestamp,
-          }));
-        }
-        index += 1;
+        if (!legacySurface) legacySurface = applied;
+      }
+    }
+    for (const list of projectTables) {
+      const applied = applyList(list, "table", !deferred);
+      if (applied.count) {
+        count += applied.count;
+        moved = moved || applied.moved;
+        if (!tableSurface) tableSurface = applied;
       }
     }
     if (moved) clearNativeNavigationCache();
+    if (legacySurface) lastLegacy = surfaceDetails(legacySurface, deferred);
+    if (tableSurface) lastTable = surfaceDetails(tableSurface, deferred);
+    const visibleLegacy = legacyLists.find(rendered);
+    const visibleTable = projectTables.find(rendered);
+    const chosen =
+      (visibleTable && tableSurface) ||
+      (visibleLegacy && legacySurface) ||
+      (tableSurface && !legacySurface ? tableSurface : legacySurface) ||
+      tableSurface;
+    if (chosen) {
+      const details = surfaceDetails(chosen, deferred);
+      lastOrder = details.order;
+      lastProjects = details.projects;
+    }
     phase = deferred
       ? "deferred"
       : count > 0
@@ -3584,6 +4265,10 @@
       projects: lastProjects.length,
       order: lastOrder,
       details: lastProjects,
+      surfaces: {
+        legacy: lastLegacy,
+        table: lastTable,
+      },
       catalog: {
         ready: Boolean(bootstrap),
         entries: catalogRows.length,
@@ -3592,8 +4277,16 @@
       },
       observed: ownTimes.size,
       interaction: interactionIdentity,
+      interactionKind,
       deferred: phase === "deferred",
       releaseReason: lastReleaseReason,
+      threadStatus: {
+        error: statusError,
+        pending: statusPending,
+        queries: statusQueries,
+        ready: statusReady,
+        tracked: threadStates.size,
+      },
     };
   }
 
@@ -3604,39 +4297,40 @@
     observer = null;
     clearTimeout(timer);
     timer = null;
+    clearTimeout(statusTimer);
+    statusTimer = null;
+    statusGeneration += 1;
+    for (const pending of appServerPending.values()) {
+      clearTimeout(pending.timeout);
+      pending.reject(new Error("Codex Plus 已卸载"));
+    }
+    appServerPending = new Map();
     document.removeEventListener("click", handleProjectClick);
     document.removeEventListener("focusin", handleProjectFocusIn);
     document.removeEventListener("keydown", handleProjectKeyDown);
     document.removeEventListener("keyup", handleProjectKeyUp);
     window.removeEventListener("focus", schedule);
+    window.removeEventListener("message", handleAppServerMessage);
     document.removeEventListener("visibilitychange", schedule);
     for (const item of document.querySelectorAll(
       "[data-codex-plus-project-order]",
     )) {
-      const previous = appliedItems.get(item);
-      if (previous?.order) {
-        item.style.setProperty("order", previous.order, previous.priority);
-      } else {
-        item.style.removeProperty("order");
-      }
       delete item.dataset.codexPlusProjectOrder;
     }
     for (const list of managedLists) {
-      const rows = [...list.children]
-        .filter(item => appliedItems.has(item))
-        .map(item => ({item, base: appliedItems.get(item).base}))
-        .sort((left, right) => left.base - right.base);
-      if (
-        rows.length > 1 &&
-        rows.length === list.children.length &&
-        rows.some((row, index) => list.children[index] !== row.item)
-      ) {
-        list.append(...rows.map(row => row.item));
-      }
+      const bases = listBases.get(list);
+      if (!bases) continue;
+      const sequence = [...list.children].sort(
+        (left, right) =>
+          (bases.get(left) ?? Number.MAX_SAFE_INTEGER) -
+          (bases.get(right) ?? Number.MAX_SAFE_INTEGER),
+      );
+      reorderNodes(list, sequence);
     }
-    appliedItems = new WeakMap();
+    listBases = new WeakMap();
     managedLists = new Set();
-    interactionIdentity = null;
+    interactionKind = "";
+    interactionIdentity = "";
     interactionSource = "";
     lastReleaseReason = "";
     tabFocusPending = false;
@@ -3661,14 +4355,22 @@
       beginInteraction(container, "click");
       return;
     }
+    const wrapper = tableWrapperFrom(event.target);
+    if (wrapper && isTableWrapper(wrapper)) {
+      beginTableInteraction(wrapper, "click");
+      return;
+    }
     releaseInteraction("click-outside");
   }
 
   function handleProjectFocusIn(event) {
     if (!interactionIdentity || !tabFocusPending) return;
     tabFocusPending = false;
-    const container = currentInteractionContainer();
-    if (!container || !container.contains(event.target)) {
+    const node =
+      interactionKind === "table"
+        ? currentInteractionTable()
+        : currentInteractionContainer();
+    if (!node || !node.contains(event.target)) {
       releaseInteraction("tab-focus-left");
     }
   }
@@ -3686,6 +4388,11 @@
     const container = projectContainerFrom(event.target);
     if (container && isProjectsContainer(container)) {
       beginInteraction(container, "keyboard");
+      return;
+    }
+    const wrapper = tableWrapperFrom(event.target);
+    if (wrapper && isTableWrapper(wrapper)) {
+      beginTableInteraction(wrapper, "keyboard");
     }
   }
 
@@ -3695,6 +4402,7 @@
 
   mergeStored();
   globalThis.__codexPlusProjectOrder = api;
+  window.addEventListener("message", handleAppServerMessage);
   observer = new MutationObserver(mutations => {
     if (
       mutations.some(
@@ -3719,6 +4427,6 @@
   document.addEventListener("keyup", handleProjectKeyUp);
   window.addEventListener("focus", schedule);
   document.addEventListener("visibilitychange", schedule);
-  void loadBootstrap();
+  loadBootstrap();
   schedule();
 })();

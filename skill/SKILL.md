@@ -29,7 +29,7 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 
 - `runtime/managed-codex-window.js`：Smart Shadow 设置、收尾检查开关、消息日期时间、`Command+T` 分屏和主管/专员排序。
 - `runtime/codex-plus.js`：设置入口复用、项目新任务自动分屏和贪吃蛇。
-- `runtime/project-order.js`：Projects 区项目组按待决、未读、进行中、其余排序，同级按最近更新时间。
+- `runtime/project-order.js`：Projects 区项目组按待决、进行中、仅有未读、其余排序，同级按最近更新时间；同时覆盖旧侧栏和新版 Projects 表格。
 - `runtime/codex-plus.bundle.js`：由脚本生成，是 Smart Shadow 实际读取的 runtime。
 
 ## 更新流程
