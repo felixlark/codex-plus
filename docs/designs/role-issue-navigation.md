@@ -24,6 +24,7 @@
 ## 标签复用与切换
 
 - 目标身份使用规范化后的完整 GitHub URL，Issue 列表与 Issue 详情不互相复用。
+- 新标签按点击前 tab 集合增量取得身份，并用 webview 主 frame 的 `did-start-navigation` 目标确认归属；同一等待期允许存在其他新增标签，只有目标事件或目标 URL 才认领。`getURL()` 尚未就绪或 GitHub canonical redirect 改变最终 URL 时，不把实际已创建的标签误报为 `tab-not-found`。确认后的 tab ID 映射在加载完成时锁定 canonical URL，后续主 frame 导航离开或标签关闭即失效，不借旧映射选中用户后来手动打开的页面。
 - 已有目标 Tab 时只激活，不重复创建；只有列表允许在 webview URL 尚不可读时按精确标签 `Issues · owner/repo` 回退识别。
 - 每次任务标题变化都会立即作废上一任务对象。等待 tabs、等待绑定或等待新 Tab 的旧流程在恢复后必须确认自己仍是当前任务，否则退出。
 - 需要显示右侧栏时点击现有 `Show tabs` 控件；不新建另一套浏览器面板。

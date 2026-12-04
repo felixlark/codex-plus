@@ -1088,7 +1088,7 @@
 })()
 ;
 (() => {
-  const VERSION = "1.3.3";
+  const VERSION = "1.3.4";
   const old = globalThis.__codexPlusSkill;
   old?.dispose?.();
   try {
@@ -1119,6 +1119,7 @@
   let appServerRequestSequence = 0;
   let appServerMessageListener = null;
   const appServerPending = new Map();
+  const issueTargetByTabID = new Map();
   let lastRoute = new URL(location.href).searchParams.get("initialRoute") ?? "/";
 
   const departmentIssueRepositories = new Map([
@@ -2096,25 +2097,184 @@
       ?.click();
   }
 
-  function issueTab(task) {
+  function browserTabID(tab) {
+    return tab.closest("[data-tab-id]")
+      ?.getAttribute("data-tab-id") ?? "";
+  }
+
+  function browserTabWebview(tab) {
+    const tabID = browserTabID(tab);
+    return tabID
+      ? [...document.querySelectorAll(
+        "webview[data-browser-sidebar-browser-tab-id]"
+      )].find(
+        view => view.getAttribute(
+          "data-browser-sidebar-browser-tab-id"
+        ) === tabID
+      ) ?? null
+      : null;
+  }
+
+  function browserTabIDs() {
+    return new Set(
+      [...document.querySelectorAll('[role="tab"]')]
+        .map(browserTabID)
+        .filter(Boolean)
+    );
+  }
+
+  function newBrowserTabs(tabsBefore) {
+    return [...document.querySelectorAll('[role="tab"]')]
+      .filter(tab => {
+        const tabID = browserTabID(tab);
+        return tabID && !tabsBefore.has(tabID);
+      });
+  }
+
+  function browserTabURL(tab) {
+    const webview = browserTabWebview(tab);
+    try {
+      return normalizedBrowserURL(
+        webview?.getURL?.() ?? webview?.src ?? ""
+      );
+    } catch {
+      return "";
+    }
+  }
+
+  function browserTabIsLoadingMainFrame(tab) {
+    const webview = browserTabWebview(tab);
+    try {
+      return webview?.isLoadingMainFrame?.() === true;
+    } catch {
+      return false;
+    }
+  }
+
+  function claimIssueTabTarget(tab, targetURL, {pending = false} = {}) {
+    const tabID = browserTabID(tab);
+    if (!tabID) return null;
+    const current = issueTargetByTabID.get(tabID);
+    if (current?.targetURL === targetURL) {
+      if (pending && browserTabIsLoadingMainFrame(tab)) {
+        current.locked = false;
+      }
+      return current;
+    }
+    current?.dispose?.();
+
+    const events = [
+      "did-start-navigation",
+      "did-redirect-navigation",
+      "did-navigate",
+      "did-navigate-in-page",
+    ];
+    const initialURL = browserTabURL(tab);
+    const loading = browserTabIsLoadingMainFrame(tab);
+    const claim = {
+      targetURL,
+      canonicalURL: initialURL || targetURL,
+      redirectURL: "",
+      locked: !(pending && loading) && Boolean(initialURL),
+      webview: null,
+      attach: null,
+      dispose: null,
+    };
+    const detach = () => {
+      if (!claim.webview) return;
+      claim.webview.removeEventListener("did-stop-loading", handleStop);
+      for (const type of events) {
+        claim.webview.removeEventListener(type, handleNavigation);
+      }
+      claim.webview = null;
+    };
+    const invalidate = () => {
+      detach();
+      issueTargetByTabID.delete(tabID);
+    };
+    const handleStop = () => {
+      const currentURL = browserTabURL(tab);
+      if (currentURL) claim.canonicalURL = currentURL;
+      claim.locked = true;
+    };
+    const handleNavigation = event => {
+      const navigationURL = normalizedBrowserURL(
+        event?.url ?? event?.validatedURL
+      );
+      if (!navigationURL) return;
+      if (
+        event?.type === "did-redirect-navigation" &&
+        event?.isMainFrame !== false &&
+        !claim.locked
+      ) {
+        if (navigationURL !== targetURL) claim.redirectURL = navigationURL;
+        return;
+      }
+      const startsAnotherNavigation =
+        event?.type === "did-start-navigation" &&
+        event?.isMainFrame !== false &&
+        !claim.locked &&
+        navigationURL !== targetURL &&
+        navigationURL !== claim.redirectURL;
+      if (startsAnotherNavigation) {
+        invalidate();
+        return;
+      }
+      if (
+        claim.locked &&
+        event?.isMainFrame !== false &&
+        navigationURL !== claim.canonicalURL
+      ) {
+        invalidate();
+      }
+    };
+    claim.attach = () => {
+      const webview = browserTabWebview(tab);
+      if (!webview || webview === claim.webview) return;
+      detach();
+      claim.webview = webview;
+      webview.addEventListener("did-stop-loading", handleStop);
+      for (const type of events) {
+        webview.addEventListener(type, handleNavigation);
+      }
+    };
+    claim.dispose = detach;
+    issueTargetByTabID.set(tabID, claim);
+    claim.attach();
+    return claim;
+  }
+
+  function issueTab(task, tabsBefore = null) {
     const targetURL = normalizedBrowserURL(task.targetURL);
     const tabs = [...document.querySelectorAll('[role="tab"]')];
-    const webviews = [
-      ...document.querySelectorAll(
-        "webview[data-browser-sidebar-browser-tab-id]"
-      ),
-    ];
+    const openTabIDs = new Set(tabs.map(browserTabID).filter(Boolean));
+    for (const [tabID, claim] of issueTargetByTabID) {
+      if (openTabIDs.has(tabID)) continue;
+      claim.dispose?.();
+      issueTargetByTabID.delete(tabID);
+    }
 
     for (const tab of tabs) {
-      const shell = tab.closest("[data-tab-id]");
-      const tabID = shell?.getAttribute("data-tab-id");
-      const webview = tabID
-        ? webviews.find(
-          view => view.getAttribute(
-            "data-browser-sidebar-browser-tab-id"
-          ) === tabID
-        )
-        : null;
+      const tabID = browserTabID(tab);
+      const pending = Boolean(tabID && tabsBefore?.has(tabID));
+      const claimed = tabID ? issueTargetByTabID.get(tabID) : null;
+      if (claimed?.targetURL === targetURL) {
+        if (pending && browserTabIsLoadingMainFrame(tab)) {
+          claimed.locked = false;
+        }
+        claimed.attach?.();
+        const currentURL = browserTabURL(tab);
+        if (
+          !claimed.locked ||
+          !currentURL ||
+          currentURL === claimed.canonicalURL
+        ) {
+          return tab;
+        }
+        claimed.dispose?.();
+        issueTargetByTabID.delete(tabID);
+      }
+      const webview = browserTabWebview(tab);
       let currentURL = "";
       try {
         currentURL = webview?.getURL?.() ?? webview?.src ?? "";
@@ -2126,10 +2286,89 @@
           tab.getAttribute("aria-label")?.trim() === task.tabLabel
         )
       ) {
+        claimIssueTabTarget(tab, targetURL, {pending});
         return tab;
       }
     }
     return null;
+  }
+
+  function waitForOpenedIssueTab(task, tabsBefore, timeout = 5_000) {
+    const targetURL = normalizedBrowserURL(task.targetURL);
+    const navigationEvents = [
+      "did-start-navigation",
+      "did-navigate",
+      "did-navigate-in-page",
+    ];
+    return new Promise(resolve => {
+      const watched = new Map();
+      let settled = false;
+      let timer = null;
+      let poll = null;
+
+      const cleanup = () => {
+        for (const [webview, listener] of watched) {
+          for (const type of navigationEvents) {
+            webview.removeEventListener(type, listener);
+          }
+        }
+        watched.clear();
+      };
+      const finish = result => {
+        if (settled) return;
+        settled = true;
+        clearInterval(poll);
+        clearTimeout(timer);
+        cleanup();
+        resolve(result);
+      };
+      const handleNavigation = (event, tab) => {
+        if (event?.isMainFrame === false) return;
+        if (
+          normalizedBrowserURL(event?.url ?? event?.validatedURL) ===
+            targetURL
+        ) {
+          claimIssueTabTarget(tab, targetURL, {pending: true});
+          finish({tab, created: true});
+        }
+      };
+      const watch = tab => {
+        const webview = browserTabWebview(tab);
+        if (!webview || watched.has(webview)) return;
+        const listener = event => handleNavigation(event, tab);
+        watched.set(webview, listener);
+        for (const type of navigationEvents) {
+          webview.addEventListener(type, listener);
+        }
+      };
+      const check = () => {
+        if (disposed || issueNavigationTask !== task) {
+          finish(null);
+          return;
+        }
+        const pendingIDs = new Set(
+          newBrowserTabs(tabsBefore).map(browserTabID).filter(Boolean)
+        );
+        const existing = issueTab(task, pendingIDs);
+        if (existing) {
+          finish({tab: existing, created: false});
+          return;
+        }
+        for (const tab of newBrowserTabs(tabsBefore)) {
+          if (!tab.isConnected) continue;
+          watch(tab);
+          if (browserTabURL(tab) === targetURL) {
+            claimIssueTabTarget(tab, targetURL, {pending: true});
+            finish({tab, created: true});
+            return;
+          }
+        }
+      };
+
+      poll = setInterval(check, 50);
+      timer = setTimeout(() => finish(null), timeout);
+      check();
+    });
   }
 
   function activateIssueTab(tab) {
@@ -2178,6 +2417,7 @@
     }
 
     task.phase = "opening";
+    const tabsBefore = browserTabIDs();
     const link = document.createElement("a");
     link.href = task.url;
     link.target = "_blank";
@@ -2186,10 +2426,7 @@
     link.click();
     link.remove();
 
-    const opened = await waitForCondition(
-      () => issueTab(task),
-      5_000
-    );
+    const opened = (await waitForOpenedIssueTab(task, tabsBefore))?.tab;
     if (disposed || issueNavigationTask !== task) return;
     if (!opened) {
       task.phase = "failed";
@@ -2643,6 +2880,10 @@
       pending.reject(new Error("Codex Plus 已卸载"));
     }
     appServerPending.clear();
+    for (const claim of issueTargetByTabID.values()) {
+      claim.dispose?.();
+    }
+    issueTargetByTabID.clear();
     globalThis.__codexPlusProjectOrder?.dispose?.();
     style.remove();
     notice?.remove();
