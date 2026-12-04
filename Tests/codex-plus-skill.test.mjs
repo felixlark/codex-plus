@@ -556,10 +556,12 @@ async function installDelayedBrowserTabBehavior(cdp, {
         let finalURL =
           ${JSON.stringify(urlReadableAtNavigation)} ? openedURL : '';
         let ready = ${JSON.stringify(urlReadableAtNavigation)};
+        let loadingMainFrame = true;
         webview.getURL = () => {
           if (!ready) throw new Error('webview-not-ready');
           return finalURL;
         };
+        webview.isLoadingMainFrame = () => loadingMainFrame;
         document.querySelector('#browser-pages').append(webview);
         setTimeout(() => {
           const event = new Event('did-start-navigation');
@@ -587,11 +589,13 @@ async function installDelayedBrowserTabBehavior(cdp, {
             });
             webview.dispatchEvent(event);
           }
+          loadingMainFrame = false;
           webview.dispatchEvent(new Event('did-stop-loading'));
         }, 1_000);
         navigation.navigate = (nextURL, nextLabel) => {
           finalURL = nextURL;
           ready = true;
+          loadingMainFrame = true;
           tab.setAttribute('aria-label', nextLabel);
           const event = new Event('did-start-navigation');
           Object.defineProperties(event, {
@@ -599,8 +603,80 @@ async function installDelayedBrowserTabBehavior(cdp, {
             isMainFrame: {value: true},
           });
           webview.dispatchEvent(event);
+          loadingMainFrame = false;
+          webview.dispatchEvent(new Event('did-stop-loading'));
         };
       }, 100);
+    };
+    return true;
+  })()`);
+}
+
+async function installCompletedBrowserTabBehavior(cdp, {
+  loadedURL,
+  loadedLabel,
+}) {
+  await cdp.evaluate(`(() => {
+    const nativeAnchorClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function() {
+      if (!this.target) return nativeAnchorClick.call(this);
+      const openedURL = this.href;
+      globalThis.__issueNavigationOpens.push({
+        url: openedURL,
+        target: this.target,
+        rel: this.rel,
+      });
+      const id =
+        'browser-tab-completed-' + (++globalThis.__browserTabSequence);
+      const tab = document.createElement('button');
+      tab.type = 'button';
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-label', ${JSON.stringify(loadedLabel)});
+      tab.setAttribute('aria-selected', 'false');
+      tab.addEventListener('click', () => {
+        globalThis.__issueNavigationTabClicks++;
+        globalThis.__activateBrowserTab(tab);
+      });
+      const shell = document.createElement('div');
+      shell.dataset.tabId = id;
+      shell.append(tab);
+      document.querySelector('#browser-tabs').append(shell);
+      globalThis.__activateBrowserTab(tab);
+
+      const webview = document.createElement('webview');
+      webview.setAttribute(
+        'data-browser-sidebar-browser-tab-id',
+        id
+      );
+      let currentURL = ${JSON.stringify(loadedURL)};
+      let loadingMainFrame = false;
+      webview.getURL = () => currentURL;
+      webview.isLoadingMainFrame = () => loadingMainFrame;
+      document.querySelector('#browser-pages').append(webview);
+
+      const start = new Event('did-start-navigation');
+      Object.defineProperties(start, {
+        url: {value: openedURL},
+        isMainFrame: {value: true},
+      });
+      webview.dispatchEvent(start);
+      webview.dispatchEvent(new Event('did-stop-loading'));
+
+      globalThis.__completedTabNavigation = {
+        navigate(nextURL, nextLabel) {
+          currentURL = nextURL;
+          loadingMainFrame = true;
+          tab.setAttribute('aria-label', nextLabel);
+          const event = new Event('did-start-navigation');
+          Object.defineProperties(event, {
+            url: {value: nextURL},
+            isMainFrame: {value: true},
+          });
+          webview.dispatchEvent(event);
+          loadingMainFrame = false;
+          webview.dispatchEvent(new Event('did-stop-loading'));
+        },
+      };
     };
     return true;
   })()`);
@@ -1738,6 +1814,86 @@ test('a tab navigated to another Issue is not reused as the original target', as
         },
       ],
     },
+  );
+});
+
+test('a tab completed before observation still invalidates after manual navigation', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜观察前已完成加载';
+  const threadId = '00000000-0000-4000-8000-000000000198';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  const otherURL = 'https://github.com/example/alpha/issues/99';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await installCompletedBrowserTabBehavior(cdp, {
+    loadedURL: targetURL,
+    loadedLabel: 'Issue #67 · example/alpha',
+  });
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened' &&
+      status.issueNavigation?.targetURL === targetURL;
+  });
+  await cdp.evaluate(`(() => {
+    globalThis.__completedTabNavigation.navigate(
+      ${JSON.stringify(otherURL)},
+      'Issue #99 · example/alpha'
+    );
+    globalThis.__issueNavigationOpens = [];
+    document.title = '普通任务';
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'ordinary-task';
+  });
+  await cdp.evaluate(`(() => {
+    document.title = ${JSON.stringify(title)};
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened' &&
+      status.issueNavigation?.targetURL === targetURL;
+  });
+  const evidence = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.map(item => item.url),
+    tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+      .map(tab => ({
+        label: tab.getAttribute('aria-label'),
+        selected: tab.getAttribute('aria-selected'),
+      })),
+  })`));
+  assert.deepEqual(evidence.opens, [targetURL]);
+  assert.equal(evidence.tabs.length, 2);
+  assert.equal(
+    evidence.tabs.find(tab =>
+      tab.label === 'Issue #99 · example/alpha'
+    )?.selected,
+    'false',
+  );
+  assert.equal(
+    evidence.tabs.find(tab =>
+      tab.label === 'Issue #67 · example/alpha'
+    )?.selected,
+    'true',
   );
 });
 

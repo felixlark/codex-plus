@@ -2142,12 +2142,23 @@
     }
   }
 
+  function browserTabIsLoadingMainFrame(tab) {
+    const webview = browserTabWebview(tab);
+    try {
+      return webview?.isLoadingMainFrame?.() === true;
+    } catch {
+      return false;
+    }
+  }
+
   function claimIssueTabTarget(tab, targetURL, {pending = false} = {}) {
     const tabID = browserTabID(tab);
     if (!tabID) return null;
     const current = issueTargetByTabID.get(tabID);
     if (current?.targetURL === targetURL) {
-      if (pending) current.locked = false;
+      if (pending && browserTabIsLoadingMainFrame(tab)) {
+        current.locked = false;
+      }
       return current;
     }
     current?.dispose?.();
@@ -2158,10 +2169,11 @@
       "did-navigate-in-page",
     ];
     const initialURL = browserTabURL(tab);
+    const loading = browserTabIsLoadingMainFrame(tab);
     const claim = {
       targetURL,
       canonicalURL: initialURL || targetURL,
-      locked: !pending && Boolean(initialURL),
+      locked: !(pending && loading) && Boolean(initialURL),
       webview: null,
       attach: null,
       dispose: null,
@@ -2223,7 +2235,9 @@
       const pending = Boolean(tabID && tabsBefore?.has(tabID));
       const claimed = tabID ? issueTargetByTabID.get(tabID) : null;
       if (claimed?.targetURL === targetURL) {
-        if (pending) claimed.locked = false;
+        if (pending && browserTabIsLoadingMainFrame(tab)) {
+          claimed.locked = false;
+        }
         claimed.attach?.();
         const currentURL = browserTabURL(tab);
         if (
