@@ -1503,10 +1503,7 @@
     mainThreadObserver = new MutationObserver(records => {
       if (records.some(mainThreadMutation)) schedule();
     });
-    const mainRoot =
-      document.querySelector('[data-app-shell-focus-area="main"]') ??
-      document.querySelector("[data-app-shell-main-content-layout]") ??
-      document.body;
+    const mainRoot = document.querySelector("#root") ?? document.body;
     mainThreadObserver.observe(mainRoot, {
       attributes: true,
       attributeFilter: ["data-above-composer-conversation-id"],

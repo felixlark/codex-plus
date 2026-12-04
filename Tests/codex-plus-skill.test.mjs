@@ -205,6 +205,12 @@ async function installIssueNavigationFixture(cdp, {
     const bindings = ${JSON.stringify(bindings)};
     const threadResponses = ${JSON.stringify(threadResponses)};
     document.body.innerHTML = ${JSON.stringify(FIXTURE)} + \`
+      <div data-app-shell-focus-area="main" style="display:none">
+        <div data-pip-anchor-host="codex-main-thread">
+          <div data-above-composer-conversation-id="stale-hidden-thread"></div>
+        </div>
+      </div>
+      <div id="root"></div>
       <button id="show-tabs" type="button" aria-label="Show tabs">Show tabs</button>
       <div id="browser-tabs" role="tablist" style="display:none"></div>
       <div id="browser-pages"></div>
@@ -220,7 +226,7 @@ async function installIssueNavigationFixture(cdp, {
       const marker = document.createElement('div');
       marker.dataset.aboveComposerConversationId = mainThreadId;
       host.append(marker);
-      document.body.append(host);
+      document.querySelector('#root').append(host);
     }
     if (project) {
       const section = document.createElement('section');
@@ -406,7 +412,7 @@ async function switchToActivityTask(cdp, {
       const marker = document.createElement('div');
       marker.dataset.aboveComposerConversationId = id;
       host.append(marker);
-      document.body.append(host);
+      document.querySelector('#root').append(host);
     };
     if (!${JSON.stringify(replaceMainThreadAfterClick)}) {
       installMainThread(${JSON.stringify(mainThreadId)});
