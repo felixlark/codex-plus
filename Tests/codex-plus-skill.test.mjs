@@ -3697,3 +3697,107 @@ test('a clicked summary does not prove the current main identity', async t => {
   );
   assert.equal(after.showTabsClicks, initial.showTabsClicks);
 });
+
+test('switching tasks preserves a redirect claim while its webview remains', async t => {
+  const {cdp} = await launchRuntime(t);
+  const firstTitle = '主管｜业务部';
+  const secondTitle = '主管｜财务部';
+  await installIssueNavigationFixture(cdp, {title: firstTitle});
+  await installDelayedBrowserTabBehavior(cdp, {
+    finalURL: 'https://github.com/smart-shadow/Business/pull/1',
+    finalLabel: 'Pull #1 · smart-shadow/Business',
+    urlReadableAtNavigation: true,
+  });
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status().issueNavigation)',
+    ));
+    return status?.taskTitle === firstTitle && status?.phase === 'opened';
+  });
+  await waitFor(() => cdp.evaluate(
+    "globalThis.__delayedTabNavigation.finalURL === " +
+    "'https://github.com/smart-shadow/Business/pull/1'",
+  ));
+
+  const first = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.length,
+    tabID: document.querySelector(
+      '#browser-tabs [role="tab"]'
+    )?.closest('[data-tab-id]')?.getAttribute('data-tab-id'),
+    webviews: [...document.querySelectorAll(
+      'webview[data-browser-sidebar-browser-tab-id]'
+    )].map(view => view.getAttribute(
+      'data-browser-sidebar-browser-tab-id'
+    )),
+  })`));
+  assert.equal(first.opens, 1);
+
+  await cdp.evaluate(`(() => {
+    const shell = document.querySelector(
+      '#browser-tabs [data-tab-id="' + ${JSON.stringify(first.tabID)} + '"]'
+    );
+    globalThis.__firstTaskTabShell = shell;
+    shell.remove();
+    document.title = ${JSON.stringify(secondTitle)};
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status().issueNavigation)',
+    ));
+    return status?.taskTitle === secondTitle && status?.phase === 'opened';
+  });
+  const second = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.length,
+    tabIDs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+      .map(tab => tab.closest('[data-tab-id]')?.getAttribute('data-tab-id')),
+    webviews: [...document.querySelectorAll(
+      'webview[data-browser-sidebar-browser-tab-id]'
+    )].map(view => view.getAttribute(
+      'data-browser-sidebar-browser-tab-id'
+    )),
+  })`));
+  assert.equal(second.opens, 2);
+  assert.equal(
+    second.webviews.includes(first.tabID),
+    true,
+    'the first task webview must stay mounted'
+  );
+
+  await cdp.evaluate(`(() => {
+    const shell = document.querySelector(
+      '#browser-tabs [data-tab-id="' + ${JSON.stringify(second.tabIDs[0])} + '"]'
+    );
+    globalThis.__secondTaskTabShell = shell;
+    shell.remove();
+    document.querySelector('#browser-tabs').append(
+      globalThis.__firstTaskTabShell
+    );
+    document.title = ${JSON.stringify(firstTitle)};
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status().issueNavigation)',
+    ));
+    return status?.taskTitle === firstTitle &&
+      ['selected', 'switched', 'opened'].includes(status?.lastResult);
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens.length,
+      tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+        .map(tab => ({
+          id: tab.closest('[data-tab-id]')?.getAttribute('data-tab-id'),
+          selected: tab.getAttribute('aria-selected'),
+        })),
+    })`)),
+    {
+      opens: 2,
+      tabs: [{id: first.tabID, selected: 'true'}],
+    },
+  );
+});
