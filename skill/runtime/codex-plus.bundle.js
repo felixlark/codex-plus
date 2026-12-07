@@ -1088,7 +1088,7 @@
 })()
 ;
 (() => {
-  const VERSION = "1.3.7";
+  const VERSION = "1.3.8";
   const old = globalThis.__codexPlusSkill;
   old?.dispose?.();
   try {
@@ -2181,12 +2181,18 @@
 
   function browserTabIDsInDocument() {
     const strips = browserTabStripSurfaces();
-    if (!strips.length) return null;
-    return new Set(
-      strips.flatMap(strip =>
+    const webviews = [...document.querySelectorAll(
+      "webview[data-browser-sidebar-browser-tab-id]"
+    )];
+    if (!strips.length && !webviews.length) return null;
+    return new Set([
+      ...strips.flatMap(strip =>
         [...strip.querySelectorAll('[role="tab"]')]
-      ).map(browserTabID).filter(Boolean)
-    );
+      ).map(browserTabID),
+      ...webviews.map(view =>
+        view.getAttribute("data-browser-sidebar-browser-tab-id")
+      ),
+    ].filter(Boolean));
   }
 
   function browserTabVisible(tab) {
