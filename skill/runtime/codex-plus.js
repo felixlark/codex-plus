@@ -19,6 +19,7 @@
   let notice = null;
   let noticeTimer = null;
   let newTaskClickListener = null;
+  let activityTaskClickListener = null;
   let newTaskSplit = null;
   let newTaskSplitTimer = null;
   let lastNewTaskSplit = null;
@@ -516,32 +517,32 @@
     return [...new Set(mainIDs.length ? mainIDs : unclassifiedIDs)];
   }
 
-  function activityThreadIDs(title) {
-    const buttons = [...document.querySelectorAll(
-      '[data-slot="thread-summary-panel-item-button"]'
-    )].filter(button =>
-      (
-        button.querySelector(
-          '[data-slot="thread-summary-panel-item-label"]'
-        )?.textContent ?? ""
-      ).trim() === title
+  function activityThreadID(button) {
+    const key = Object.keys(button).find(
+      name => name.startsWith("__reactFiber$")
     );
-    const ids = [];
-    for (const button of buttons) {
-      const key = Object.keys(button).find(
-        name => name.startsWith("__reactFiber$")
-      );
-      let fiber = key ? button[key] : null;
-      for (let depth = 0; fiber && depth < 8; depth += 1, fiber = fiber.return) {
-        const task = fiber.memoizedProps?.task;
-        if (task?.kind === "codex" && task?.target === "local") {
-          const id = threadID(task.id);
-          if (id) ids.push(id);
-          break;
-        }
+    let fiber = key ? button[key] : null;
+    for (let depth = 0; fiber && depth < 8; depth += 1, fiber = fiber.return) {
+      const task = fiber.memoizedProps?.task;
+      if (task?.kind === "codex" && task?.target === "local") {
+        return threadID(task.id);
       }
     }
-    return [...new Set(ids)];
+    return "";
+  }
+
+  function activityThreadIDs(title) {
+    return [...new Set(
+      [...document.querySelectorAll(
+        '[data-slot="thread-summary-panel-item-button"]'
+      )].filter(button =>
+        (
+          button.querySelector(
+            '[data-slot="thread-summary-panel-item-label"]'
+          )?.textContent ?? ""
+        ).trim() === title
+      ).map(activityThreadID).filter(Boolean)
+    )];
   }
 
   function currentTaskRows(title) {
@@ -1001,11 +1002,154 @@
   }
 
   function showBrowserTabs() {
-    [...document.querySelectorAll("button")]
-      .find(button =>
-        button.getAttribute("aria-label") === "Show tabs"
-      )
+    [...document.querySelectorAll('button[aria-label="Show tabs"]')]
+      .find(rightPanelSurfaceVisible)
       ?.click();
+  }
+
+  function rightPanelSurfaceVisible(element) {
+    if (!visible(element)) return false;
+    if (
+      element.checkVisibility &&
+      !element.checkVisibility({
+        checkOpacity: true,
+        checkVisibilityCSS: true,
+      })
+    ) {
+      return false;
+    }
+    const viewportWidth =
+      document.documentElement.clientWidth || window.innerWidth;
+    const viewportHeight =
+      document.documentElement.clientHeight || window.innerHeight;
+    const rect = element.getBoundingClientRect();
+    if (
+      rect.right <= 0 ||
+      rect.bottom <= 0 ||
+      rect.left >= viewportWidth ||
+      rect.top >= viewportHeight
+    ) {
+      return false;
+    }
+
+    let ancestor = element;
+    const clips = new Set(["auto", "clip", "hidden", "scroll"]);
+    while (ancestor && ancestor !== document.documentElement) {
+      if (
+        ancestor.getAttribute("aria-hidden") === "true" ||
+        ancestor.hasAttribute("inert")
+      ) {
+        return false;
+      }
+      const computed = getComputedStyle(ancestor);
+      if (
+        computed.display === "none" ||
+        computed.visibility === "hidden" ||
+        computed.visibility === "collapse" ||
+        computed.contentVisibility === "hidden" ||
+        Number.parseFloat(computed.opacity) === 0
+      ) {
+        return false;
+      }
+      if (
+        ancestor !== element &&
+        (
+          clips.has(computed.overflowX) ||
+          clips.has(computed.overflowY)
+        )
+      ) {
+        const bounds = ancestor.getBoundingClientRect();
+        const intersectionWidth =
+          Math.min(rect.right, bounds.right) -
+          Math.max(rect.left, bounds.left);
+        const intersectionHeight =
+          Math.min(rect.bottom, bounds.bottom) -
+          Math.max(rect.top, bounds.top);
+        if (intersectionWidth <= 0 || intersectionHeight <= 0) {
+          return false;
+        }
+      }
+      ancestor = ancestor.parentElement;
+    }
+    return true;
+  }
+
+  function browserTabStripSurfaces() {
+    return [...document.querySelectorAll(
+      '[data-app-shell-tab-strip-controller="right"]'
+    )];
+  }
+
+  function browserTabStrips() {
+    return browserTabStripSurfaces().filter(rightPanelSurfaceVisible);
+  }
+
+  function browserTabs() {
+    return browserTabStrips().flatMap(strip =>
+      [...strip.querySelectorAll('[role="tab"]')].filter(browserTabVisible)
+    );
+  }
+
+  function browserTabIDsInDocument() {
+    const strips = browserTabStripSurfaces();
+    if (!strips.length) return null;
+    return new Set(
+      strips.flatMap(strip =>
+        [...strip.querySelectorAll('[role="tab"]')]
+      ).map(browserTabID).filter(Boolean)
+    );
+  }
+
+  function browserTabVisible(tab) {
+    if (!visible(tab)) return false;
+    const strip = tab.closest(
+      '[data-app-shell-tab-strip-controller="right"]'
+    );
+    if (!strip) return false;
+    if (
+      tab.checkVisibility &&
+      !tab.checkVisibility({
+        checkOpacity: true,
+        checkVisibilityCSS: true,
+      })
+    ) {
+      return false;
+    }
+    let ancestor = tab;
+    while (ancestor) {
+      if (
+        ancestor.getAttribute("aria-hidden") === "true" ||
+        ancestor.hasAttribute("inert")
+      ) {
+        return false;
+      }
+      const computed = getComputedStyle(ancestor);
+      if (
+        computed.display === "none" ||
+        computed.visibility === "hidden" ||
+        computed.visibility === "collapse" ||
+        computed.contentVisibility === "hidden" ||
+        Number.parseFloat(computed.opacity) === 0
+      ) {
+        return false;
+      }
+      if (ancestor === strip) break;
+      ancestor = ancestor.parentElement;
+    }
+    return true;
+  }
+
+  function browserTabsCollapsed() {
+    return [...document.querySelectorAll(
+      'button[aria-label="Show tabs"]'
+    )].some(rightPanelSurfaceVisible);
+  }
+
+  function browserTabsReady() {
+    if (browserTabs().length) return true;
+    return [...document.querySelectorAll(
+      '[data-app-shell-focus-area="right-panel"] button[aria-label="New tab"]'
+    )].some(rightPanelSurfaceVisible);
   }
 
   function browserTabID(tab) {
@@ -1027,15 +1171,11 @@
   }
 
   function browserTabIDs() {
-    return new Set(
-      [...document.querySelectorAll('[role="tab"]')]
-        .map(browserTabID)
-        .filter(Boolean)
-    );
+    return new Set(browserTabs().map(browserTabID).filter(Boolean));
   }
 
   function newBrowserTabs(tabsBefore) {
-    return [...document.querySelectorAll('[role="tab"]')]
+    return browserTabs()
       .filter(tab => {
         const tabID = browserTabID(tab);
         return tabID && !tabsBefore.has(tabID);
@@ -1157,12 +1297,14 @@
 
   function issueTab(task, tabsBefore = null) {
     const targetURL = normalizedBrowserURL(task.targetURL);
-    const tabs = [...document.querySelectorAll('[role="tab"]')];
-    const openTabIDs = new Set(tabs.map(browserTabID).filter(Boolean));
-    for (const [tabID, claim] of issueTargetByTabID) {
-      if (openTabIDs.has(tabID)) continue;
-      claim.dispose?.();
-      issueTargetByTabID.delete(tabID);
+    const tabs = browserTabs();
+    const openTabIDs = browserTabIDsInDocument();
+    if (openTabIDs) {
+      for (const [tabID, claim] of issueTargetByTabID) {
+        if (openTabIDs.has(tabID)) continue;
+        claim.dispose?.();
+        issueTargetByTabID.delete(tabID);
+      }
     }
 
     for (const tab of tabs) {
@@ -1303,10 +1445,7 @@
     const tabsReady = await waitForCondition(
       () => {
         showBrowserTabs();
-        return document.querySelector(
-          '[role="tab"],[data-app-shell-tab-row="true"],' +
-          'button[aria-label="New tab"]'
-        );
+        return browserTabsReady();
       },
       5_000
     );
@@ -1402,6 +1541,78 @@
     issueNavigationTask = task;
     issueNavigationState = task;
     void ensureIssueTab(task);
+  }
+
+  function currentActivityThreadID(title) {
+    const mainThreadIDs = visibleMainThreadIDs();
+    if (mainThreadIDs.length === 1) return mainThreadIDs[0];
+    if (mainThreadIDs.length > 1) return "";
+    const selectedRowIDs = uniqueThreadIDs(currentTaskRows(title).filter(
+      row =>
+        row.getAttribute(
+          "data-app-action-sidebar-thread-selected"
+        ) === "true" ||
+        row.getAttribute("data-app-action-sidebar-thread-active") === "true"
+    ));
+    return selectedRowIDs.length === 1 ? selectedRowIDs[0] : "";
+  }
+
+  function handleActivityTaskClick(event) {
+    const activityViewOpen = [...document.querySelectorAll(
+      'button[aria-label="Activity view"]'
+    )].some(button =>
+      button.getAttribute("aria-pressed") === "true" && visible(button)
+    );
+    if (!activityViewOpen || !browserTabsCollapsed()) return;
+
+    const summary = event.target.closest?.(
+      '[data-slot="thread-summary-panel-item-button"]'
+    );
+    const row = event.target.closest?.(
+      "[data-app-action-sidebar-thread-row]"
+    );
+    const control = event.target.closest?.("button");
+    if (!summary && !row) return;
+    if (
+      control &&
+      ["Pin chat", "Unpin chat", "Archive chat"].includes(
+        control.getAttribute("aria-label")
+      )
+    ) {
+      return;
+    }
+    const requestedTitle = summary
+      ? (
+        summary.querySelector(
+          '[data-slot="thread-summary-panel-item-label"]'
+        )?.textContent ?? ""
+      ).trim()
+      : (
+        row.getAttribute("data-app-action-sidebar-thread-title") ??
+        row.getAttribute("aria-label") ??
+        ""
+      ).trim();
+    if (!requestedTitle || document.title.trim() !== requestedTitle) return;
+
+    const title = document.title.trim();
+    const requestedThreadID = summary
+      ? activityThreadID(summary)
+      : threadIDFromRow(row);
+    const currentThreadID = currentActivityThreadID(title);
+    if (
+      !requestedThreadID ||
+      !currentThreadID ||
+      requestedThreadID !== currentThreadID
+    ) {
+      return;
+    }
+    requestAnimationFrame(() => {
+      if (disposed || document.title.trim() !== title) return;
+      if (currentActivityThreadID(title) !== currentThreadID) return;
+      if (!browserTabsCollapsed()) return;
+      issueNavigationKey = null;
+      schedule();
+    });
   }
 
   function sideChatTabs() {
@@ -1774,6 +1985,12 @@
       true
     );
     newTaskClickListener = null;
+    activityTaskClickListener && document.removeEventListener(
+      "click",
+      activityTaskClickListener,
+      true
+    );
+    activityTaskClickListener = null;
     clearTimeout(newTaskSplitTimer);
     newTaskSplitTimer = null;
     newTaskSplit = null;
@@ -1862,6 +2079,8 @@
   window.addEventListener("codex-plus-route", routeChanged);
   newTaskClickListener = handleNewTaskClick;
   document.addEventListener("click", newTaskClickListener, true);
+  activityTaskClickListener = handleActivityTaskClick;
+  document.addEventListener("click", activityTaskClickListener, true);
   observe();
   mount();
   return api.status();
