@@ -212,7 +212,14 @@ async function installIssueNavigationFixture(cdp, {
       </div>
       <div id="root"></div>
       <button id="show-tabs" type="button" aria-label="Show tabs">Show tabs</button>
-      <div id="browser-tabs" role="tablist" style="display:none"></div>
+      <div id="right-panel-fixture" data-app-shell-focus-area="right-panel"
+        style="display:none;min-height:32px">
+        <button id="fixture-new-tab" type="button"
+          aria-label="New tab">New tab</button>
+        <div id="browser-tabs" role="tablist"
+          data-app-shell-tab-strip-controller="right"
+          style="display:none;min-height:32px"></div>
+      </div>
       <div id="browser-pages"></div>
       <button id="side-chat-tab" type="button" role="tab"
         aria-label="Side chat" aria-selected="true">Side chat</button>
@@ -296,6 +303,8 @@ async function installIssueNavigationFixture(cdp, {
     };
     document.querySelector('#show-tabs').addEventListener('click', () => {
       globalThis.__showTabsClicks++;
+      document.querySelector('#show-tabs').style.display = 'none';
+      document.querySelector('#right-panel-fixture').style.display = 'block';
       document.querySelector('#browser-tabs').style.display = 'block';
     });
     const nativeAnchorClick = HTMLAnchorElement.prototype.click;
@@ -2824,6 +2833,7 @@ test('a superseded manager task cannot open after delayed tab chrome appears', a
   });
   await cdp.evaluate(`(() => {
     document.querySelector('#side-chat-tab').remove();
+    document.querySelector('#show-tabs').remove();
     return true;
   })()`);
   await cdp.evaluate(RUNTIME);
@@ -2859,4 +2869,831 @@ test('a superseded manager task cannot open after delayed tab chrome appears', a
       },
     },
   );
+});
+
+test('collapsed right panel waits for visible browser tabs before reusing a target', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜收起的右栏就绪';
+  const threadId = '00000000-0000-4000-8000-000000000193';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await cdp.evaluate(`(() => {
+    const previous = document.querySelector('#show-tabs');
+    const show = previous.cloneNode(true);
+    previous.replaceWith(show);
+    show.addEventListener('click', () => {
+      globalThis.__showTabsClicks++;
+      show.style.display = 'none';
+      setTimeout(() => {
+        document.querySelector('#right-panel-fixture').style.display = 'block';
+        document.querySelector('#browser-tabs').style.display = 'block';
+      }, 700);
+    });
+    globalThis.__addBrowserTab(
+      ${JSON.stringify(targetURL)},
+      'Issue #67 · example/alpha'
+    );
+    globalThis.__activateBrowserTab(
+      document.querySelector('#browser-tabs [role="tab"]')
+    );
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+
+  await waitFor(() => cdp.evaluate(
+    'globalThis.__showTabsClicks > 0'
+  ));
+  const beforeVisible = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    browserTabsVisible:
+      document.querySelector('#browser-tabs').style.display !== 'none',
+    status: globalThis.__codexPlusSkill.status().issueNavigation,
+    opens: globalThis.__issueNavigationOpens,
+  })`));
+  assert.equal(beforeVisible.browserTabsVisible, false);
+  assert.notEqual(beforeVisible.status.lastResult, 'selected');
+  assert.deepEqual(beforeVisible.opens, []);
+
+  await waitFor(async () => {
+    const state = JSON.parse(await cdp.evaluate(`JSON.stringify({
+      browserTabsVisible:
+        document.querySelector('#browser-tabs').style.display !== 'none',
+      status: globalThis.__codexPlusSkill.status().issueNavigation,
+    })`));
+    return state.browserTabsVisible &&
+      state.status?.lastResult === 'selected';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens,
+      tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+        .map(tab => tab.getAttribute('aria-selected')),
+    })`)),
+    {
+      opens: [],
+      tabs: ['true'],
+    },
+  );
+});
+
+test('collapsed right panel rejects aria-hidden, inert, opacity and offscreen tabs', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜真实收起态';
+  const threadId = '00000000-0000-4000-8000-000000000195';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await cdp.evaluate(`(() => {
+    const show = document.querySelector('#show-tabs');
+    show.addEventListener('click', () => {
+      globalThis.__showTabsClicks++;
+      show.style.display = 'none';
+    });
+    const panel = document.querySelector('#right-panel-fixture');
+    panel.style.cssText =
+      'display:flex;position:fixed;right:0;top:0;width:320px;' +
+      'height:45px;overflow:hidden';
+    panel.setAttribute('aria-hidden', 'true');
+    const tabs = document.querySelector('#browser-tabs');
+    tabs.style.cssText = 'display:flex;width:320px;height:45px';
+    globalThis.__addBrowserTab(
+      ${JSON.stringify(targetURL)},
+      'Issue #67 · example/alpha'
+    );
+    globalThis.__activateBrowserTab(
+      document.querySelector('#browser-tabs [role="tab"]')
+    );
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await waitFor(() => cdp.evaluate('globalThis.__showTabsClicks > 0'));
+
+  const assertWaiting = async label => {
+    await wait(200);
+    const state = JSON.parse(await cdp.evaluate(`JSON.stringify({
+      status: globalThis.__codexPlusSkill.status().issueNavigation,
+      opens: globalThis.__issueNavigationOpens,
+      selected: [...document.querySelectorAll(
+        '#browser-tabs [role="tab"]'
+      )].some(tab => tab.getAttribute('aria-selected') === 'true'),
+    })`));
+    assert.notEqual(state.status?.lastResult, 'selected', label);
+    assert.deepEqual(state.opens, [], label);
+  };
+
+  await assertWaiting('aria-hidden right panel');
+
+  await cdp.evaluate(`(() => {
+    const panel = document.querySelector('#right-panel-fixture');
+    panel.removeAttribute('aria-hidden');
+    panel.setAttribute('inert', '');
+    return true;
+  })()`);
+  await assertWaiting('inert right panel');
+
+  await cdp.evaluate(`(() => {
+    const panel = document.querySelector('#right-panel-fixture');
+    panel.removeAttribute('inert');
+    panel.style.opacity = '0';
+    return true;
+  })()`);
+  await assertWaiting('transparent right panel');
+
+  await cdp.evaluate(`(() => {
+    const panel = document.querySelector('#right-panel-fixture');
+    panel.style.opacity = '1';
+    panel.style.transform = 'translateX(100%)';
+    return true;
+  })()`);
+  await assertWaiting('offscreen right panel');
+
+  await cdp.evaluate(`(() => {
+    const panel = document.querySelector('#right-panel-fixture');
+    panel.style.opacity = '1';
+    panel.style.transform = 'none';
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status().issueNavigation)',
+    ));
+    return status?.lastResult === 'selected';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens,
+      tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+        .map(tab => tab.getAttribute('aria-selected')),
+    })`)),
+    {
+      opens: [],
+      tabs: ['true'],
+    },
+  );
+});
+
+test('visible right strip ignores a hidden target tab', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜隐藏目标标签';
+  const threadId = '00000000-0000-4000-8000-000000000198';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await cdp.evaluate(`(() => {
+    document.querySelector('#fixture-new-tab')?.remove();
+    document.querySelector('#right-panel-fixture').style.display = 'flex';
+    const tabs = document.querySelector('#browser-tabs');
+    tabs.style.display = 'block';
+    globalThis.__addBrowserTab(
+      ${JSON.stringify(targetURL)},
+      'Issue #67 · example/alpha'
+    );
+    const tab = document.querySelector('#browser-tabs [role="tab"]');
+    globalThis.__activateBrowserTab(tab);
+    tab.setAttribute('aria-hidden', 'true');
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await waitFor(() => cdp.evaluate('globalThis.__showTabsClicks > 0'));
+
+  const assertWaiting = async label => {
+    await wait(200);
+    const state = JSON.parse(await cdp.evaluate(`JSON.stringify({
+      status: globalThis.__codexPlusSkill.status().issueNavigation,
+      opens: globalThis.__issueNavigationOpens,
+    })`));
+    assert.notEqual(state.status?.lastResult, 'selected', label);
+    assert.deepEqual(state.opens, [], label);
+  };
+
+  await assertWaiting('aria-hidden target tab');
+
+  await cdp.evaluate(`(() => {
+    const tab = document.querySelector('#browser-tabs [role="tab"]');
+    tab.removeAttribute('aria-hidden');
+    tab.setAttribute('inert', '');
+    return true;
+  })()`);
+  await assertWaiting('inert target tab');
+
+  await cdp.evaluate(`(() => {
+    const tab = document.querySelector('#browser-tabs [role="tab"]');
+    tab.removeAttribute('inert');
+    tab.style.opacity = '0';
+    return true;
+  })()`);
+  await assertWaiting('transparent target tab');
+
+  await cdp.evaluate(`
+    document.querySelector('#browser-tabs [role="tab"]').style.opacity = '1'
+  `);
+  await waitFor(async () => {
+    const state = JSON.parse(await cdp.evaluate(`JSON.stringify({
+      status: globalThis.__codexPlusSkill.status().issueNavigation,
+      opens: globalThis.__issueNavigationOpens,
+      selected: document.querySelector(
+        '#browser-tabs [role="tab"]'
+      ).getAttribute('aria-selected'),
+    })`));
+    return state.status?.lastResult === 'selected';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens,
+      selected: document.querySelector(
+        '#browser-tabs [role="tab"]'
+      ).getAttribute('aria-selected'),
+    })`)),
+    {
+      opens: [],
+      selected: 'true',
+    },
+  );
+});
+
+test('Activity View reopens the current task right panel after collapse', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜Activity 当前任务重开';
+  const threadId = '00000000-0000-4000-8000-000000000194';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: 'https://github.com/example/alpha/issues/67',
+      title,
+      thread_id: threadId,
+    },
+  });
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  const initial = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.length,
+    showTabsClicks: globalThis.__showTabsClicks,
+  })`));
+
+  await cdp.evaluate(`(() => {
+    document.querySelector('#browser-tabs').style.display = 'none';
+    const show = document.createElement('button');
+    show.type = 'button';
+    show.id = 'collapsed-show-tabs';
+    show.setAttribute('aria-label', 'Show tabs');
+    show.textContent = 'Show tabs';
+    show.addEventListener('click', () => {
+      globalThis.__showTabsClicks++;
+      show.remove();
+      document.querySelector('#browser-tabs').style.display = 'block';
+    });
+    document.body.append(show);
+
+    const activity = document.createElement('button');
+    activity.type = 'button';
+    activity.setAttribute('aria-label', 'Activity view');
+    activity.setAttribute('aria-pressed', 'true');
+    activity.textContent = 'Activity view';
+    document.body.append(activity);
+
+    const summary = document.createElement('button');
+    summary.type = 'button';
+    summary.dataset.slot = 'thread-summary-panel-item-button';
+    summary.style.cssText = 'position:fixed;left:10px;top:10px';
+    const label = document.createElement('span');
+    label.dataset.slot = 'thread-summary-panel-item-label';
+    label.textContent = ${JSON.stringify(title)};
+    summary.append(label);
+    summary['__reactFiber$fixture'] = {
+      memoizedProps: {
+        task: {
+          id: ${JSON.stringify(threadId)},
+          kind: 'codex',
+          target: 'local',
+        },
+      },
+      return: null,
+    };
+    document.body.append(summary);
+    return true;
+  })()`);
+  await cdp.evaluate(`(() => {
+    document.querySelector(
+      '[data-slot="thread-summary-panel-item-button"]'
+    ).click();
+    return true;
+  })()`);
+
+  await waitFor(async () => {
+    const state = JSON.parse(await cdp.evaluate(`JSON.stringify({
+      browserTabsVisible:
+        document.querySelector('#browser-tabs').style.display !== 'none',
+      status: globalThis.__codexPlusSkill.status().issueNavigation,
+    })`));
+    return state.browserTabsVisible &&
+      state.status?.lastResult === 'selected';
+  });
+  const reopened = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.length,
+    showTabsClicks: globalThis.__showTabsClicks,
+    tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+      .map(tab => ({
+        label: tab.getAttribute('aria-label'),
+        selected: tab.getAttribute('aria-selected'),
+      })),
+  })`));
+  assert.equal(reopened.opens, initial.opens);
+  assert.equal(reopened.showTabsClicks, initial.showTabsClicks + 1);
+  assert.deepEqual(reopened.tabs, [{
+    label: 'Issue #67 · example/alpha',
+    selected: 'true',
+  }]);
+});
+
+test('Activity View does not reopen an old same-title task before switching', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜同名 Activity 切换';
+  const firstThreadId = '00000000-0000-4000-8000-000000000199';
+  const secondThreadId = '00000000-0000-4000-8000-000000000200';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId: firstThreadId,
+    catalogCwd: '/work/alpha',
+    bindings: {
+      [firstThreadId]: {
+        issue: 'https://github.com/example/alpha/issues/67',
+        title,
+        thread_id: firstThreadId,
+      },
+      [secondThreadId]: {
+        issue: 'https://github.com/example/beta/issues/67',
+        title,
+        thread_id: secondThreadId,
+      },
+    },
+  });
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened' &&
+      status.issueNavigation?.repositoryPath === 'example/alpha';
+  });
+  await cdp.evaluate('globalThis.__issueNavigationOpens = []');
+  const before = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.length,
+    showTabsClicks: globalThis.__showTabsClicks,
+  })`));
+
+  await cdp.evaluate(`(() => {
+    for (const tab of document.querySelectorAll(
+      '#browser-tabs [role="tab"]'
+    )) {
+      tab.closest('[data-tab-id]')?.remove();
+    }
+    document.querySelector('#browser-tabs').style.display = 'none';
+    const show = document.createElement('button');
+    show.type = 'button';
+    show.setAttribute('aria-label', 'Show tabs');
+    show.addEventListener('click', () => {
+      globalThis.__showTabsClicks++;
+      show.remove();
+      document.querySelector('#browser-tabs').style.display = 'block';
+    });
+    document.body.append(show);
+
+    const activity = document.createElement('button');
+    activity.type = 'button';
+    activity.setAttribute('aria-label', 'Activity view');
+    activity.setAttribute('aria-pressed', 'true');
+    document.body.append(activity);
+
+    const row = document.createElement('div');
+    row.dataset.appActionSidebarThreadRow = '';
+    row.dataset.appActionSidebarThreadTitle = ${JSON.stringify(title)};
+    row.setAttribute(
+      'data-app-action-sidebar-thread-id',
+      'local:${secondThreadId}'
+    );
+    row.setAttribute('aria-label', ${JSON.stringify(title)});
+    row.style.cssText = 'position:fixed;left:10px;top:10px';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.setAttribute('aria-label', ${JSON.stringify(title)});
+    row.append(button);
+    document.body.append(row);
+    button.addEventListener('click', () => {
+      globalThis.__sameTitleRowClicked = true;
+    }, {once: true});
+    button.click();
+    return true;
+  })()`);
+
+  await waitFor(() => cdp.evaluate(
+    'globalThis.__sameTitleRowClicked === true',
+  ));
+  await cdp.evaluate(`
+    new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))
+    )
+  `);
+  const interim = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.length,
+    showTabsClicks: globalThis.__showTabsClicks,
+    status: globalThis.__codexPlusSkill.status().issueNavigation,
+  })`));
+  assert.equal(interim.opens, before.opens);
+  assert.equal(interim.showTabsClicks, before.showTabsClicks);
+  assert.equal(interim.status.repositoryPath, 'example/alpha');
+
+  await cdp.evaluate(`(() => {
+    document.querySelector('[data-fixture-main-thread]')?.remove();
+    const host = document.createElement('div');
+    host.dataset.fixtureMainThread = '';
+    host.dataset.pipAnchorHost = 'codex-main-thread';
+    host.style.cssText =
+      'position:fixed;inset:0;pointer-events:none;';
+    const marker = document.createElement('div');
+    marker.dataset.aboveComposerConversationId =
+      ${JSON.stringify(secondThreadId)};
+    host.append(marker);
+    const area = document.createElement('div');
+    area.dataset.appShellFocusArea = 'main';
+    area.append(host);
+    document.querySelector('#root').append(area);
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status().issueNavigation)',
+    ));
+    return status?.phase === 'opened' &&
+      status?.repositoryPath === 'example/beta';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens.map(item => item.url),
+      tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+        .map(tab => tab.getAttribute('aria-label')),
+    })`)),
+    {
+      opens: ['https://github.com/example/beta/issues/67'],
+      tabs: ['Issue #67 · example/beta'],
+    },
+  );
+});
+
+test('Activity View keeps ambiguous same-title rows closed', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜同名歧义';
+  const firstThreadId = '00000000-0000-4000-8000-000000000203';
+  const secondThreadId = '00000000-0000-4000-8000-000000000204';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId: firstThreadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: 'https://github.com/example/alpha/issues/67',
+      title,
+      thread_id: firstThreadId,
+    },
+  });
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  await cdp.evaluate('globalThis.__issueNavigationOpens = []');
+  const before = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.length,
+    showTabsClicks: globalThis.__showTabsClicks,
+  })`));
+  await cdp.evaluate(`(() => {
+    document.querySelector('[data-fixture-main-thread]')?.remove();
+    document.querySelector('#browser-tabs').style.display = 'none';
+    const show = document.createElement('button');
+    show.type = 'button';
+    show.setAttribute('aria-label', 'Show tabs');
+    show.addEventListener('click', () => {
+      globalThis.__showTabsClicks++;
+      show.remove();
+      document.querySelector('#browser-tabs').style.display = 'block';
+    });
+    document.body.append(show);
+
+    const activity = document.createElement('button');
+    activity.type = 'button';
+    activity.setAttribute('aria-label', 'Activity view');
+    activity.setAttribute('aria-pressed', 'true');
+    document.body.append(activity);
+
+    const summary = document.createElement('button');
+    summary.type = 'button';
+    summary.dataset.slot = 'thread-summary-panel-item-button';
+    const label = document.createElement('span');
+    label.dataset.slot = 'thread-summary-panel-item-label';
+    label.textContent = ${JSON.stringify(title)};
+    summary.append(label);
+    summary['__reactFiber$fixture'] = {
+      memoizedProps: {
+        task: {
+          id: ${JSON.stringify(firstThreadId)},
+          kind: 'codex',
+          target: 'local',
+        },
+      },
+      return: null,
+    };
+    document.body.append(summary);
+
+    for (const [index, threadId] of [
+      [0, ${JSON.stringify(firstThreadId)}],
+      [1, ${JSON.stringify(secondThreadId)}],
+    ]) {
+      const row = document.createElement('div');
+      row.dataset.appActionSidebarThreadRow = '';
+      row.dataset.appActionSidebarThreadTitle = ${JSON.stringify(title)};
+      row.setAttribute(
+        'data-app-action-sidebar-thread-id',
+        'local:' + threadId
+      );
+      row.setAttribute('aria-label', ${JSON.stringify(title)});
+      row.style.cssText =
+        'position:fixed;left:10px;top:' + (10 + index * 30) + 'px';
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.setAttribute('aria-label', ${JSON.stringify(title)});
+      row.append(button);
+      document.body.append(row);
+      if (index === 0) {
+        row.querySelector('button').click();
+      }
+    }
+    return true;
+  })()`);
+  await cdp.evaluate(`
+    new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))
+    )
+  `);
+  const after = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.length,
+    showTabsClicks: globalThis.__showTabsClicks,
+    status: globalThis.__codexPlusSkill.status().issueNavigation,
+  })`));
+  assert.equal(after.opens, before.opens);
+  assert.equal(after.showTabsClicks, before.showTabsClicks);
+  assert.notEqual(after.status.lastResult, 'selected');
+  assert.notEqual(after.status.lastResult, 'opened');
+});
+
+test('collapsed Activity View retains the canonical redirect claim', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜Activity 当前任务重开';
+  const threadId = '00000000-0000-4000-8000-000000000194';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: 'https://github.com/example/alpha/issues/67',
+      title,
+      thread_id: threadId,
+    },
+  });
+  await installDelayedBrowserTabBehavior(cdp, {
+    finalURL: 'https://github.com/example/alpha/pull/67',
+    finalLabel: 'Pull #67 · example/alpha',
+    urlReadableAtNavigation: true,
+  });
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  await waitFor(() => cdp.evaluate(
+    "globalThis.__delayedTabNavigation.finalURL === 'https://github.com/example/alpha/pull/67'",
+  ));
+  await cdp.evaluate('globalThis.__codexPlusSkill.status()');
+  const initial = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.length,
+    showTabsClicks: globalThis.__showTabsClicks,
+  })`));
+
+  await cdp.evaluate(`(() => {
+    document.querySelector('#browser-tabs').style.display = 'none';
+    const show = document.createElement('button');
+    show.type = 'button';
+    show.id = 'collapsed-show-tabs';
+    show.setAttribute('aria-label', 'Show tabs');
+    show.textContent = 'Show tabs';
+    show.addEventListener('click', () => {
+      globalThis.__showTabsClicks++;
+      show.remove();
+      document.querySelector('#browser-tabs').style.display = 'block';
+    });
+    document.body.append(show);
+
+    const activity = document.createElement('button');
+    activity.type = 'button';
+    activity.setAttribute('aria-label', 'Activity view');
+    activity.setAttribute('aria-pressed', 'true');
+    activity.textContent = 'Activity view';
+    document.body.append(activity);
+
+    const summary = document.createElement('button');
+    summary.type = 'button';
+    summary.dataset.slot = 'thread-summary-panel-item-button';
+    summary.style.cssText = 'position:fixed;left:10px;top:10px';
+    const label = document.createElement('span');
+    label.dataset.slot = 'thread-summary-panel-item-label';
+    label.textContent = ${JSON.stringify(title)};
+    summary.append(label);
+    summary['__reactFiber$fixture'] = {
+      memoizedProps: {
+        task: {
+          id: ${JSON.stringify(threadId)},
+          kind: 'codex',
+          target: 'local',
+        },
+      },
+      return: null,
+    };
+    document.body.append(summary);
+    return true;
+  })()`);
+  await cdp.evaluate('globalThis.__codexPlusSkill.status()');
+  await cdp.evaluate(`(() => {
+    document.querySelector(
+      '[data-slot="thread-summary-panel-item-button"]'
+    ).click();
+    return true;
+  })()`);
+
+  await waitFor(async () => {
+    const state = JSON.parse(await cdp.evaluate(`JSON.stringify({
+      browserTabsVisible:
+        document.querySelector('#browser-tabs').style.display !== 'none',
+      status: globalThis.__codexPlusSkill.status().issueNavigation,
+    })`));
+    return state.browserTabsVisible &&
+      ['selected', 'switched', 'opened'].includes(state.status?.lastResult);
+  });
+  const reopened = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.length,
+    showTabsClicks: globalThis.__showTabsClicks,
+    tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+      .map(tab => ({
+        label: tab.getAttribute('aria-label'),
+        selected: tab.getAttribute('aria-selected'),
+      })),
+  })`));
+  assert.equal(reopened.opens, initial.opens);
+  assert.equal(reopened.showTabsClicks, initial.showTabsClicks + 1);
+  assert.deepEqual(reopened.tabs, [{
+    label: 'Pull #67 · example/alpha',
+    selected: 'true',
+  }]);
+});
+
+test('a clicked summary does not prove the current main identity', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜Activity 当前任务重开';
+  const threadId = '00000000-0000-4000-8000-000000000194';
+  const nextThreadId = '00000000-0000-4000-8000-000000000999';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    mainThreadId: '',
+    bindings: {
+      [nextThreadId]: {
+        issue: 'https://github.com/example/beta/issues/67',
+        title,
+        thread_id: nextThreadId,
+      },
+    },
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: 'https://github.com/example/alpha/issues/67',
+      title,
+      thread_id: threadId,
+    },
+  });
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  const initial = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.length,
+    showTabsClicks: globalThis.__showTabsClicks,
+  })`));
+
+  await cdp.evaluate(`(() => {
+    document.querySelector('#browser-tabs').style.display = 'none';
+    const show = document.createElement('button');
+    show.type = 'button';
+    show.id = 'collapsed-show-tabs';
+    show.setAttribute('aria-label', 'Show tabs');
+    show.textContent = 'Show tabs';
+    show.addEventListener('click', () => {
+      globalThis.__showTabsClicks++;
+      show.remove();
+      document.querySelector('#browser-tabs').style.display = 'block';
+    });
+    document.body.append(show);
+
+    const activity = document.createElement('button');
+    activity.type = 'button';
+    activity.setAttribute('aria-label', 'Activity view');
+    activity.setAttribute('aria-pressed', 'true');
+    activity.textContent = 'Activity view';
+    document.body.append(activity);
+
+    const summary = document.createElement('button');
+    summary.type = 'button';
+    summary.dataset.slot = 'thread-summary-panel-item-button';
+    summary.style.cssText = 'position:fixed;left:10px;top:10px';
+    const label = document.createElement('span');
+    label.dataset.slot = 'thread-summary-panel-item-label';
+    label.textContent = ${JSON.stringify(title)};
+    summary.append(label);
+    summary['__reactFiber$fixture'] = {
+      memoizedProps: {
+        task: {
+          id: ${JSON.stringify(nextThreadId)},
+          kind: 'codex',
+          target: 'local',
+        },
+      },
+      return: null,
+    };
+    document.body.append(summary);
+
+    const row = document.createElement('div');
+    row.dataset.appActionSidebarThreadRow = '';
+    row.dataset.appActionSidebarThreadTitle = ${JSON.stringify(title)};
+    row.setAttribute(
+      'data-app-action-sidebar-thread-id',
+      'local:${nextThreadId}'
+    );
+    row.setAttribute('aria-label', ${JSON.stringify(title)});
+    document.body.append(row);
+    return true;
+  })()`);
+  await cdp.evaluate(`(() => {
+    document.querySelector(
+      '[data-slot="thread-summary-panel-item-button"]'
+    ).click();
+    return true;
+  })()`);
+
+  await cdp.evaluate(`
+    new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))
+    )
+  `);
+  await wait(350);
+  const after = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.slice(),
+    showTabsClicks: globalThis.__showTabsClicks,
+  })`));
+  assert.deepEqual(
+    after.opens.map(({url}) => url),
+    ['https://github.com/example/alpha/issues/67'],
+  );
+  assert.equal(after.showTabsClicks, initial.showTabsClicks);
 });
