@@ -484,6 +484,28 @@
       : String(editor?.textContent ?? "");
   }
 
+  function composerBridge(editor) {
+    const parent = editor?.parentElement;
+    if (!parent) return null;
+    const key = Object.getOwnPropertyNames(parent).find(name =>
+      name.startsWith("__reactFiber$") ||
+      name.startsWith("__reactInternalInstance$")
+    );
+    if (!key) return null;
+    let fiber = parent[key];
+    for (let depth = 0; fiber && depth < 24; fiber = fiber.return, depth += 1) {
+      const props = fiber.memoizedProps;
+      const controller = props?.composerController;
+      if (
+        controller?.view?.dom === editor ||
+        controller?.view?.dom?.contains?.(editor)
+      ) {
+        return {controller, props};
+      }
+    }
+    return null;
+  }
+
   function normalizedEditorText(value) {
     return String(value ?? "").replace(/\r\n?/gu, "\n").replace(/\n+$/u, "");
   }
@@ -517,6 +539,10 @@
 
   function hasDraft(editor) {
     const text = editorText(editor);
+    const bridge = composerBridge(editor);
+    const controllerText = bridge?.controller?.getPlainText?.() ??
+      bridge?.controller?.getText?.() ??
+      "";
     const nonEmptyParagraph = [...editor.querySelectorAll("p")].some(
       paragraph =>
         !paragraph.hasAttribute("data-empty-paragraph") &&
@@ -527,7 +553,12 @@
       "[data-file-attachment], [data-attachment-id]"
     ).length;
     return {
-      draft: Boolean(text.trim() || nonEmptyParagraph || attachments),
+      draft: Boolean(
+        text.trim() ||
+        String(controllerText).trim() ||
+        nonEmptyParagraph ||
+        attachments
+      ),
       text,
     };
   }
@@ -714,9 +745,26 @@
     return true;
   }
 
+  function moveCaretToEnd(editor) {
+    const selection = globalThis.getSelection?.();
+    if (!selection) return false;
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    range.collapse(false);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    return true;
+  }
+
   function injectText(editor, text) {
+    const bridge = composerBridge(editor);
+    if (typeof bridge?.controller?.setText === "function") {
+      bridge.controller.setInputActive?.(true);
+      bridge.controller.setText(text);
+      return true;
+    }
     editor.focus({preventScroll: true});
-    if (!selectEditorContents(editor)) return false;
+    if (!moveCaretToEnd(editor)) return false;
     document.execCommand("insertText", false, text);
     return true;
   }
@@ -725,10 +773,49 @@
     if (!sameEditorText(editorText(editor), text)) {
       return false;
     }
+    const bridge = composerBridge(editor);
+    if (typeof bridge?.controller?.setText === "function") {
+      bridge.controller.setText("");
+      return sameEditorText(editorText(editor), "");
+    }
     editor.focus({preventScroll: true});
     if (!selectEditorContents(editor)) return false;
     document.execCommand("insertText", false, "");
     return normalizedEditorText(editorText(editor)).trim() === "";
+  }
+
+  async function submitComposer(editor, root) {
+    const button = findSendButton(root);
+    if (button) {
+      button.click();
+      return {error: "", kind: "button"};
+    }
+    const bridge = composerBridge(editor);
+    if (!bridge) return {error: "native_send_unavailable", kind: ""};
+    if (bridge.props?.submitReady === false) {
+      return {error: "composer_not_submit_ready", kind: ""};
+    }
+    if (bridge.controller?.getEnterBehavior?.() !== "enter") {
+      return {error: "native_send_unavailable", kind: ""};
+    }
+    if (!moveCaretToEnd(editor)) {
+      return {error: "native_send_unavailable", kind: ""};
+    }
+    const event = new KeyboardEvent("keydown", {
+      key: "Enter",
+      code: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(event, "keyCode", {value: 13});
+    Object.defineProperty(event, "which", {value: 13});
+    const handled = Boolean(bridge.controller.view.someProp(
+      "handleKeyDown",
+      handler => handler(bridge.controller.view, event)
+    ));
+    return handled
+      ? {error: "", kind: "keyboard-enter"}
+      : {error: "native_send_unavailable", kind: ""};
   }
 
   function makeResult(status, payload, digest, extra = {}) {
@@ -905,8 +992,16 @@
           },
         });
       }
-      const sendButton = await waitFor(() => findSendButton(root));
-      if (!sendButton) {
+      const send = await waitFor(() => {
+        const button = findSendButton(root);
+        if (button) return {button, kind: "button"};
+        const bridge = composerBridge(editor);
+        return bridge?.controller?.getEnterBehavior?.() === "enter" &&
+          bridge.props?.submitReady !== false
+          ? {button: null, kind: "keyboard-enter"}
+          : null;
+      });
+      if (!send) {
         clearInjectedText(editor, text);
         return makeResult("unknown", payload, digest, {
           error: "native_send_unavailable",
@@ -934,7 +1029,19 @@
         });
       }
 
-      sendButton.click();
+      const submit = await submitComposer(editor, root);
+      if (submit.error) {
+        clearInjectedText(editor, text);
+        return makeResult("unknown", payload, digest, {
+          error: submit.error,
+          receipt: {
+            kind: "managed-page-cdp-ui",
+            targetThreadID: payload.targetThreadID,
+            marker,
+            messageReadback: false,
+          },
+        });
+      }
       const readback = Boolean(await waitFor(() => messageReadback(marker)));
       messageDelivered = readback;
       return readback
@@ -944,6 +1051,7 @@
             targetThreadID: payload.targetThreadID,
             marker,
             messageReadback: true,
+            submit: submit.kind,
           },
         })
         : makeResult("unknown", payload, digest, {

@@ -103,6 +103,6 @@ Unpin 是 heartbeat-only 任务：只允许把已登记的唯一 heartbeat 从 A
 
 身份必须同时满足：目标 thread ID 精确一致；`thread/read` 的 cwd 与 Git 远端一致；`project/list` 中恰好一个项目登记该主管 ID，项目根和 repository 一致；线程允许直接输入。不按标题、显示名或相似度猜目标。
 
-页面只使用现有受管页面的 DOM 与 app-server bridge。可见 composer 按 `data-codex-composer-root` 的真实尺寸判断，忽略切换时残留的 0×0 旧 composer。投递顺序是：记录当前选中任务、侧栏展开状态和未发送输入；用原生侧栏进入目标主管；只在目标 composer 为空时注入稳定 marker；找到同一 composer 的原生 `Send` 按钮并点击；从目标 `data-user-message-bubble` 读回 marker；切回原任务并恢复侧栏与输入。目标 composer 有草稿、DOM 不唯一、发送或读回失败、恢复失败都失败关闭。
+页面只使用现有受管页面的 DOM 与 app-server bridge。可见 composer 按 `data-codex-composer-root` 的真实尺寸判断，忽略切换时残留的 0×0 旧 composer；文本写入使用同一 composer 的现有控制器。投递顺序是：记录当前选中任务、侧栏展开状态和未发送输入；用原生侧栏进入目标主管；只在目标 composer 为空时注入稳定 marker；优先点击同一 composer 的可见原生 `Send` 按钮；宿主只暴露 `submitReady` 和 `enter` 提交行为时，走该 composer 的原生 Enter 处理器，不点隐藏按钮；从目标 `data-user-message-bubble` 读回 marker；切回原任务并恢复侧栏与输入。目标 composer 有草稿、DOM 不唯一、发送或读回失败、恢复失败都失败关闭。
 
 稳定 marker 为 `[[codex-plus-supervisor-relay/v1:<sha256>]]`。ledger 只表示页面注入和 marker 读回，不表示主管消费、开工、Project 创建或 heartbeat 已改变。`globalThis.__codexPlusSupervisorRelay.status()` 可读回 runtime 版本、协议和最近一次结果。

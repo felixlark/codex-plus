@@ -45,8 +45,8 @@ globalThis.__codexPlusSupervisorRelay.deliver({
 3. 只按精确 thread ID 点击原生侧栏行按钮。
 4. 只接受真实尺寸大于零的 `data-codex-composer-root`，忽略切换动画中残留的 0×0 旧 composer；等待该 thread 的唯一可见 `data-above-composer-conversation-id` 和 `[data-codex-composer]` 就绪。
 5. 用 composer 的可编辑文本、非空段落和附件节点判断真实草稿。只要存在草稿就失败关闭，不覆盖。
-6. 写入稳定 marker，等待文本在浏览器换行归一化后与注入内容一致。
-7. 只在同一 composer root 内寻找唯一、可见、可用的原生 `Send` 或 `发送` 按钮，点击一次。
+6. 通过同一 composer 的现有编辑器控制器写入稳定 marker；没有控制器时只用当前空 composer 的原生插入回退。等待文本在浏览器换行归一化后与注入内容一致。
+7. 优先在同一 composer root 内寻找唯一、可见、可用的原生 `Send` 或 `发送` 按钮并点击一次。宿主没有可见发送按钮、但同一 composer 暴露 `submitReady` 和 `enter` 提交行为时，调用该 composer 的原生 Enter `handleKeyDown`；不点击 0×0 隐藏按钮。
 8. 在 `[data-user-message-bubble]` 读回同一 marker。
 9. 切回原线程，核对原草稿仍在；恢复原 section 状态和 scroll。
 

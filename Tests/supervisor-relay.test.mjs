@@ -295,6 +295,7 @@ async function installFixture(cdp, {
   suppressSendButton = false,
   failRestore = false,
   failRelayLedgerWrite = false,
+  useComposerBridge = false,
   bridgeAvailable = true,
 } = {}) {
   await cdp.evaluate(`(() => {
@@ -424,6 +425,54 @@ async function installFixture(cdp, {
       editor.textContent = '';
       updateSend();
     }, {signal: controller.signal});
+    if (${JSON.stringify(useComposerBridge)}) {
+      const fakeController = {
+        view: {
+          dom: editor,
+          get state() {
+            return {doc: {textContent: editor.innerText}};
+          },
+          someProp(name, callback) {
+            if (name !== 'handleKeyDown') return null;
+            return callback((view, event) => {
+              if (event.key !== 'Enter') return false;
+              send.click();
+              return true;
+            });
+          },
+        },
+        setInputActive() {},
+        setText(text) {
+          editor.textContent = text;
+          updateSend();
+        },
+        getText() {
+          return editor.innerText;
+        },
+        getPlainText() {
+          return editor.innerText;
+        },
+        hasText() {
+          return editor.innerText.trim().length > 0;
+        },
+        getEnterBehavior() {
+          return 'enter';
+        },
+      };
+      Object.defineProperty(editor.parentElement, '__reactFiber$relay', {
+        configurable: true,
+        value: {
+          memoizedProps: {
+            composerController: fakeController,
+            submitReady: true,
+          },
+          return: null,
+        },
+      });
+      controller.signal.addEventListener('abort', () => {
+        delete editor.parentElement.__reactFiber$relay;
+      }, {once: true});
+    }
     updateSend();
     if (${JSON.stringify(targetCollapsed)}) {
       for (const row of document.querySelectorAll(
@@ -584,6 +633,24 @@ test('target draft blocks injection and preserves both drafts', async t => {
   assert.equal(state.sendClicks, 0);
   assert.deepEqual(state.bubbles, []);
   assert.equal(state.targetDraft, '目标主管已有真实草稿');
+});
+
+test('the native Enter submit path works when no visible Send button exists', async t => {
+  const cdp = await launchPage(t);
+  await installFixture(cdp, {
+    useComposerBridge: true,
+    suppressSendButton: true,
+  });
+  const result = await deliver(cdp, payload({
+    idempotencyKey: 'cp-relay-test:enter-submit',
+  }));
+  assert.equal(result.status, 'delivered', JSON.stringify(result));
+  assert.equal(result.receipt.submit, 'keyboard-enter');
+  const state = await fixtureState(cdp);
+  assert.equal(state.sendClicks, 1);
+  assert.equal(state.currentThreadID, ORIGINAL_ID);
+  assert.equal(state.editorText, '保留这段未发送内容');
+  assert.equal(state.bubbles.length, 1);
 });
 
 test('exact cwd, repository and registry identity are required', async t => {
