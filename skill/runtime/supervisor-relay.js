@@ -795,27 +795,11 @@
     if (bridge.props?.submitReady === false) {
       return {error: "composer_not_submit_ready", kind: ""};
     }
-    if (bridge.controller?.getEnterBehavior?.() !== "enter") {
+    if (typeof bridge.props?.onSubmit !== "function") {
       return {error: "native_send_unavailable", kind: ""};
     }
-    if (!moveCaretToEnd(editor)) {
-      return {error: "native_send_unavailable", kind: ""};
-    }
-    const event = new KeyboardEvent("keydown", {
-      key: "Enter",
-      code: "Enter",
-      bubbles: true,
-      cancelable: true,
-    });
-    Object.defineProperty(event, "keyCode", {value: 13});
-    Object.defineProperty(event, "which", {value: 13});
-    const handled = Boolean(bridge.controller.view.someProp(
-      "handleKeyDown",
-      handler => handler(bridge.controller.view, event)
-    ));
-    return handled
-      ? {error: "", kind: "keyboard-enter"}
-      : {error: "native_send_unavailable", kind: ""};
+    bridge.props.onSubmit();
+    return {error: "", kind: "composer-onSubmit"};
   }
 
   function makeResult(status, payload, digest, extra = {}) {
@@ -996,9 +980,9 @@
         const button = findSendButton(root);
         if (button) return {button, kind: "button"};
         const bridge = composerBridge(editor);
-        return bridge?.controller?.getEnterBehavior?.() === "enter" &&
+        return typeof bridge?.props?.onSubmit === "function" &&
           bridge.props?.submitReady !== false
-          ? {button: null, kind: "keyboard-enter"}
+          ? {button: null, kind: "composer-onSubmit"}
           : null;
       });
       if (!send) {

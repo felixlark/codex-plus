@@ -463,6 +463,9 @@ async function installFixture(cdp, {
         configurable: true,
         value: {
           memoizedProps: {
+            onSubmit() {
+              send.click();
+            },
             composerController: fakeController,
             submitReady: true,
           },
@@ -635,17 +638,17 @@ test('target draft blocks injection and preserves both drafts', async t => {
   assert.equal(state.targetDraft, '目标主管已有真实草稿');
 });
 
-test('the native Enter submit path works when no visible Send button exists', async t => {
+test('the native composer submit path works when no visible Send button exists', async t => {
   const cdp = await launchPage(t);
   await installFixture(cdp, {
     useComposerBridge: true,
     suppressSendButton: true,
   });
   const result = await deliver(cdp, payload({
-    idempotencyKey: 'cp-relay-test:enter-submit',
+    idempotencyKey: 'cp-relay-test:composer-submit',
   }));
   assert.equal(result.status, 'delivered', JSON.stringify(result));
-  assert.equal(result.receipt.submit, 'keyboard-enter');
+  assert.equal(result.receipt.submit, 'composer-onSubmit');
   const state = await fixtureState(cdp);
   assert.equal(state.sendClicks, 1);
   assert.equal(state.currentThreadID, ORIGINAL_ID);
