@@ -251,6 +251,7 @@ async function installFixture(cdp, {
   failProjectList = false,
   failTurnStart = false,
   failThreadRead = false,
+  threadReadDelayMs = 0,
   suppressReadback = false,
   queueSecondPageOnly = false,
   queueAddReturnsClientID = true,
@@ -280,6 +281,7 @@ async function installFixture(cdp, {
         failProjectList,
         failTurnStart,
         failThreadRead,
+        threadReadDelayMs,
         suppressReadback,
         queueSecondPageOnly,
         queueAddReturnsClientID,
@@ -319,6 +321,10 @@ async function installFixture(cdp, {
         if (request.method === 'thread/read') {
           if (config.failThreadRead) {
             reply(null, 'thread read failed');
+          } else if (config.threadReadDelayMs > 0) {
+            setTimeout(() => {
+              reply({thread: config.thread});
+            }, config.threadReadDelayMs);
           } else {
             reply({thread: config.thread});
           }
@@ -1151,6 +1157,73 @@ test('repeated and delayed Unpin sends one heartbeat pause', async t => {
   const after = dispatchRequests(await requests(cdp));
   assert.equal(after.length, 1);
   assert.equal(after[0].params.clientUserMessageId, key);
+});
+
+test('hot reload with a second window still pauses once', async t => {
+  const cdp = await launchRuntime(t);
+  const other = await openRuntimePage(t, cdp);
+  await installFixture(other, {
+    pinned: true,
+    windowId: 'window-b',
+  });
+  await waitFor(async () =>
+    (await other.evaluate(
+      'globalThis.__codexPlusPinProjectBoard.status()',
+    )).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  await installFixture(cdp, {
+    pinned: false,
+    threadData: thread({section: null}),
+    windowId: 'window-a',
+    resetStorage: false,
+  });
+  await waitFor(async () => (await state(cdp)).projects?.length === 1);
+
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => (await state(cdp)).installed === true);
+  await other.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(pinnedDOM(false))};
+    globalThis.__pinTest.config.thread.section = null;
+    globalThis.__pinTest.config.threadReadDelayMs = 300;
+  })()`);
+  const peerRecordKey =
+    `codex-plus.pin-board.v1.window.${PROJECT_ID}:window-b`;
+  await cdp.evaluate(`(() => {
+    const key = ${JSON.stringify(peerRecordKey)};
+    const value = JSON.parse(localStorage.getItem(key));
+    value.pinned = false;
+    value.evidence = 'canonical-unpinned';
+    value.observedAt = Date.now();
+    localStorage.setItem(key, JSON.stringify(value));
+  })()`);
+
+  await other.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await wait(500);
+
+  const unpins = [
+    ...taskRequests(await requests(cdp)),
+    ...taskRequests(await other.evaluate('globalThis.__pinTest.requests')),
+  ].filter(task => task.action === 'unpin');
+  assert.equal(unpins.length, 1);
+  assert.equal(
+    new Set(unpins.map(task => task.idempotencyKey)).size,
+    1,
+  );
+  const statuses = [
+    await state(cdp),
+    await other.evaluate('globalThis.__codexPlusPinProjectBoard.status()'),
+  ];
+  assert.equal(
+    statuses.some(status =>
+      JSON.stringify(status.projects ?? []).includes('runtime-disposed')
+    ),
+    false,
+  );
 });
 
 test('cwd and repository mismatches never dispatch', async t => {

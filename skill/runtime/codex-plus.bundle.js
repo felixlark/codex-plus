@@ -6188,6 +6188,9 @@
   }
 
   function appServerRequest(method, params) {
+    if (disposed) {
+      return Promise.reject(new Error("Codex Plus Pin runtime 已卸载"));
+    }
     const bridge = globalThis.electronBridge;
     if (typeof bridge?.sendMessageFromView !== "function") {
       return Promise.reject(new Error("Codex 页面接口不可用"));
@@ -6526,6 +6529,7 @@
     let failure = "";
     for (const [windowID, response] of responses) {
       const record = known.get(windowID);
+      if (!record) continue;
       if (response.status === "not-applicable") {
         if (record?.fromRecord) {
           failure ||= "peer-project-missing";
@@ -6624,6 +6628,14 @@
     });
     if (!posted) finishSnapshot(requestID, true);
     const result = await promise;
+    if (disposed) {
+      return {
+        ...coverage,
+        complete: false,
+        allUnpinned: false,
+        reason: "runtime-disposed",
+      };
+    }
     const {observations, failure: responseFailure} =
       freshObservationRecords(coverage, result.responses, known);
     const failure = result.timedOut
@@ -6641,6 +6653,7 @@
   }
 
   async function answerSnapshotRequest(data) {
+    if (disposed) return;
     const response = {
       type: "snapshot-response",
       requestID: data.requestID,
@@ -6678,6 +6691,7 @@
         throw new Error("supervisor-identity-changed");
       }
       const thread = await threadRead(record.supervisorThreadID);
+      if (disposed) return;
       const mismatch = threadIdentity(record, thread);
       if (mismatch) throw new Error(mismatch);
       const observation = pinnedObservation(
@@ -6694,12 +6708,13 @@
         ? error.message
         : String(error ?? "peer-snapshot-failed");
     } finally {
-      postPeer(response);
+      if (!disposed) postPeer(response);
     }
   }
 
   async function handlePeerMessage(data) {
     if (
+      disposed ||
       !data ||
       data.schema !== "codex-plus.pin-board/v1" ||
       data.instanceId === peerInstanceID
@@ -7144,6 +7159,14 @@
   }
 
   async function dispatchTaskLocked(record, action, coverage, thread, force) {
+    if (disposed) {
+      return {
+        phase: "blocked",
+        error: "runtime-disposed",
+        task: null,
+        receipt: null,
+      };
+    }
     if (action === "pin" && record.manualHold === "unknown") {
       return {
         phase: "blocked",
@@ -7258,6 +7281,14 @@
   }
 
   async function dispatchTask(record, action, coverage, thread, force) {
+    if (disposed) {
+      return {
+        phase: "blocked",
+        error: "runtime-disposed",
+        task: null,
+        receipt: null,
+      };
+    }
     const locks = globalThis.navigator?.locks;
     if (typeof locks?.request !== "function") {
       return {
@@ -7375,6 +7406,14 @@
         record.projectGroupID,
         record.supervisorThreadID,
         coverage
+      );
+    }
+    if (disposed) {
+      return unknownProjectState(
+        record,
+        "runtime-disposed",
+        "runtime-disposed",
+        "runtime-disposed"
       );
     }
     let action = null;
@@ -7570,12 +7609,7 @@
     }
   }
 
-  function onPageHide() {
-    for (const projectGroupID of registryCache.projects.map(
-      record => record.projectGroupID
-    )) {
-      markWindowLeaving(projectGroupID);
-    }
+  function teardownPeerChannel() {
     for (const waiter of snapshotWaiters.values()) {
       clearTimeout(waiter.timer);
       waiter.resolve({responses: waiter.responses, timedOut: true});
@@ -7588,6 +7622,15 @@
       // The peer channel is already unusable.
     }
     peerChannel = null;
+  }
+
+  function onPageHide() {
+    for (const projectGroupID of registryCache.projects.map(
+      record => record.projectGroupID
+    )) {
+      markWindowLeaving(projectGroupID);
+    }
+    teardownPeerChannel();
   }
 
   function dispose() {
@@ -7614,6 +7657,7 @@
     )) {
       markWindowLeaving(projectGroupID);
     }
+    teardownPeerChannel();
     if (globalThis.__codexPlusPinProjectBoard === api) {
       delete globalThis.__codexPlusPinProjectBoard;
     }
