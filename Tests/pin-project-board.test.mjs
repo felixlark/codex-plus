@@ -26,6 +26,7 @@ function metadata(overrides = {}) {
     codex_plus_supervisor_thread_id: THREAD_ID,
     codex_plus_repository: REPOSITORY,
     codex_plus_github_project: '',
+    codex_plus_github_project_owner: 'smart-shadow',
     codex_plus_heartbeat_automation_id: 'codex-plus',
     codex_plus_manual_hold: 'false',
     codex_plus_registry_source:
@@ -224,9 +225,14 @@ async function installFixture(cdp, {
   pinned = true,
   collapsed = false,
   projectData = project(),
+  projects = null,
   threadData = thread(),
   failProjectList = false,
   failTurnStart = false,
+  failThreadRead = false,
+  suppressReadback = false,
+  queueSecondPageOnly = false,
+  failDispatchWriteAt = [],
   windowId = 'current-window',
   preloadWindows = null,
 } = {}) {
@@ -244,11 +250,16 @@ async function installFixture(cdp, {
       queueCount: 0,
       lastTurnClientID: '',
       lastQueueClientID: '',
+      dispatchWrites: 0,
       config: ${JSON.stringify({
-        projects: [projectData],
+        projects: projects ?? [projectData],
         thread: threadData,
         failProjectList,
         failTurnStart,
+        failThreadRead,
+        suppressReadback,
+        queueSecondPageOnly,
+        failDispatchWriteAt,
       })},
     };
     globalThis.electronBridge = {
@@ -282,7 +293,11 @@ async function installFixture(cdp, {
           return;
         }
         if (request.method === 'thread/read') {
-          reply({thread: config.thread});
+          if (config.failThreadRead) {
+            reply(null, 'thread read failed');
+          } else {
+            reply({thread: config.thread});
+          }
           return;
         }
         if (request.method === 'turn/start') {
@@ -303,7 +318,7 @@ async function installFixture(cdp, {
         }
         if (request.method === 'thread/items/list') {
           reply({
-            data: state.lastTurnClientID ? [{
+            data: !config.suppressReadback && state.lastTurnClientID ? [{
               turnId: request.params.turnId,
               item: {
                 type: 'userMessage',
@@ -328,8 +343,21 @@ async function installFixture(cdp, {
           return;
         }
         if (request.method === 'thread/queue/list') {
+          const found = !config.suppressReadback &&
+            state.lastQueueClientID;
+          if (config.queueSecondPageOnly) {
+            reply({
+              data: found && request.params.cursor ? [{
+                id: 'queue-' + state.queueCount,
+                clientUserMessageId: state.lastQueueClientID,
+                input: [],
+              }] : [],
+              nextCursor: request.params.cursor ? null : 'queue-page-2',
+            });
+            return;
+          }
           reply({
-            data: state.lastQueueClientID ? [{
+            data: found ? [{
               id: 'queue-' + state.queueCount,
               clientUserMessageId: state.lastQueueClientID,
               input: [],
@@ -340,18 +368,28 @@ async function installFixture(cdp, {
         reply(null, 'unsupported method: ' + request.method);
       },
     };
+    const originalSetItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function(key, value) {
+      const state = globalThis.__pinTest;
+      if (String(key).startsWith('codex-plus.pin-board.v1.dispatch.')) {
+        const next = state.dispatchWrites + 1;
+        state.dispatchWrites = next;
+        if (state.config.failDispatchWriteAt.includes(next)) {
+          throw new DOMException('dispatch ledger write failed', 'QuotaExceededError');
+        }
+      }
+      return originalSetItem.call(this, key, value);
+    };
     return true;
   })()`);
   if (preloadWindows) {
-    const storeKey = `codex-plus.pin-board.v1.${projectData.id}`;
+    const prefix = `codex-plus.pin-board.v1.window.${projectData.id}:`;
     await cdp.evaluate(`(() => {
-      localStorage.setItem(
-        ${JSON.stringify(storeKey)},
-        ${JSON.stringify(JSON.stringify({
-          schema: 1,
-          windows: preloadWindows,
-        }))}
-      );
+      const prefix = ${JSON.stringify(prefix)};
+      const windows = ${JSON.stringify(preloadWindows)};
+      for (const [id, record] of Object.entries(windows)) {
+        localStorage.setItem(prefix + id, JSON.stringify(record));
+      }
     })()`);
   }
   await cdp.evaluate(RUNTIME);
@@ -404,10 +442,24 @@ test('Pin sends one structured task and duplicate refresh does not resend', asyn
   assert.equal(task.repository, REPOSITORY);
   assert.equal(task.githubProject.reference, null);
   assert.equal(task.githubProject.absenceConfirmed, true);
+  assert.equal(task.githubProject.owner, 'smart-shadow');
   assert.equal(task.heartbeat.automationID, 'codex-plus');
   assert.equal(task.heartbeat.desiredState, 'ACTIVE');
   assert.equal(task.heartbeat.manualHold, 'false');
   assert.equal(task.heartbeat.resumeAllowed, true);
+  assert.equal(task.heartbeat.createAllowed, false);
+  assert.equal(task.requestedDesiredState, 'ACTIVE');
+  assert.equal(task.boardDesiredState, 'CREATE_OR_REUSE');
+  assert.equal(task.projectIssue.mode, 'create-or-reuse');
+  assert.equal(
+    task.registryWriteback.projectKey,
+    'codex_plus_github_project',
+  );
+  assert.equal(
+    task.registryWriteback.projectIssueKey,
+    'codex_plus_project_issue',
+  );
+  assert.equal(task.execution.mode, 'direct-or-single-specialist');
   assert.equal(task.coverage, 'complete');
   assert.match(task.factRevision, /^sha256:[0-9a-f]{64}$/u);
   assert.match(task.idempotencyKey, /^cp-pin-v1:[0-9a-f]{64}$/u);
@@ -472,7 +524,8 @@ test('all covered windows must be unpinned before a pause task', async t => {
       },
     },
   });
-  const storeKey = `codex-plus.pin-board.v1.${PROJECT_ID}`;
+  const storeKey =
+    `codex-plus.pin-board.v1.window.${PROJECT_ID}:other-window`;
   await cdp.evaluate(
     'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
   );
@@ -486,9 +539,9 @@ test('all covered windows must be unpinned before a pause task', async t => {
   await cdp.evaluate(`(() => {
     const key = ${JSON.stringify(storeKey)};
     const value = JSON.parse(localStorage.getItem(key));
-    value.windows['other-window'].pinned = false;
-    value.windows['other-window'].evidence = 'canonical-unpinned';
-    value.windows['other-window'].observedAt = Date.now();
+    value.pinned = false;
+    value.evidence = 'canonical-unpinned';
+    value.observedAt = Date.now();
     localStorage.setItem(key, JSON.stringify(value));
   })()`);
   await cdp.evaluate(
@@ -505,6 +558,7 @@ test('all covered windows must be unpinned before a pause task', async t => {
   const unpin = taskFromRequest(starts[1]);
   assert.equal(unpin.action, 'unpin');
   assert.equal(unpin.requestedDesiredState, 'PAUSED');
+  assert.equal(unpin.boardDesiredState, 'PRESERVE');
   assert.equal(unpin.heartbeat.desiredState, 'PAUSED');
 });
 
@@ -541,6 +595,37 @@ test('a stale window keeps coverage partial and blocks pause', async t => {
   assert.equal(status.projects[0].coverage.reason, 'stale-window');
 });
 
+test('a stale graceful leave does not block an otherwise complete pause', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp, {
+    pinned: false,
+    threadData: thread({section: null}),
+    preloadWindows: {
+      'current-window': {
+        windowId: 'current-window',
+        pinned: false,
+        evidence: 'canonical-unpinned',
+        observedAt: Date.now(),
+      },
+      'closed-window': {
+        windowId: 'closed-window',
+        pinned: null,
+        evidence: 'window-leaving',
+        observedAt: Date.now() - 60_000,
+      },
+    },
+  });
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  const starts = dispatchRequests(await requests(cdp));
+  assert.equal(starts.length, 1);
+  assert.equal(taskFromRequest(starts[0]).action, 'unpin');
+  const status = await state(cdp);
+  assert.equal(status.projects[0].coverage.complete, true);
+  assert.equal(status.projects[0].coverage.reason, '');
+});
+
 test('manual_hold true keeps heartbeat paused on Pin', async t => {
   const cdp = await launchRuntime(t);
   await installFixture(cdp, {
@@ -561,6 +646,7 @@ test('manual_hold true keeps heartbeat paused on Pin', async t => {
   assert.equal(task.heartbeat.desiredState, 'PAUSED');
   assert.equal(task.heartbeat.manualHold, 'true');
   assert.equal(task.heartbeat.resumeAllowed, false);
+  assert.equal(task.requestedDesiredState, 'PAUSED');
 });
 
 test('unknown manual_hold fails closed with no dispatch', async t => {
@@ -646,4 +732,373 @@ test('a missing registry record stays waiting and never guesses', async t => {
   await waitFor(async () => (await state(cdp)).projects?.length === 0);
   assert.equal(dispatchRequests(await requests(cdp)).length, 0);
   assert.equal((await state(cdp)).phase, 'waiting-for-registry');
+});
+
+test('unobserved windows cannot turn canonical Pinned into a pause', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp, {
+    pinned: false,
+    threadData: thread(),
+    preloadWindows: {
+      'current-window': {
+        windowId: 'current-window',
+        pinned: false,
+        evidence: 'canonical-unpinned',
+        observedAt: Date.now(),
+      },
+    },
+  });
+  await waitFor(async () => (await state(cdp)).projects?.length === 1);
+  assert.equal(dispatchRequests(await requests(cdp)).length, 0);
+  const status = await state(cdp);
+  assert.equal(status.projects[0].observation.pinned, null);
+  assert.equal(status.projects[0].coverage.complete, false);
+});
+
+test('a collapsed Pinned section is unknown and does not pause', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp, {
+    pinned: true,
+    collapsed: true,
+    threadData: thread({section: null}),
+  });
+  await waitFor(async () => (await state(cdp)).projects?.length === 1);
+  assert.equal(dispatchRequests(await requests(cdp)).length, 0);
+  const status = await state(cdp);
+  assert.equal(status.projects[0].observation.evidence,
+    'pinned-section-collapsed');
+  assert.equal(status.projects[0].coverage.complete, false);
+});
+
+test('duplicate repository, heartbeat or Project registration fails closed', async t => {
+  const cdp = await launchRuntime(t);
+  const second = project({
+    id: '01a1bf6d-8434-7b71-ba1d-ab9953caa5f1',
+    name: 'codex-plus-second',
+    metadata: metadata({
+      codex_plus_supervisor_thread_id:
+        '01a23a76-7603-7041-90de-8e31b94dfe15',
+      codex_plus_registry_source:
+        'https://github.com/felixlark/codex-plus/issues/91',
+    }),
+    roots: [{path: '/Users/longbiao/Projects/codex-plus-second'}],
+  });
+  await installFixture(cdp, {projects: [project(), second]});
+  await waitFor(async () => (await state(cdp)).invalid.length > 0);
+  assert.equal(dispatchRequests(await requests(cdp)).length, 0);
+  const status = await state(cdp);
+  assert.equal(status.phase, 'registry-incomplete');
+  assert.ok(
+    status.invalid.some(item =>
+      item.error === 'registry_duplicate_identity' &&
+      item.conflicts.includes('repository') &&
+      item.conflicts.includes('heartbeat')
+    ),
+  );
+});
+
+test('project/list and thread/read failures stay unknown', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp, {failProjectList: true});
+  await waitFor(async () => (await state(cdp)).phase === 'api-error');
+  assert.equal(dispatchRequests(await requests(cdp)).length, 0);
+
+  await cdp.evaluate('globalThis.__pinTest.config.failProjectList = false');
+  await cdp.evaluate('globalThis.__pinTest.config.failThreadRead = true');
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.phase === 'identity-unknown',
+  );
+  assert.equal(dispatchRequests(await requests(cdp)).length, 0);
+  const record = JSON.parse(await cdp.evaluate(`localStorage.getItem(
+    'codex-plus.pin-board.v1.window.${PROJECT_ID}:current-window'
+  )`));
+  assert.equal(record.pinned, null);
+  assert.equal(record.evidence, 'thread-read-failed');
+});
+
+test('thread-not-ready is rejected before dispatch', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp, {
+    threadData: thread({canAcceptDirectInput: false}),
+  });
+  await waitFor(async () => (await state(cdp)).projects?.length === 1);
+  assert.equal(dispatchRequests(await requests(cdp)).length, 0);
+  assert.equal(
+    (await state(cdp)).projects[0].error,
+    'thread-not-ready',
+  );
+});
+
+test('unconfirmed delivery retries with the same key after force', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp, {suppressReadback: true});
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'unconfirmed',
+  );
+  let starts = dispatchRequests(await requests(cdp));
+  assert.ok(starts.length >= 1);
+  const key = starts[0].params.clientUserMessageId;
+  const before = starts.length;
+
+  await cdp.evaluate('globalThis.__pinTest.config.suppressReadback = false');
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  starts = dispatchRequests(await requests(cdp));
+  assert.ok(starts.length > before);
+  assert.ok(starts.every(
+    request => request.params.clientUserMessageId === key,
+  ));
+  assert.equal(
+    (await state(cdp)).projects[0].dispatch.receipt.readback,
+    'client-id',
+  );
+});
+
+test('dispose records the window as leaving instead of unpinned', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp);
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  await cdp.evaluate('globalThis.__codexPlusPinProjectBoard.dispose()');
+  const record = JSON.parse(await cdp.evaluate(`localStorage.getItem(
+    'codex-plus.pin-board.v1.window.${PROJECT_ID}:current-window'
+  )`));
+  assert.equal(record.pinned, null);
+  assert.equal(record.evidence, 'window-leaving');
+});
+
+test('a registry rrule allows one heartbeat creation but never on Unpin', async t => {
+  const cdp = await launchRuntime(t);
+  const data = metadata();
+  delete data.codex_plus_heartbeat_automation_id;
+  data.codex_plus_heartbeat_rrule =
+    'FREQ=HOURLY;BYMINUTE=0,30;BYSECOND=0';
+  await installFixture(cdp, {
+    projectData: project({metadata: data}),
+  });
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  let starts = dispatchRequests(await requests(cdp));
+  assert.equal(starts.length, 1);
+  const pin = taskFromRequest(starts[0]);
+  assert.equal(pin.heartbeat.automationID, null);
+  assert.equal(pin.heartbeat.rrule, data.codex_plus_heartbeat_rrule);
+  assert.equal(pin.heartbeat.createAllowed, true);
+  assert.equal(pin.heartbeat.desiredState, 'ACTIVE');
+
+  await cdp.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(pinnedDOM(false))};
+    globalThis.__pinTest.config.thread.section = null;
+  })()`);
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await waitFor(async () => dispatchRequests(await requests(cdp)).length === 2);
+  starts = dispatchRequests(await requests(cdp));
+  const unpin = taskFromRequest(starts[1]);
+  assert.equal(unpin.action, 'unpin');
+  assert.equal(unpin.heartbeat.automationID, null);
+  assert.equal(unpin.heartbeat.createAllowed, false);
+  assert.equal(unpin.heartbeat.desiredState, 'PAUSED');
+});
+
+test('unknown manual_hold on Unpin only requests a pause', async t => {
+  const cdp = await launchRuntime(t);
+  const data = metadata();
+  delete data.codex_plus_manual_hold;
+  await installFixture(cdp, {
+    pinned: false,
+    threadData: thread({section: null}),
+    projectData: project({metadata: data}),
+  });
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  const starts = dispatchRequests(await requests(cdp));
+  assert.equal(starts.length, 1);
+  const task = taskFromRequest(starts[0]);
+  assert.equal(task.action, 'unpin');
+  assert.equal(task.heartbeat.manualHold, 'unknown');
+  assert.equal(task.heartbeat.desiredState, 'PAUSED');
+  assert.equal(task.requestedDesiredState, 'PAUSED');
+  assert.equal(task.heartbeat.resumeAllowed, false);
+  assert.equal(task.heartbeat.createAllowed, false);
+  assert.match(
+    starts[0].params.input[0].text,
+    /若当前 ACTIVE，按 Unpin 置 PAUSED/u,
+  );
+});
+
+test('cwd and repository mismatches never dispatch', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp, {
+    threadData: thread({cwd: '/Users/longbiao/Projects/not-codex-plus'}),
+  });
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.error === 'thread-cwd-mismatch',
+  );
+  assert.equal(dispatchRequests(await requests(cdp)).length, 0);
+
+  await cdp.evaluate(
+    'globalThis.__pinTest.config.thread.cwd = ' +
+      JSON.stringify(ROOT),
+  );
+  await cdp.evaluate(
+    'globalThis.__pinTest.config.thread.gitInfo.originUrl = ' +
+      JSON.stringify('git@github.com:felixlark/not-codex-plus.git'),
+  );
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.error === 'thread-repository-mismatch',
+  );
+  assert.equal(dispatchRequests(await requests(cdp)).length, 0);
+});
+
+test('duplicate Project references fail closed', async t => {
+  const cdp = await launchRuntime(t);
+  const sharedProject = 'smart-shadow#999';
+  const second = project({
+    id: '01a1bf6d-8434-7b71-ba1d-ab9953caa5f1',
+    name: 'codex-plus-second',
+    metadata: metadata({
+      codex_plus_supervisor_thread_id:
+        '01a23a76-7603-7041-90de-8e31b94dfe15',
+      codex_plus_repository: 'felixlark/codex-plus-second',
+      codex_plus_heartbeat_automation_id: 'codex-plus-second',
+      codex_plus_github_project: sharedProject,
+    }),
+    roots: [{path: '/Users/longbiao/Projects/codex-plus-second'}],
+  });
+  await installFixture(cdp, {
+    projects: [
+      project({
+        metadata: metadata({
+          codex_plus_github_project: sharedProject,
+        }),
+      }),
+      second,
+    ],
+  });
+  await waitFor(async () => (await state(cdp)).invalid.length > 0);
+  assert.equal(dispatchRequests(await requests(cdp)).length, 0);
+  assert.ok(
+    (await state(cdp)).invalid.some(item =>
+      item.error === 'registry_duplicate_identity' &&
+      item.conflicts.includes('github_project')
+    ),
+  );
+});
+
+test('a project Issue from another repository is rejected', async t => {
+  const cdp = await launchRuntime(t);
+  const data = metadata({
+    codex_plus_project_issue:
+      'https://github.com/felixlark/not-codex-plus/issues/1',
+  });
+  await installFixture(cdp, {
+    projectData: project({metadata: data}),
+  });
+  await waitFor(async () => (await state(cdp)).invalid.length > 0);
+  assert.equal(dispatchRequests(await requests(cdp)).length, 0);
+  assert.ok(
+    (await state(cdp)).invalid.some(item =>
+      item.missing.includes('codex_plus_project_issue')
+    ),
+  );
+});
+
+test('queue readback paginates and unconfirmed queue retries the same key', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp, {
+    threadData: thread({status: {type: 'active', activeFlags: []}}),
+    queueSecondPageOnly: true,
+  });
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'queued',
+  );
+  let list = await requests(cdp);
+  assert.equal(dispatchRequests(list, 'thread/queue/add').length, 1);
+  assert.equal(dispatchRequests(list, 'thread/queue/list').length, 2);
+  const key = dispatchRequests(list, 'thread/queue/add')[0]
+    .params.clientUserMessageId;
+
+  await cdp.evaluate('globalThis.__pinTest.config.suppressReadback = true');
+  await cdp.evaluate(`(() => {
+    const key = 'codex-plus.pin-board.v1.dispatch.${PROJECT_ID}';
+    const value = JSON.parse(localStorage.getItem(key));
+    value.phase = 'unconfirmed';
+    value.receipt.readback = 'pending';
+    localStorage.setItem(key, JSON.stringify(value));
+  })()`);
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'unconfirmed',
+  );
+  await cdp.evaluate('globalThis.__pinTest.config.suppressReadback = false');
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'queued',
+  );
+  list = await requests(cdp);
+  const queued = dispatchRequests(list, 'thread/queue/add');
+  assert.equal(queued.length, 3);
+  assert.ok(queued.every(request =>
+    request.params.clientUserMessageId === key
+  ));
+});
+
+test('dispatch ledger write failures block, then stay unknown until retry', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp, {failDispatchWriteAt: [1]});
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.error ===
+      'dispatch-ledger-unavailable',
+  );
+  assert.equal(dispatchRequests(await requests(cdp)).length, 0);
+
+  await cdp.evaluate(`(() => {
+    globalThis.__pinTest.config.failDispatchWriteAt = [2];
+    globalThis.__pinTest.dispatchWrites = 0;
+  })()`);
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'unknown',
+  );
+  let starts = dispatchRequests(await requests(cdp));
+  assert.equal(starts.length, 1);
+  assert.equal(
+    (await state(cdp)).projects[0].dispatch.error,
+    'dispatch-ledger-write-failed',
+  );
+  const key = starts[0].params.clientUserMessageId;
+
+  await cdp.evaluate('globalThis.__pinTest.config.failDispatchWriteAt = []');
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  starts = dispatchRequests(await requests(cdp));
+  assert.equal(starts.length, 2);
+  assert.ok(starts.every(request =>
+    request.params.clientUserMessageId === key
+  ));
 });
