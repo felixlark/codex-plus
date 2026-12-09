@@ -327,9 +327,11 @@
   function visible(element) {
     if (!element?.isConnected) return false;
     const style = globalThis.getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
     return style.display !== "none" &&
       style.visibility !== "hidden" &&
-      element.getClientRects().length > 0;
+      rect.width > 0 &&
+      rect.height > 0;
   }
 
   function threadRows(threadID) {
@@ -432,9 +434,14 @@
   function currentConversationID() {
     const ids = [...new Set([...document.querySelectorAll(
       "[data-above-composer-conversation-id]"
-    )].map(marker => normalizeThreadID(
-      marker.getAttribute("data-above-composer-conversation-id")
-    )).filter(Boolean))];
+    )]
+      .filter(marker => visible(
+        marker.closest("[data-codex-composer-root]")
+      ))
+      .map(marker => normalizeThreadID(
+        marker.getAttribute("data-above-composer-conversation-id")
+      ))
+      .filter(Boolean))];
     if (ids.length === 1) return {threadID: ids[0], error: ""};
     return {
       threadID: "",
@@ -447,6 +454,7 @@
     const markers = [...document.querySelectorAll(
       "[data-above-composer-conversation-id]"
     )].filter(marker =>
+      visible(marker.closest("[data-codex-composer-root]")) &&
       normalizeThreadID(
         marker.getAttribute("data-above-composer-conversation-id")
       ) === threadID

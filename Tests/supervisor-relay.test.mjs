@@ -215,6 +215,7 @@ function fixtureHTML({
   originalDraft,
   targetDraft,
   targetCollapsed,
+  staleComposerID,
 }) {
   return `
     <style>
@@ -270,6 +271,15 @@ function fixtureHTML({
         <button type="button" aria-label="Send" data-composer-send>Send</button>
       </div>
     </div>
+    ${staleComposerID ? `
+      <div data-codex-composer-root
+        style="position:absolute;width:0;height:0;padding:0;overflow:hidden">
+        <div data-above-composer-portal
+          data-above-composer-conversation-id="${staleComposerID}"></div>
+        <div contenteditable="true" role="textbox"
+          data-codex-composer></div>
+      </div>
+    ` : ''}
   `;
 }
 
@@ -280,6 +290,7 @@ async function installFixture(cdp, {
   originalDraft = '保留这段未发送内容',
   targetDraft = '',
   targetCollapsed = false,
+  staleComposerID = '',
   suppressReadback = false,
   suppressSendButton = false,
   failRestore = false,
@@ -293,6 +304,7 @@ async function installFixture(cdp, {
       originalDraft,
       targetDraft,
       targetCollapsed,
+      staleComposerID,
     }))};
     const controller = new AbortController();
     globalThis.__relayFixtureCleanup = () => controller.abort();
@@ -470,12 +482,19 @@ async function deliver(cdp, value = payload()) {
 
 async function fixtureState(cdp) {
   return cdp.evaluate(`(() => ({
-    currentThreadID: document.querySelector(
+    currentThreadID: [...document.querySelectorAll(
       '[data-above-composer-conversation-id]'
-    )?.getAttribute('data-above-composer-conversation-id'),
-    editorText: document.querySelector(
+    )].find(marker => {
+      const root = marker.closest('[data-codex-composer-root]');
+      const rect = root?.getBoundingClientRect();
+      return rect && rect.width > 0 && rect.height > 0;
+    })?.getAttribute('data-above-composer-conversation-id'),
+    editorText: [...document.querySelectorAll(
       '[data-codex-composer]'
-    )?.innerText ?? '',
+    )].find(editor => {
+      const rect = editor.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    })?.innerText ?? '',
     bubbles: [...document.querySelectorAll(
       '[data-user-message-bubble]'
     )].map(node => node.innerText),
@@ -521,9 +540,10 @@ test('delivers once through the native UI and restores the selected task', async
   const cdp = await launchPage(t);
   await installFixture(cdp, {
     targetCollapsed: true,
+    staleComposerID: '01a23a76-0000-4000-8000-000000000000',
   });
   const result = await deliver(cdp);
-  assert.equal(result.status, 'delivered');
+  assert.equal(result.status, 'delivered', JSON.stringify(result));
   assert.equal(result.receipt.kind, 'managed-page-cdp-ui');
   assert.equal(result.receipt.messageReadback, true);
   assert.equal(result.restore.ok, true);

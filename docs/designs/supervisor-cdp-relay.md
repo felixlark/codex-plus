@@ -43,7 +43,7 @@ globalThis.__codexPlusSupervisorRelay.deliver({
 1. 记录当前 composer 线程、所有侧栏 section 的展开状态和 sidebar scroll。
 2. 若目标行在折叠 section 中，使用原生 section toggle 展开；记录变化以便恢复。
 3. 只按精确 thread ID 点击原生侧栏行按钮。
-4. 等待该 thread 的 `data-above-composer-conversation-id` 和唯一 `[data-codex-composer]` 就绪。
+4. 只接受真实尺寸大于零的 `data-codex-composer-root`，忽略切换动画中残留的 0×0 旧 composer；等待该 thread 的唯一可见 `data-above-composer-conversation-id` 和 `[data-codex-composer]` 就绪。
 5. 用 composer 的可编辑文本、非空段落和附件节点判断真实草稿。只要存在草稿就失败关闭，不覆盖。
 6. 写入稳定 marker，等待文本在浏览器换行归一化后与注入内容一致。
 7. 只在同一 composer root 内寻找唯一、可见、可用的原生 `Send` 或 `发送` 按钮，点击一次。
