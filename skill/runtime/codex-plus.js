@@ -47,6 +47,18 @@
     ["审计部", "smart-shadow/Censorate"],
     ["信息部", "smart-shadow/Transmission"],
   ]);
+  const departmentProjectIssueRepositories = new Map([
+    ["Cabinet", "smart-shadow/Cabinet"],
+    ["Networking", "smart-shadow/Networking"],
+    ["Finance", "smart-shadow/Finance"],
+    ["Executive", "smart-shadow/Executive"],
+    ["Business", "smart-shadow/Business"],
+    ["Research", "smart-shadow/Research"],
+    ["Development", "smart-shadow/Development"],
+    ["Publication", "smart-shadow/Publication"],
+    ["Censorate", "smart-shadow/Censorate"],
+    ["Transmission", "smart-shadow/Transmission"],
+  ]);
 
   const style = document.createElement("style");
   style.dataset.codexPlusSkill = "";
@@ -680,6 +692,11 @@
       .catch(() => null);
   }
 
+  function bootstrapStateValue(bootstrap, key) {
+    return bootstrap?.globalStateEntries?.find(entry => entry?.key === key)
+      ?.value ?? null;
+  }
+
   async function currentTaskIdentity(title, mainThreadId = "") {
     const rows = currentTaskRows(title);
     if (mainThreadId) {
@@ -693,6 +710,7 @@
         rows: rows.filter(
           row => threadIDFromRow(row) === mainThreadId
         ),
+        bootstrap,
       };
     }
     const selectedIDs = uniqueThreadIDs(rows);
@@ -712,6 +730,7 @@
         threadId: selectedIDs[0],
         cwd: typeof entry?.cwd === "string" ? entry.cwd : "",
         rows,
+        bootstrap,
       };
     }
     const activityIDs = activityThreadIDs(title);
@@ -731,6 +750,7 @@
         threadId: activityIDs[0],
         cwd: typeof entry?.cwd === "string" ? entry.cwd : "",
         rows,
+        bootstrap,
       };
     }
 
@@ -754,12 +774,108 @@
       threadId: ids[0],
       cwd: typeof entries[0]?.cwd === "string" ? entries[0].cwd : "",
       rows,
+      bootstrap,
     };
   }
 
+  function linkedDepartmentProjectRepository(identity) {
+    if (!threadID(identity.threadId)) return null;
+    const localProjects = bootstrapStateValue(
+      identity.bootstrap,
+      "local-projects"
+    );
+    const threadOrders = bootstrapStateValue(
+      identity.bootstrap,
+      "sidebar-project-thread-orders"
+    );
+    if (!localProjects || !threadOrders) return null;
+
+    const repositoryPaths = [];
+    for (const row of identity.rows) {
+      if (threadIDFromRow(row) !== identity.threadId) continue;
+      const container = row.closest?.(
+        "[data-sidebar-project-container-id]"
+      );
+      const header = container?.querySelector?.(
+        "[data-app-action-sidebar-project-label]" +
+        "[data-app-action-sidebar-project-row]"
+      );
+      if (
+        header?.getAttribute("data-sidebar-project-mode") !== "chatgpt"
+      ) {
+        continue;
+      }
+      const linkedProjectId =
+        header.getAttribute("data-sidebar-linked-project-id")?.trim() ?? "";
+      const providerProjectId =
+        header.getAttribute("data-app-action-sidebar-project-id")?.trim() ?? "";
+      const label =
+        header.getAttribute("data-app-action-sidebar-project-label")?.trim() ??
+        "";
+      const canonicalRepository =
+        departmentProjectIssueRepositories.get(label);
+      const localProject = localProjects[linkedProjectId];
+      const orderedThreadIDs = threadOrders[linkedProjectId]?.threadIds;
+      if (
+        !linkedProjectId ||
+        !providerProjectId ||
+        !canonicalRepository ||
+        !localProject ||
+        localProject.id !== linkedProjectId ||
+        localProject.name !== label ||
+        localProject.chatGptBacking?.projectId !== providerProjectId ||
+        !Array.isArray(localProject.rootPaths) ||
+        !localProject.rootPaths.some(rootPath => normalizedPath(rootPath)) ||
+        !Array.isArray(orderedThreadIDs) ||
+        !orderedThreadIDs.some(
+          threadId => threadID(threadId) === identity.threadId
+        ) ||
+        container.getAttribute("data-sidebar-project-container-id") !==
+          `project:${linkedProjectId}`
+      ) {
+        return null;
+      }
+      repositoryPaths.push(canonicalRepository);
+    }
+    const unique = new Set(repositoryPaths);
+    return unique.size === 1 ? [...unique][0] : null;
+  }
+
   function projectIssueRepository(identity) {
-    const repositories = sidebarProjectGroups(identity.rows)
-      .flatMap(projectRepositories);
+    const groups = sidebarProjectGroups(identity.rows);
+    const departmentRepositories = [];
+    for (const group of groups) {
+      const canonicalRepository =
+        departmentProjectIssueRepositories.get(group.label);
+      if (!canonicalRepository) continue;
+      if (!projectRepositories(group).some(
+        repository =>
+          repository.repositoryPath === canonicalRepository
+      )) {
+        return null;
+      }
+      departmentRepositories.push(canonicalRepository);
+    }
+    const uniqueDepartmentRepositories =
+      new Set(departmentRepositories);
+    if (uniqueDepartmentRepositories.size === 1) {
+      return {
+        repositoryPath: [...uniqueDepartmentRepositories][0],
+        source: "department-project",
+      };
+    }
+    if (uniqueDepartmentRepositories.size > 1) return null;
+
+    const linkedRepository =
+      linkedDepartmentProjectRepository(identity);
+    if (linkedRepository) {
+      return {
+        repositoryPath: linkedRepository,
+        source: "linked-department-project",
+      };
+    }
+
+    const repositories = groups.flatMap(projectRepositories);
     const byPath = repositoryForPath(repositories, identity.cwd);
     if (byPath) {
       return {

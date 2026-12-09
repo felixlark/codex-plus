@@ -435,6 +435,80 @@ async function installFloatingProjectSpecialistRow(cdp, {
   })()`);
 }
 
+async function installFloatingLinkedDepartmentSpecialistRow(cdp, {
+  title,
+  rowThreadKey,
+  localProjectId,
+  localProjectName,
+  providerProjectId,
+  rootPaths,
+  orderedThreadIds,
+}) {
+  await cdp.evaluate(`(() => {
+    const section = document.createElement('section');
+    section.innerHTML = \`
+      <div
+        data-sidebar-project-container-id="project:${localProjectId}">
+        <button
+          data-sidebar-project-mode="chatgpt"
+          data-sidebar-project-expandable="true"
+          data-sidebar-linked-project-id="${localProjectId}"
+          data-app-action-sidebar-project-id="${providerProjectId}"
+          data-app-action-sidebar-project-label="${localProjectName}"
+          data-app-action-sidebar-project-row
+          aria-label="${localProjectName}">${localProjectName}</button>
+        <div role="list">
+          <div
+            data-sidebar-cycle-item
+            data-app-action-sidebar-thread-row
+            data-app-action-sidebar-thread-selected="true"
+            data-app-action-sidebar-thread-id="${rowThreadKey}"
+            data-app-action-sidebar-thread-title="${title}"
+            aria-label="${title}">${title}</div>
+        </div>
+      </div>
+    \`;
+    document.querySelector('#project-fixture').append(section);
+
+    const original = globalThis.electronBridge
+      .getInitialSidebarBootstrap.bind(globalThis.electronBridge);
+    globalThis.electronBridge.getInitialSidebarBootstrap = async () => {
+      const bootstrap = await original();
+      return {
+        ...bootstrap,
+        globalStateEntries: [
+          ...(bootstrap.globalStateEntries ?? []).filter(entry =>
+            entry.key !== 'local-projects' &&
+            entry.key !== 'sidebar-project-thread-orders'
+          ),
+          {
+            key: 'local-projects',
+            value: {
+              [${JSON.stringify(localProjectId)}]: {
+                id: ${JSON.stringify(localProjectId)},
+                name: ${JSON.stringify(localProjectName)},
+                rootPaths: ${JSON.stringify(rootPaths)},
+                chatGptBacking: {
+                  projectId: ${JSON.stringify(providerProjectId)},
+                },
+              },
+            },
+          },
+          {
+            key: 'sidebar-project-thread-orders',
+            value: {
+              [${JSON.stringify(localProjectId)}]: {
+                threadIds: ${JSON.stringify(orderedThreadIds)},
+              },
+            },
+          },
+        ],
+      };
+    };
+    return true;
+  })()`);
+}
+
 async function switchToActivityTask(cdp, {
   title,
   threadId,
@@ -2742,6 +2816,141 @@ test('a Department project specialist can use its exact owning project repositor
   assert.equal(opened.status.targetURL, targetURL);
   assert.deepEqual(opened.opens, [targetURL]);
   assert.equal(opened.selected, 'true');
+});
+
+test('a multi-repository Department project uses its canonical repository', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #29｜核查 Clash 绕过自动选路的例外';
+  const threadId = '00000000-0000-4000-8000-000000000029';
+  const targetURL =
+    'https://github.com/smart-shadow/Development/issues/29';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '',
+  });
+  await installFloatingProjectSpecialistRow(cdp, {
+    title,
+    rowThreadKey: `local:${threadId}`,
+    project: {
+      projectId: 'project-development',
+      label: 'Development',
+      path: '/Users/test/Documents/Development',
+      rootPaths: [
+        '/Users/test/Documents/Development',
+        '/Users/test/Documents/Cabinet',
+      ],
+      threadKeys: [`local:${threadId}`],
+      gitRepos: [
+        {
+          ownerRepo: {
+            owner: 'smart-shadow',
+            repoName: 'Development',
+          },
+          root: '/Users/test/Documents/Development',
+          repoPath: '',
+        },
+        {
+          ownerRepo: {
+            owner: 'smart-shadow',
+            repoName: 'Cabinet',
+          },
+          root: '/Users/test/Documents/Cabinet',
+          repoPath: '',
+        },
+      ],
+    },
+  });
+
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  const opened = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    status: globalThis.__codexPlusSkill.status().issueNavigation,
+    opens: globalThis.__issueNavigationOpens.map(item => item.url),
+  })`));
+  assert.equal(opened.status.source, 'project-specialist-fallback');
+  assert.equal(opened.status.repositoryPath, 'smart-shadow/Development');
+  assert.equal(opened.status.targetURL, targetURL);
+  assert.deepEqual(opened.opens, [targetURL]);
+});
+
+test('a ChatGPT-linked Department project supplies its exact repository', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #739｜Issue 正文说人话排查与 EGM 复核';
+  const threadId = '00000000-0000-4000-8000-000000000739';
+  const linkedProjectId = '91a821ba-6784-4d3b-9259-7077b99fe4d1';
+  const providerProjectId = 'g-p-a56519f3daf48191b0674dc5743a4ef0';
+  const targetURL =
+    'https://github.com/smart-shadow/Cabinet/issues/739';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '',
+  });
+  await installFloatingLinkedDepartmentSpecialistRow(cdp, {
+    title,
+    rowThreadKey: `local:${threadId}`,
+    localProjectId: linkedProjectId,
+    localProjectName: 'Cabinet',
+    providerProjectId,
+    rootPaths: ['/Users/test/Documents/Cabinet'],
+    orderedThreadIds: [threadId],
+  });
+
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  const opened = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    status: globalThis.__codexPlusSkill.status().issueNavigation,
+    opens: globalThis.__issueNavigationOpens.map(item => item.url),
+  })`));
+  assert.equal(opened.status.source, 'project-specialist-fallback');
+  assert.equal(opened.status.repositoryPath, 'smart-shadow/Cabinet');
+  assert.equal(opened.status.targetURL, targetURL);
+  assert.deepEqual(opened.opens, [targetURL]);
+});
+
+test('a ChatGPT-linked project cannot borrow a thread outside its order', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #740｜不能借用 Cabinet 项目';
+  const threadId = '00000000-0000-4000-8000-000000000740';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '',
+  });
+  await installFloatingLinkedDepartmentSpecialistRow(cdp, {
+    title,
+    rowThreadKey: `local:${threadId}`,
+    localProjectId: '91a821ba-6784-4d3b-9259-7077b99fe4d1',
+    localProjectName: 'Cabinet',
+    providerProjectId: 'g-p-a56519f3daf48191b0674dc5743a4ef0',
+    rootPaths: ['/Users/test/Documents/Cabinet'],
+    orderedThreadIds: ['00000000-0000-4000-8000-000000000999'],
+  });
+
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'issue-binding-absent';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__issueNavigationOpens)',
+    )),
+    [],
+  );
 });
 
 test('a failed binding read cannot enable the project fallback', async t => {
