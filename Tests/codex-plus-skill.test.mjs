@@ -2654,25 +2654,89 @@ test('Activity View refreshes the sidebar catalog when task rows are unavailable
   );
 });
 
-test('ordinary, unbound and stale specialist navigation stay fail-closed', async t => {
+test('a Department project specialist can use its exact owning project repository', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #125｜博智科技专利布局、现有申请止损与项目专利管线';
+  const threadId = '00000000-0000-4000-8000-000000000125';
+  const targetURL =
+    'https://github.com/smart-shadow/Publication/issues/125';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/Users/test/Documents/Publication',
+  });
+  await cdp.evaluate(`(() => {
+    const row = document.createElement('div');
+    row.setAttribute('data-sidebar-cycle-item', '');
+    row.setAttribute('data-app-action-sidebar-thread-row', '');
+    row.setAttribute('data-app-action-sidebar-thread-selected', 'true');
+    row.setAttribute(
+      'data-app-action-sidebar-thread-id',
+      ${JSON.stringify(`local:${threadId}`)}
+    );
+    row.setAttribute(
+      'data-app-action-sidebar-thread-title',
+      ${JSON.stringify(title)}
+    );
+    row.setAttribute('aria-label', ${JSON.stringify(title)});
+
+    const project = {
+      projectId: 'project-publication',
+      label: 'Publication',
+      path: '/Users/test/Documents/Publication',
+      rootPaths: ['/Users/test/Documents/Publication'],
+      threadKeys: [${JSON.stringify(`local:${threadId}`)}],
+      gitRepos: [{
+        ownerRepo: {
+          owner: 'smart-shadow',
+          repoName: 'Publication',
+        },
+        root: '/Users/test/Documents/Publication',
+        repoPath: '',
+      }],
+    };
+    let fiber = {
+      memoizedProps: {group: project},
+      return: null,
+    };
+    for (let depth = 0; depth < 45; depth += 1) {
+      fiber = {memoizedProps: {}, return: fiber};
+    }
+    row.__reactFiber$fixture = fiber;
+    document.body.append(row);
+    return true;
+  })()`);
+
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  const opened = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    status: globalThis.__codexPlusSkill.status().issueNavigation,
+    opens: globalThis.__issueNavigationOpens.map(item => item.url),
+    selected: document.querySelector(
+      '#browser-tabs [role="tab"]'
+    ).getAttribute('aria-selected'),
+  })`));
+  assert.equal(opened.status.role, 'specialist');
+  assert.equal(opened.status.source, 'project-specialist-fallback');
+  assert.equal(opened.status.repositoryPath, 'smart-shadow/Publication');
+  assert.equal(opened.status.issueNumber, 125);
+  assert.equal(opened.status.targetURL, targetURL);
+  assert.deepEqual(opened.opens, [targetURL]);
+  assert.equal(opened.selected, 'true');
+});
+
+test('ordinary and unbound specialist navigation without a project stay fail-closed', async t => {
   const {cdp} = await launchRuntime(t);
   const title = '专员 #68｜没有可靠绑定的任务';
   await installIssueNavigationFixture(cdp, {
     title,
     threadId: '00000000-0000-4000-8000-000000000168',
     catalogCwd: '/Users/test/Projects/codex-plus',
-    project: {
-      projectId: 'project-codex-plus',
-      label: 'codex-plus',
-      path: '/work/codex-plus',
-      rootPaths: ['/work/codex-plus'],
-      threadKeys: ['local:00000000-0000-4000-8000-000000000168'],
-      gitRepos: [{
-        ownerRepo: {owner: 'felixlark', repoName: 'codex-plus'},
-        root: '/work/codex-plus',
-        repoPath: '',
-      }],
-    },
   });
   await cdp.evaluate(RUNTIME);
 
@@ -2773,6 +2837,70 @@ test('ordinary, unbound and stale specialist navigation stay fail-closed', async
         lastResult: 'ordinary-task',
       },
     },
+  );
+});
+
+test('a project group that omits the specialist thread cannot supply a fallback', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #126｜不能借用无关项目';
+  const threadId = '00000000-0000-4000-8000-000000000126';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/Users/test/Documents/Unrelated',
+  });
+  await cdp.evaluate(`(() => {
+    const row = document.createElement('div');
+    row.setAttribute('data-sidebar-cycle-item', '');
+    row.setAttribute('data-app-action-sidebar-thread-row', '');
+    row.setAttribute('data-app-action-sidebar-thread-selected', 'true');
+    row.setAttribute(
+      'data-app-action-sidebar-thread-id',
+      ${JSON.stringify(`local:${threadId}`)}
+    );
+    row.setAttribute(
+      'data-app-action-sidebar-thread-title',
+      ${JSON.stringify(title)}
+    );
+    row.setAttribute('aria-label', ${JSON.stringify(title)});
+
+    const project = {
+      projectId: 'project-publication',
+      label: 'Publication',
+      path: '/Users/test/Documents/Publication',
+      rootPaths: ['/Users/test/Documents/Publication'],
+      threadKeys: [
+        'local:00000000-0000-4000-8000-000000000999',
+      ],
+      gitRepos: [{
+        ownerRepo: {
+          owner: 'smart-shadow',
+          repoName: 'Publication',
+        },
+        root: '/Users/test/Documents/Publication',
+        repoPath: '',
+      }],
+    };
+    row.__reactFiber$fixture = {
+      memoizedProps: {group: project},
+      return: null,
+    };
+    document.body.append(row);
+    return true;
+  })()`);
+
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'issue-binding-absent';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__issueNavigationOpens)',
+    )),
+    [],
   );
 });
 

@@ -593,16 +593,29 @@
     return [...new Set(rows.map(threadIDFromRow).filter(Boolean))];
   }
 
-  function reactGroup(header) {
-    const key = header && Object.keys(header).find(
+  function reactGroup(element, requiredThreadKey = "") {
+    const key = element && Object.keys(element).find(
       name => name.startsWith("__reactFiber$")
     );
-    let fiber = key ? header[key] : null;
-    for (let depth = 0; fiber && depth < 40; depth += 1, fiber = fiber.return) {
-      const group = fiber.memoizedProps?.group;
-      if (group && Array.isArray(group.threadKeys)) return group;
+    let fiber = key ? element[key] : null;
+    let fallback = null;
+    const wantedThreadKey = requiredThreadKey.trim().toLowerCase();
+    for (let depth = 0; fiber && depth < 80; depth += 1, fiber = fiber.return) {
+      const groups = [
+        fiber.memoizedProps?.group,
+        fiber.memoizedProps?.project?.group,
+      ];
+      for (const group of groups) {
+        if (!group || !Array.isArray(group.threadKeys)) continue;
+        if (!wantedThreadKey) return group;
+        const containsThread = group.threadKeys.some(threadKey =>
+          String(threadKey ?? "").trim().toLowerCase() === wantedThreadKey
+        );
+        if (containsThread) return group;
+        fallback ??= group;
+      }
     }
-    return null;
+    return wantedThreadKey ? null : fallback;
   }
 
   function sidebarProjectGroups(rows = []) {
@@ -614,10 +627,12 @@
       const container = row.closest?.(
         "[data-sidebar-project-container-id]"
       );
+      const threadKey =
+        row.getAttribute?.("data-app-action-sidebar-thread-id") ?? "";
       add(reactGroup(container?.querySelector?.(
         "[data-app-action-sidebar-project-label]" +
         "[data-app-action-sidebar-project-row]"
-      )));
+      ), threadKey) ?? reactGroup(row, threadKey));
     }
     return [...groups.values()];
   }
@@ -967,7 +982,29 @@
         return {target: null, reason: identity.reason};
       }
       const binding = await issueBindingForThread(identity.threadId, title);
-      if (!binding.target) return binding;
+      if (!binding.target) {
+        if (binding.reason !== "issue-binding-absent") return binding;
+        const repository = projectIssueRepository(identity);
+        if (!repository) return binding;
+        const issueNumber = Number(specialist[1]);
+        const targetURL =
+          `https://github.com/${repository.repositoryPath}` +
+          `/issues/${issueNumber}`;
+        return {
+          target: {
+            role: "specialist",
+            kind: "issue",
+            source: "project-specialist-fallback",
+            subject: `#${issueNumber}`,
+            repositoryPath: repository.repositoryPath,
+            issueNumber,
+            targetURL,
+            url: targetURL,
+            tabLabel: null,
+          },
+          reason: null,
+        };
+      }
       if (binding.target.issueNumber !== Number(specialist[1])) {
         return {target: null, reason: "issue-binding-number-mismatch"};
       }

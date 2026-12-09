@@ -11,7 +11,7 @@ Codex Plus 是 Smart Shadow 受管 Codex 的页面增强源码与可安装 Skill
 
 Smart Shadow App 只负责唯一受管 Codex 宿主、CDP 注入和标题栏“重载 Codex Plus”。日期时间、`Command+T` 分屏、设置面板、主管/专员 GitHub Issue 导航、Projects 区待决/未读优先排序、项目新任务自动分屏、贪吃蛇等页面功能在本仓迭代，更新 Skill 后不需要重装 App。
 
-消息时间优先使用 Codex 官方逐条起止时间；长回合没有可见原生时间时，显示真实回合时间的可见标记，不生成假时间。GitHub Issue 导航先按稳定标签身份和 webview URL 查找唯一目标，已有标签直接复用，多个同目标只记录、不自动清理。
+消息时间优先使用 Codex 官方逐条起止时间；长回合没有可见原生时间时，显示真实回合时间的可见标记，不生成假时间。GitHub Issue 导航先按稳定标签身份和 webview URL 查找唯一目标，已有标签直接复用，多个同目标只记录、不自动清理。专员缺少标题绑定时，只有原生项目组与当前线程、唯一 GitHub 仓库三项都核实一致，才按项目组仓库和标题编号打开详情。
 
 `install-skill` 安装后会自动点击“重载 Codex Plus”，并等到 Smart Shadow 返回 `Codex Plus <版本> 已重载`。Smart Shadow 未运行、受管 Codex 页面未就绪或重载失败时，命令会报错，不能把仅安装成功当作已经生效。
 
