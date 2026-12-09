@@ -2304,8 +2304,13 @@ test('Activity View uses the visible main-thread identity for same-title switche
         url: 'https://github.com/example/beta/issues/67',
         tabLabel: 'Issue #67 · example/beta',
         taskTitle: title,
+        threadId: '00000000-0000-4000-8000-000000000179',
         phase: 'opened',
         lastResult: 'opened',
+        tabMatchCount: 1,
+        tabMatchIDs: ['browser-tab-2'],
+        tabMatchURLs: ['https://github.com/example/beta/issues/67'],
+        tabMatchSources: [['opened']],
       },
     },
   );
@@ -3799,5 +3804,405 @@ test('switching tasks preserves a redirect claim while its webview remains', asy
       opens: 2,
       tabs: [{id: first.tabID, selected: 'true'}],
     },
+  );
+});
+
+test('a deep-linked specialist recovers a unique visible message thread identity', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #728｜五列 Project 状态机与 Lean 验收';
+  const threadId = '00000000-0000-4000-8000-000000000728';
+  const targetURL = 'https://github.com/smart-shadow/Cabinet/issues/728';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    mainThreadId: '',
+    catalogCwd: '/work/smart-shadow',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await cdp.evaluate(`(() => {
+    const area = document.createElement('div');
+    area.dataset.appShellFocusArea = 'main';
+    area.style.cssText =
+      'position:fixed;left:10px;top:10px;width:600px;height:60px';
+    const message = document.createElement('div');
+    message.setAttribute(
+      'data-response-update-thread',
+      ${JSON.stringify(threadId)}
+    );
+    message.setAttribute(
+      'data-response-update-item',
+      'msg_deep_link_fixture'
+    );
+    message.textContent = '当前任务正文';
+    message.style.cssText = 'width:600px;height:40px';
+    area.append(message);
+    document.body.append(area);
+    return true;
+  })()`);
+
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened' &&
+      status.issueNavigation?.targetURL === targetURL;
+  });
+
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens.map(item => item.url),
+      tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+        .map(tab => ({
+          id: tab.closest('[data-tab-id]')?.getAttribute('data-tab-id'),
+          selected: tab.getAttribute('aria-selected'),
+        })),
+    })`)),
+    {
+      opens: [targetURL],
+      tabs: [{id: 'browser-tab-1', selected: 'true'}],
+    },
+  );
+});
+
+test('a remounted unique target tab is reused without opening another', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜重挂载标签复用';
+  const threadId = '00000000-0000-4000-8000-000000000729';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await cdp.evaluate(`(() => {
+    document.querySelector('#show-tabs').style.display = 'none';
+    document.querySelector('#right-panel-fixture').style.display = 'block';
+    document.querySelector('#browser-tabs').style.display = 'block';
+    globalThis.__addBrowserTab(
+      ${JSON.stringify(targetURL)},
+      'Issue #67 · example/alpha'
+    );
+    const shell = document.querySelector('#browser-tabs [data-tab-id]');
+    const tabID = shell.getAttribute('data-tab-id');
+    globalThis.__activateBrowserTab(shell.querySelector('[role="tab"]'));
+    shell.remove();
+    setTimeout(() => {
+      document.querySelector('#browser-tabs').append(shell);
+    }, 350);
+    globalThis.__remountedTabID = tabID;
+    return true;
+  })()`);
+
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'selected';
+  });
+
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens,
+      tabID: globalThis.__remountedTabID,
+      tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+        .map(tab => ({
+          id: tab.closest('[data-tab-id]')?.getAttribute('data-tab-id'),
+          selected: tab.getAttribute('aria-selected'),
+        })),
+    })`)),
+    {
+      opens: [],
+      tabID: 'browser-tab-1',
+      tabs: [{id: 'browser-tab-1', selected: 'true'}],
+    },
+  );
+});
+
+test('a late readable webview URL still reuses its existing tab', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜URL 晚到复用';
+  const threadId = '00000000-0000-4000-8000-000000000731';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await cdp.evaluate(`(() => {
+    document.querySelector('#show-tabs').style.display = 'none';
+    document.querySelector('#right-panel-fixture').style.display = 'block';
+    document.querySelector('#browser-tabs').style.display = 'block';
+    globalThis.__addBrowserTab(
+      ${JSON.stringify(targetURL)},
+      'Issue #67 · example/alpha'
+    );
+    const webview = [...document.querySelectorAll(
+      '#browser-pages webview[data-browser-sidebar-browser-tab-id]'
+    )].at(-1);
+    const originalGetURL = webview.getURL;
+    let readable = false;
+    webview.getURL = () => {
+      if (!readable) throw new Error('webview-not-ready');
+      return originalGetURL();
+    };
+    globalThis.__activateBrowserTab(
+      document.querySelector('#browser-tabs [role="tab"]')
+    );
+    setTimeout(() => {
+      readable = true;
+    }, 350);
+    return true;
+  })()`);
+
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'selected';
+  });
+
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens,
+      tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+        .map(tab => ({
+          id: tab.closest('[data-tab-id]')?.getAttribute('data-tab-id'),
+          selected: tab.getAttribute('aria-selected'),
+        })),
+    })`)),
+    {
+      opens: [],
+      tabs: [{id: 'browser-tab-1', selected: 'true'}],
+    },
+  );
+});
+
+test('multiple target tabs are reported and not duplicated', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜多个同目标标签';
+  const threadId = '00000000-0000-4000-8000-000000000730';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await cdp.evaluate(`(() => {
+    document.querySelector('#show-tabs').style.display = 'none';
+    document.querySelector('#right-panel-fixture').style.display = 'block';
+    document.querySelector('#browser-tabs').style.display = 'block';
+    globalThis.__addBrowserTab(
+      ${JSON.stringify(targetURL)},
+      'Issue #67 · example/alpha'
+    );
+    globalThis.__addBrowserTab(
+      ${JSON.stringify(targetURL)},
+      'Issue #67 · example/alpha'
+    );
+    const tabs = [...document.querySelectorAll('#browser-tabs [role="tab"]')];
+    globalThis.__activateBrowserTab(tabs[1]);
+    return true;
+  })()`);
+
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult ===
+      'multiple-target-tabs';
+  });
+
+  const state = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens,
+    status: globalThis.__codexPlusSkill.status().issueNavigation,
+    tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+      .map(tab => ({
+        id: tab.closest('[data-tab-id]')?.getAttribute('data-tab-id'),
+        selected: tab.getAttribute('aria-selected'),
+      })),
+  })`));
+  assert.deepEqual(state.opens, []);
+  assert.equal(state.status.tabMatchCount, 2);
+  assert.deepEqual(state.status.tabMatchIDs, [
+    'browser-tab-1',
+    'browser-tab-2',
+  ]);
+  assert.deepEqual(state.status.tabMatchURLs, [targetURL, targetURL]);
+  assert.deepEqual(state.status.tabMatchSources, [
+    ['url', 'webview'],
+    ['url', 'webview'],
+  ]);
+  assert.deepEqual(state.tabs, [
+    {id: 'browser-tab-1', selected: 'false'},
+    {id: 'browser-tab-2', selected: 'true'},
+  ]);
+});
+
+test('an unrelated unreadable tab does not block Issue navigation', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜无关加载标签不阻塞';
+  const threadId = '00000000-0000-4000-8000-000000000199';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await cdp.evaluate(`(() => {
+    globalThis.__addBrowserTab(
+      'https://example.test/unrelated',
+      'Unrelated'
+    );
+    const shell = [...document.querySelectorAll(
+      '#browser-tabs [data-tab-id]'
+    )].at(-1);
+    const webview = document.querySelector(
+      'webview[data-browser-sidebar-browser-tab-id="' +
+      shell.dataset.tabId + '"]'
+    );
+    webview.getURL = () => {
+      throw new Error('webview-not-ready');
+    };
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened' &&
+      status.issueNavigation?.targetURL === targetURL;
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__issueNavigationOpens.map(item => item.url))',
+    )),
+    [targetURL],
+  );
+});
+
+test('an about:blank webview still reuses its existing Issue tab', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜about blank 复用';
+  const threadId = '00000000-0000-4000-8000-000000000733';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await cdp.evaluate(`(() => {
+    document.querySelector('#show-tabs').style.display = 'none';
+    document.querySelector('#right-panel-fixture').style.display = 'block';
+    document.querySelector('#browser-tabs').style.display = 'block';
+    globalThis.__addBrowserTab(
+      ${JSON.stringify(targetURL)},
+      'Issue #67 · example/alpha'
+    );
+    const webview = [...document.querySelectorAll(
+      '#browser-pages webview[data-browser-sidebar-browser-tab-id]'
+    )].at(-1);
+    const originalGetURL = webview.getURL;
+    let readable = false;
+    webview.getURL = () => readable ? originalGetURL() : 'about:blank';
+    globalThis.__activateBrowserTab(
+      document.querySelector('#browser-tabs [role="tab"]')
+    );
+    setTimeout(() => {
+      readable = true;
+    }, 350);
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'selected';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__issueNavigationOpens)',
+    )),
+    [],
+  );
+});
+
+test('a hidden other-conversation cache does not become the target tab', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜隐藏缓存不冒充目标';
+  const threadId = '00000000-0000-4000-8000-000000000734';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await cdp.evaluate(`(() => {
+    document.querySelector('#show-tabs').style.display = 'none';
+    document.querySelector('#right-panel-fixture').style.display = 'block';
+    document.querySelector('#browser-tabs').style.display = 'block';
+    globalThis.__addBrowserTab('https://example.test/current', 'Current');
+    const hidden = document.createElement('webview');
+    hidden.setAttribute('data-browser-sidebar-browser-tab-id', 'hidden-cache');
+    hidden.setAttribute(
+      'data-browser-sidebar-conversation-id',
+      'other-conversation'
+    );
+    hidden.getURL = () => ${JSON.stringify(targetURL)};
+    document.querySelector('#browser-pages').append(hidden);
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened' &&
+      status.issueNavigation?.targetURL === targetURL;
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__issueNavigationOpens.map(item => item.url))',
+    )),
+    [targetURL],
   );
 });

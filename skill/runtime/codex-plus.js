@@ -476,6 +476,9 @@
   function normalizedBrowserURL(value) {
     try {
       const url = new URL(value);
+      if (url.protocol !== "http:" && url.protocol !== "https:") {
+        return "";
+      }
       return `${url.origin}${url.pathname.replace(/\/+$/u, "")}`;
     } catch {
       return "";
@@ -514,7 +517,26 @@
         if (id) ids.push(id);
       }
     }
-    return [...new Set(mainIDs.length ? mainIDs : unclassifiedIDs)];
+    const directIDs = [...new Set(
+      mainIDs.length ? mainIDs : unclassifiedIDs
+    )];
+    if (directIDs.length) return directIDs;
+
+    const messageIDs = [];
+    for (const area of [...document.querySelectorAll(
+      '[data-app-shell-focus-area="main"]'
+    )].filter(rightPanelSurfaceVisible)) {
+      for (const node of area.querySelectorAll(
+        "[data-response-update-thread]"
+      )) {
+        if (!rightPanelSurfaceVisible(node)) continue;
+        const id = threadID(
+          node.getAttribute("data-response-update-thread")
+        );
+        if (id) messageIDs.push(id);
+      }
+    }
+    return [...new Set(messageIDs)];
   }
 
   function activityThreadID(button) {
@@ -1163,25 +1185,55 @@
       ?.getAttribute("data-tab-id") ?? "";
   }
 
+  function browserTabElements() {
+    return browserTabStripSurfaces().flatMap(strip =>
+      [...strip.querySelectorAll('[role="tab"]')]
+    );
+  }
+
+  function browserTabElementByID(tabID) {
+    if (!tabID) return null;
+    return browserTabElements().find(tab =>
+      browserTabID(tab) === tabID
+    ) ?? null;
+  }
+
+  function browserTabWebviewByID(tabID) {
+    if (!tabID) return null;
+    return [...document.querySelectorAll(
+      "webview[data-browser-sidebar-browser-tab-id]"
+    )].find(
+      view => view.getAttribute(
+        "data-browser-sidebar-browser-tab-id"
+      ) === tabID
+    ) ?? null;
+  }
+
+  function browserTabURLByID(tabID) {
+    const webview = browserTabWebviewByID(tabID);
+    try {
+      return normalizedBrowserURL(
+        webview?.getURL?.() ?? webview?.src ?? ""
+      );
+    } catch {
+      return "";
+    }
+  }
+
   function browserTabWebview(tab) {
     const tabID = browserTabID(tab);
-    return tabID
-      ? [...document.querySelectorAll(
-        "webview[data-browser-sidebar-browser-tab-id]"
-      )].find(
-        view => view.getAttribute(
-          "data-browser-sidebar-browser-tab-id"
-        ) === tabID
-      ) ?? null
-      : null;
+    return tabID ? browserTabWebviewByID(tabID) : null;
   }
 
   function browserTabIDs() {
-    return new Set(browserTabs().map(browserTabID).filter(Boolean));
+    return browserTabIDsInDocument()
+      ?? new Set(
+        browserTabElements().map(browserTabID).filter(Boolean)
+      );
   }
 
   function newBrowserTabs(tabsBefore) {
-    return browserTabs()
+    return browserTabElements()
       .filter(tab => {
         const tabID = browserTabID(tab);
         return tabID && !tabsBefore.has(tabID);
@@ -1206,6 +1258,54 @@
     } catch {
       return false;
     }
+  }
+
+  function browserTabURLPending(tab) {
+    const webview = browserTabWebview(tab);
+    if (!webview) return false;
+    try {
+      return !normalizedBrowserURL(
+        webview.getURL?.() ?? webview.src ?? ""
+      );
+    } catch {
+      return true;
+    }
+  }
+
+  function expectedIssueTabLabel(task) {
+    if (task.tabLabel) return task.tabLabel;
+    if (
+      task.kind === "issue"
+      && task.issueNumber
+      && task.repositoryPath
+    ) {
+      return `Issue #${task.issueNumber} · ${task.repositoryPath}`;
+    }
+    return null;
+  }
+
+  function browserTabMayMatchTask(task, tab) {
+    const tabID = browserTabID(tab);
+    const webview = browserTabWebview(tab);
+    if (!browserTabMatchesConversation(task, webview)) return false;
+    const claim = tabID ? issueTargetByTabID.get(tabID) : null;
+    if (
+      claim?.targetURL === normalizedBrowserURL(task.targetURL)
+    ) {
+      return true;
+    }
+    return expectedIssueTabLabel(task)
+      && tab.getAttribute("aria-label")?.trim()
+        === expectedIssueTabLabel(task);
+  }
+
+  function browserTabMatchesConversation(task, webview) {
+    const conversation = webview?.getAttribute(
+      "data-browser-sidebar-conversation-id"
+    );
+    return !task.threadId
+      || !conversation
+      || conversation === task.threadId;
   }
 
   function claimIssueTabTarget(tab, targetURL, {pending = false} = {}) {
@@ -1301,9 +1401,9 @@
     return claim;
   }
 
-  function issueTab(task, tabsBefore = null) {
+  function issueTabCandidateState(task) {
     const targetURL = normalizedBrowserURL(task.targetURL);
-    const tabs = browserTabs();
+    const matches = new Map();
     const openTabIDs = browserTabIDsInDocument();
     if (openTabIDs) {
       for (const [tabID, claim] of issueTargetByTabID) {
@@ -1313,43 +1413,94 @@
       }
     }
 
-    for (const tab of tabs) {
-      const tabID = browserTabID(tab);
-      const pending = Boolean(tabID && tabsBefore?.has(tabID));
-      const claimed = tabID ? issueTargetByTabID.get(tabID) : null;
-      if (claimed?.targetURL === targetURL) {
-        if (pending && browserTabIsLoadingMainFrame(tab)) {
-          claimed.locked = false;
-        }
-        claimed.attach?.();
-        const currentURL = browserTabURL(tab);
-        if (
-          !claimed.locked ||
-          !currentURL ||
-          currentURL === claimed.canonicalURL
-        ) {
-          return tab;
-        }
-        claimed.dispose?.();
+    const add = (tabID, source) => {
+      if (!tabID) return;
+      const current = matches.get(tabID) ?? {
+        tabID,
+        tab: browserTabElementByID(tabID),
+        webview: browserTabWebviewByID(tabID),
+        sources: new Set(),
+      };
+      current.tab ??= browserTabElementByID(tabID);
+      current.webview ??= browserTabWebviewByID(tabID);
+      current.sources.add(source);
+      matches.set(tabID, current);
+    };
+
+    for (const [tabID, claim] of issueTargetByTabID) {
+      if (claim.targetURL !== targetURL) continue;
+      const webview = browserTabWebviewByID(tabID);
+      if (!browserTabMatchesConversation(task, webview)) {
+        claim.dispose?.();
         issueTargetByTabID.delete(tabID);
+        continue;
       }
-      const webview = browserTabWebview(tab);
-      let currentURL = "";
-      try {
-        currentURL = webview?.getURL?.() ?? webview?.src ?? "";
-      } catch {}
+      const currentURL = browserTabURLByID(tabID);
       if (
-        normalizedBrowserURL(currentURL) === targetURL ||
-        (
-          task.kind === "issues" &&
-          tab.getAttribute("aria-label")?.trim() === task.tabLabel
-        )
+        claim.locked
+        && currentURL
+        && currentURL !== claim.canonicalURL
       ) {
-        claimIssueTabTarget(tab, targetURL, {pending});
-        return tab;
+        claim.dispose?.();
+        issueTargetByTabID.delete(tabID);
+        continue;
+      }
+      claim.attach?.();
+      add(tabID, "claim");
+    }
+
+    for (const tab of browserTabElements()) {
+      const tabID = browserTabID(tab);
+      const webview = browserTabWebviewByID(tabID);
+      if (!browserTabMatchesConversation(task, webview)) continue;
+      const currentURL = browserTabURLByID(tabID);
+      const tabLabel = expectedIssueTabLabel(task);
+      if (currentURL === targetURL) {
+        add(tabID, "url");
+      } else if (
+        !currentURL
+        && tabLabel
+        && tab.getAttribute("aria-label")?.trim() === tabLabel
+      ) {
+        add(tabID, "label");
       }
     }
-    return null;
+
+    for (const webview of document.querySelectorAll(
+      "webview[data-browser-sidebar-browser-tab-id]"
+    )) {
+      const tabID = webview.getAttribute(
+        "data-browser-sidebar-browser-tab-id"
+      );
+      if (!browserTabMatchesConversation(task, webview)) continue;
+      let currentURL = "";
+      try {
+        currentURL = normalizedBrowserURL(
+          webview.getURL?.() ?? webview.src ?? ""
+        );
+      } catch {}
+      if (currentURL === targetURL) add(tabID, "webview");
+    }
+
+    return {
+      targetURL,
+      matches: [...matches.values()].map(match => ({
+        ...match,
+        sources: [...match.sources],
+        selected: match.tab?.getAttribute("aria-selected") === "true",
+      })),
+    };
+  }
+
+  function issueTab(task, pendingIDs = null) {
+    const state = issueTabCandidateState(task);
+    if (state.matches.length !== 1) return null;
+    const match = state.matches[0];
+    if (!match.tab) return null;
+    claimIssueTabTarget(match.tab, state.targetURL, {
+      pending: Boolean(pendingIDs?.has(match.tabID)),
+    });
+    return match.tab;
   }
 
   function waitForOpenedIssueTab(task, tabsBefore, timeout = 5_000) {
@@ -1448,22 +1599,76 @@
 
   async function ensureIssueTab(task) {
     showBrowserTabs();
-    const tabsReady = await waitForCondition(
+    const surface = await waitForCondition(
       () => {
         showBrowserTabs();
-        return browserTabsReady();
+        const state = issueTabCandidateState(task);
+        if (state.matches.length) return state;
+        if (browserTabElements().some(tab =>
+          browserTabMayMatchTask(task, tab)
+          && browserTabURLPending(tab)
+        )) return null;
+        return browserTabsReady() ? state : null;
       },
       5_000
     );
     if (disposed || issueNavigationTask !== task) return;
-    if (!tabsReady) {
+    if (!surface) {
       task.phase = "failed";
       task.lastResult = "tabs-not-ready";
       return;
     }
 
-    const existing = issueTab(task);
-    if (existing) {
+    const recordMatches = state => {
+      task.tabMatchCount = state.matches.length;
+      task.tabMatchIDs = state.matches.map(match => match.tabID);
+      task.tabMatchURLs = state.matches.map(match =>
+        browserTabURLByID(match.tabID)
+      );
+      task.tabMatchSources = state.matches.map(match => match.sources);
+    };
+    recordMatches(surface);
+
+    if (surface.matches.length > 1) {
+      task.phase = "ambiguous";
+      task.lastResult = "multiple-target-tabs";
+      return;
+    }
+
+    if (surface.matches.length === 1) {
+      const resolved = await waitForCondition(
+        () => {
+          const state = issueTabCandidateState(task);
+          if (state.matches.length !== 1) return { state };
+          const tab = state.matches[0].tab;
+          if (!tab) return null;
+          tab.scrollIntoView?.({
+            block: "nearest",
+            inline: "nearest",
+          });
+          return rightPanelSurfaceVisible(tab) ? { state } : null;
+        },
+        5_000
+      );
+      if (disposed || issueNavigationTask !== task) return;
+      if (!resolved) {
+        task.phase = "failed";
+        task.lastResult = "tab-ui-not-mounted";
+        return;
+      }
+      recordMatches(resolved.state);
+      if (resolved.state.matches.length > 1) {
+        task.phase = "ambiguous";
+        task.lastResult = "multiple-target-tabs";
+        return;
+      }
+      const existing = resolved.state.matches[0]?.tab ?? null;
+      if (!existing) {
+        task.phase = "failed";
+        task.lastResult = "tab-ui-not-mounted";
+        return;
+      }
+      claimIssueTabTarget(existing, surface.targetURL);
       const selected = existing.getAttribute("aria-selected") === "true";
       activateIssueTab(existing);
       task.phase = selected ? "selected" : "switched";
@@ -1489,6 +1694,10 @@
       task.lastResult = "tab-not-found";
       return;
     }
+    task.tabMatchCount = 1;
+    task.tabMatchIDs = [browserTabID(opened)].filter(Boolean);
+    task.tabMatchURLs = [browserTabURL(opened)];
+    task.tabMatchSources = [["opened"]];
     activateIssueTab(opened);
     task.phase = "opened";
     task.lastResult = "opened";
@@ -1541,6 +1750,7 @@
     const task = {
       ...resolution.target,
       taskTitle: title,
+      threadId: mainThreadId,
       phase: "pending",
       lastResult: null,
     };
@@ -1925,12 +2135,15 @@
     if (record.type === "attributes") {
       return record.target.hasAttribute(
         "data-above-composer-conversation-id"
+      ) || record.target.hasAttribute(
+        "data-response-update-thread"
       );
     }
     if (record.type !== "childList") return false;
     const selector =
       '[data-pip-anchor-host="codex-main-thread"],' +
-      "[data-above-composer-conversation-id]";
+      "[data-above-composer-conversation-id]," +
+      "[data-response-update-thread]";
     return [...record.addedNodes, ...record.removedNodes].some(node =>
       node.nodeType === Node.ELEMENT_NODE &&
       (node.matches(selector) || node.querySelector(selector))
@@ -1965,7 +2178,10 @@
     const mainRoot = document.querySelector("#root") ?? document.body;
     mainThreadObserver.observe(mainRoot, {
       attributes: true,
-      attributeFilter: ["data-above-composer-conversation-id"],
+      attributeFilter: [
+        "data-above-composer-conversation-id",
+        "data-response-update-thread",
+      ],
       childList: true,
       subtree: true,
     });
