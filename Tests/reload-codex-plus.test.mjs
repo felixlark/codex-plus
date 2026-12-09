@@ -4,6 +4,7 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -80,4 +81,38 @@ test('reload-codex-plus reports the SmartShadow reload failure', t => {
   });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /发现 3 个 Codex 主页面，拒绝猜测/);
+});
+
+test('reload-codex-plus finds the nested SwiftUI toolbar AX button', () => {
+  const source = readFileSync(reloadScript, 'utf8');
+
+  assert.match(source, /on collectReloadButtons/u);
+  assert.match(
+    source,
+    /value of attribute "AXIdentifier" of candidateElement/u,
+  );
+  assert.match(source, /identifierValue is "reload-codex-plus"/u);
+  assert.match(source, /发现多个“重载 Codex Plus”按钮，拒绝猜测/u);
+});
+
+test('reload-codex-plus AppleScript blocks compile', t => {
+  const source = readFileSync(reloadScript, 'utf8');
+  const blocks = [
+    ...source.matchAll(/<<'APPLESCRIPT'\n([\s\S]*?)\nAPPLESCRIPT/gu),
+  ].map(match => match[1]);
+  assert.equal(blocks.length, 2);
+
+  const base = mkdtempSync(path.join(os.tmpdir(), 'codex-plus-applescript-'));
+  t.after(() => rmSync(base, {recursive: true, force: true}));
+  for (const [index, block] of blocks.entries()) {
+    const sourcePath = path.join(base, `block-${index}.applescript`);
+    const compiledPath = path.join(base, `block-${index}.scpt`);
+    writeFileSync(sourcePath, block);
+    const result = spawnSync(
+      'osacompile',
+      ['-o', compiledPath, sourcePath],
+      {encoding: 'utf8'},
+    );
+    assert.equal(result.status, 0, result.stderr);
+  }
 });
