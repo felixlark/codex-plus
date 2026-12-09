@@ -2489,6 +2489,7 @@
     issueTargetByTabID.clear();
     rejectedIssueTabIDs.clear();
     globalThis.__codexPlusProjectOrder?.dispose?.();
+    globalThis.__codexPlusSupervisorRelay?.dispose?.();
     globalThis.__codexPlusPinProjectBoard?.dispose?.();
     style.remove();
     notice?.remove();
@@ -2531,6 +2532,8 @@
         game: game?.status?.() ?? null,
         projectOrder:
           globalThis.__codexPlusProjectOrder?.status?.() ?? null,
+        supervisorRelay:
+          globalThis.__codexPlusSupervisorRelay?.status?.() ?? null,
         pinProjectBoard:
           globalThis.__codexPlusPinProjectBoard?.status?.() ?? null,
         newTaskSplit: {
