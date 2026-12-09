@@ -3086,6 +3086,10 @@
       && value === `Issues · ${task.repositoryPath}`;
   }
 
+  function rejectedIssueTabKey(tabID, targetURL) {
+    return `${tabID}\n${normalizedBrowserURL(targetURL)}`;
+  }
+
   function browserTabMayMatchTask(task, tab) {
     const tabID = browserTabID(tab);
     const claim = tabID ? issueTargetByTabID.get(tabID) : null;
@@ -3094,7 +3098,9 @@
     ) {
       return true;
     }
-    return !rejectedIssueTabIDs.has(tabID)
+    return !rejectedIssueTabIDs.has(
+      rejectedIssueTabKey(tabID, task.targetURL)
+    )
       && browserTabVisible(tab)
       && issueTabLabelMatches(
         task,
@@ -3259,7 +3265,9 @@
         add(tabID, "url");
       } else if (
         !currentURL
-        && !rejectedIssueTabIDs.has(tabID)
+        && !rejectedIssueTabIDs.has(
+          rejectedIssueTabKey(tabID, targetURL)
+        )
         && browserTabVisible(tab)
         && issueTabLabelMatches(
           task,
@@ -3550,7 +3558,9 @@
         }
         if (!verified) {
           releaseLabelClaim();
-          rejectedIssueTabIDs.add(labelTabID);
+          rejectedIssueTabIDs.add(
+            rejectedIssueTabKey(labelTabID, surface.targetURL)
+          );
           await openIssueTab(task, new Set([labelTabID]));
           return;
         }
