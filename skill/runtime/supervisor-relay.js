@@ -489,7 +489,7 @@
   }
 
   function comparableEditorText(value) {
-    return normalizedEditorText(value).replace(/\n{3,}/gu, "\n\n");
+    return normalizedEditorText(value).replace(/\s+/gu, " ").trim();
   }
 
   function sameEditorText(left, right) {
