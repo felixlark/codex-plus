@@ -83,6 +83,7 @@
   let timelineResizeObserver = null;
   let timelineScrollListener = null;
   let timelineResizeListener = null;
+  let timelineRetryListener = null;
   const timelineTurnItems = new Map();
   const timelineTurnRequests = new Map();
   const timelineTurnSignatures = new Map();
@@ -1109,6 +1110,21 @@
     return request.promise;
   }
 
+  function retryTimelineFailures() {
+    if (
+      disposed
+      || !timelineTurnFailures.size
+      || document.visibilityState === "hidden"
+    ) {
+      return;
+    }
+    for (const turnIDValue of timelineTurnFailures) {
+      timelineTurnSignatures.delete(turnIDValue);
+    }
+    timelineTurnFailures.clear();
+    scheduleTimeline();
+  }
+
   function applyMessageTimes() {
     if (disposed || !settings.alwaysVisible) return;
     const transcript = transcriptForTimeline();
@@ -1647,6 +1663,19 @@
         timelineResizeListener
       );
       timelineResizeListener = null;
+      timelineRetryListener && window.removeEventListener(
+        "focus",
+        timelineRetryListener
+      );
+      timelineRetryListener && document.removeEventListener(
+        "visibilitychange",
+        timelineRetryListener
+      );
+      timelineRetryListener && window.removeEventListener(
+        "pointerdown",
+        timelineRetryListener
+      );
+      timelineRetryListener = null;
       timelineResizeObserver?.disconnect();
       timelineResizeObserver = null;
       if (timelineFrame !== null) cancelAnimationFrame(timelineFrame);
@@ -1705,6 +1734,12 @@
   document.addEventListener("scroll", timelineScrollListener, true);
   timelineResizeListener = timelineScrollListener;
   window.addEventListener("resize", timelineResizeListener);
+  timelineRetryListener = retryTimelineFailures;
+  window.addEventListener("focus", timelineRetryListener);
+  document.addEventListener("visibilitychange", timelineRetryListener);
+  window.addEventListener("pointerdown", timelineRetryListener, {
+    passive: true,
+  });
   observer = new MutationObserver(() => {
     if (applyTimer === null) {
       applyTimer = setTimeout(() => {

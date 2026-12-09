@@ -1311,14 +1311,12 @@
 
   function browserTabMayMatchTask(task, tab) {
     const tabID = browserTabID(tab);
-    const webview = browserTabWebview(tab);
     const claim = tabID ? issueTargetByTabID.get(tabID) : null;
     if (
       claim?.targetURL === normalizedBrowserURL(task.targetURL)
     ) {
       return true;
     }
-    if (!browserTabMatchesConversation(task, webview)) return false;
     return issueTabLabelMatches(
       task,
       tab.getAttribute("aria-label")
@@ -1471,13 +1469,11 @@
 
     for (const tab of browserTabElements()) {
       const tabID = browserTabID(tab);
-      const webview = browserTabWebviewByID(tabID);
       const currentURL = browserTabURLByID(tabID);
       if (currentURL === targetURL) {
         add(tabID, "url");
       } else if (
         !currentURL
-        && browserTabMatchesConversation(task, webview)
         && issueTabLabelMatches(
           task,
           tab.getAttribute("aria-label")

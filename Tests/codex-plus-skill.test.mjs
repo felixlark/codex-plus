@@ -4223,6 +4223,69 @@ test('an existing Issue tab from another task is reused by its URL', async t => 
   );
 });
 
+test('an existing Issue tab from another task is reused by its title while its URL loads', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜跨任务晚到标题复用';
+  const threadId = '00000000-0000-4000-8000-000000000736';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await cdp.evaluate(`(() => {
+    document.querySelector('#show-tabs').style.display = 'none';
+    document.querySelector('#right-panel-fixture').style.display = 'block';
+    document.querySelector('#browser-tabs').style.display = 'block';
+    globalThis.__addBrowserTab(
+      ${JSON.stringify(targetURL)},
+      '保留中的 Issue #67 主题 · Issue #67 · example/alpha'
+    );
+    const shell = document.querySelector('#browser-tabs [data-tab-id]');
+    const webview = document.querySelector(
+      'webview[data-browser-sidebar-browser-tab-id="' +
+      shell.dataset.tabId + '"]'
+    );
+    webview.setAttribute(
+      'data-browser-sidebar-conversation-id',
+      'other-task-conversation'
+    );
+    webview.getURL = () => {
+      throw new Error('webview-not-ready');
+    };
+    globalThis.__activateBrowserTab(
+      document.querySelector('#browser-tabs [role="tab"]')
+    );
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'selected';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens,
+      tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+        .map(tab => ({
+          id: tab.closest('[data-tab-id]')?.getAttribute('data-tab-id'),
+          selected: tab.getAttribute('aria-selected'),
+        })),
+    })`)),
+    {
+      opens: [],
+      tabs: [{id: 'browser-tab-1', selected: 'true'}],
+    },
+  );
+});
+
 test('a hidden other-conversation cache does not become the target tab', async t => {
   const {cdp} = await launchRuntime(t);
   const title = '专员 #67｜隐藏缓存不冒充目标';

@@ -1170,6 +1170,31 @@ async function installTimelineMock(cdp) {
   })()`);
 }
 
+test('managed Codex retries item times after a transient bridge failure', {
+  timeout: 60_000,
+}, async t => {
+  const cdp = await launchRuntime(t);
+  await prepareTimelinePage(cdp);
+  await install(cdp);
+  await waitFor(async () => {
+    const status = await cdp.evaluate(
+      'globalThis.__smartShadowManagedWindow.status().messageTimes',
+    );
+    return status.phase === 'partial';
+  });
+  await installTimelineMock(cdp);
+  await cdp.evaluate('window.dispatchEvent(new Event("focus"))');
+  await waitFor(async () => await cdp.evaluate(
+    `document.querySelectorAll('[data-smart-shadow-item-time]').length === 3`,
+  ));
+  assert.equal(
+    await cdp.evaluate(
+      'globalThis.__smartShadowManagedWindow.status().messageTimes.phase',
+    ),
+    'ready',
+  );
+});
+
 test('managed Codex hook control reads and writes host state', {timeout: 60_000}, async t => {
   const cdp = await launchRuntime(t);
   await preparePage(cdp);
