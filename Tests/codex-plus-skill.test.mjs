@@ -4512,6 +4512,144 @@ test('a cancelled label-only verification does not poison the next task', async 
   );
 });
 
+test('disposal during a label-only verification does not open a stale tab', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜卸载中的旧标签';
+  const threadId = '00000000-0000-4000-8000-000000000741';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await cdp.evaluate(`(() => {
+    document.querySelector('#show-tabs').style.display = 'none';
+    document.querySelector('#right-panel-fixture').style.display = 'block';
+    document.querySelector('#browser-tabs').style.display = 'block';
+    globalThis.__addBrowserTab(
+      ${JSON.stringify(targetURL)},
+      '旧页面 · Issue #67 · example/alpha'
+    );
+    const shell = document.querySelector('#browser-tabs [data-tab-id]');
+    const webview = document.querySelector(
+      'webview[data-browser-sidebar-browser-tab-id="' +
+      shell.dataset.tabId + '"]'
+    );
+    webview.setAttribute(
+      'data-browser-sidebar-conversation-id',
+      'other-task-conversation'
+    );
+    webview.getURL = () => {
+      throw new Error('webview-not-ready');
+    };
+    globalThis.__activateBrowserTab(
+      document.querySelector('#browser-tabs [role="tab"]')
+    );
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await wait(600);
+  await cdp.evaluate('globalThis.__codexPlusSkill.dispose()');
+  await wait(400);
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__issueNavigationOpens)',
+    )),
+    [],
+  );
+});
+
+test('a rejected label-only tab does not poison a later revisit', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜拒绝标签重访';
+  const threadId = '00000000-0000-4000-8000-000000000740';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await cdp.evaluate(`(() => {
+    document.querySelector('#show-tabs').style.display = 'none';
+    document.querySelector('#right-panel-fixture').style.display = 'block';
+    document.querySelector('#browser-tabs').style.display = 'block';
+    globalThis.__addBrowserTab(
+      ${JSON.stringify(targetURL)},
+      '旧页面 · Issue #67 · example/alpha'
+    );
+    const shell = document.querySelector('#browser-tabs [data-tab-id]');
+    const webview = document.querySelector(
+      'webview[data-browser-sidebar-browser-tab-id="' +
+      shell.dataset.tabId + '"]'
+    );
+    webview.setAttribute(
+      'data-browser-sidebar-conversation-id',
+      'other-task-conversation'
+    );
+    webview.getURL = () => {
+      throw new Error('webview-not-ready');
+    };
+    globalThis.__activateBrowserTab(
+      document.querySelector('#browser-tabs [role="tab"]')
+    );
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'opened';
+  });
+  await cdp.evaluate(`(() => {
+    document.title = '普通任务';
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'ordinary-task';
+  });
+  await cdp.evaluate(`(() => {
+    document.title = ${JSON.stringify(title)};
+    window.dispatchEvent(new Event('popstate'));
+    return true;
+  })()`);
+  await wait(600);
+  const revisited = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    status: globalThis.__codexPlusSkill.status().issueNavigation,
+    opens: globalThis.__issueNavigationOpens.map(item => item.url),
+    tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+      .map(tab => ({
+        id: tab.closest('[data-tab-id]')?.getAttribute('data-tab-id'),
+        selected: tab.getAttribute('aria-selected'),
+      })),
+  })`));
+  assert.equal(revisited.status.lastResult, 'selected');
+  assert.deepEqual(
+    {opens: revisited.opens, tabs: revisited.tabs},
+    {
+      opens: [targetURL],
+      tabs: [
+        {id: 'browser-tab-1', selected: 'false'},
+        {id: 'browser-tab-2', selected: 'true'},
+      ],
+    },
+  );
+});
+
 test('a hidden other-conversation cache does not become the target tab', async t => {
   const {cdp} = await launchRuntime(t);
   const title = '专员 #67｜隐藏缓存不冒充目标';

@@ -1808,6 +1808,7 @@
   let appServerMessageListener = null;
   const appServerPending = new Map();
   const issueTargetByTabID = new Map();
+  const rejectedIssueTabIDs = new Set();
   let lastRoute = new URL(location.href).searchParams.get("initialRoute") ?? "/";
 
   const departmentIssueRepositories = new Map([
@@ -3093,7 +3094,8 @@
     ) {
       return true;
     }
-    return browserTabVisible(tab)
+    return !rejectedIssueTabIDs.has(tabID)
+      && browserTabVisible(tab)
       && issueTabLabelMatches(
         task,
         tab.getAttribute("aria-label")
@@ -3257,6 +3259,7 @@
         add(tabID, "url");
       } else if (
         !currentURL
+        && !rejectedIssueTabIDs.has(tabID)
         && browserTabVisible(tab)
         && issueTabLabelMatches(
           task,
@@ -3537,12 +3540,17 @@
               surface.targetURL;
           }
         );
+        if (disposed || issueNavigationTask !== task) {
+          releaseLabelClaim();
+          return;
+        }
         if (verified === "cancelled") {
           releaseLabelClaim();
           return;
         }
         if (!verified) {
           releaseLabelClaim();
+          rejectedIssueTabIDs.add(labelTabID);
           await openIssueTab(task, new Set([labelTabID]));
           return;
         }
@@ -4086,6 +4094,7 @@
       claim.dispose?.();
     }
     issueTargetByTabID.clear();
+    rejectedIssueTabIDs.clear();
     globalThis.__codexPlusProjectOrder?.dispose?.();
     style.remove();
     notice?.remove();
