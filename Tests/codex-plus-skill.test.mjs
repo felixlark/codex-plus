@@ -399,6 +399,42 @@ async function installIssueNavigationFixture(cdp, {
   })()`);
 }
 
+async function installFloatingProjectSpecialistRow(cdp, {
+  title,
+  rowThreadKey,
+  project,
+  fiberDepth = 45,
+}) {
+  await cdp.evaluate(`(() => {
+    const row = document.createElement('div');
+    row.setAttribute('data-sidebar-cycle-item', '');
+    row.setAttribute('data-app-action-sidebar-thread-row', '');
+    row.setAttribute('data-app-action-sidebar-thread-selected', 'true');
+    if (${JSON.stringify(rowThreadKey)} !== null) {
+      row.setAttribute(
+        'data-app-action-sidebar-thread-id',
+        ${JSON.stringify(rowThreadKey)}
+      );
+    }
+    row.setAttribute(
+      'data-app-action-sidebar-thread-title',
+      ${JSON.stringify(title)}
+    );
+    row.setAttribute('aria-label', ${JSON.stringify(title)});
+
+    let fiber = {
+      memoizedProps: {group: ${JSON.stringify(project)}},
+      return: null,
+    };
+    for (let depth = 0; depth < ${JSON.stringify(fiberDepth)}; depth += 1) {
+      fiber = {memoizedProps: {}, return: fiber};
+    }
+    row.__reactFiber$fixture = fiber;
+    document.body.append(row);
+    return true;
+  })()`);
+}
+
 async function switchToActivityTask(cdp, {
   title,
   threadId,
@@ -2665,27 +2701,15 @@ test('a Department project specialist can use its exact owning project repositor
     threadId,
     catalogCwd: '/Users/test/Documents/Publication',
   });
-  await cdp.evaluate(`(() => {
-    const row = document.createElement('div');
-    row.setAttribute('data-sidebar-cycle-item', '');
-    row.setAttribute('data-app-action-sidebar-thread-row', '');
-    row.setAttribute('data-app-action-sidebar-thread-selected', 'true');
-    row.setAttribute(
-      'data-app-action-sidebar-thread-id',
-      ${JSON.stringify(`local:${threadId}`)}
-    );
-    row.setAttribute(
-      'data-app-action-sidebar-thread-title',
-      ${JSON.stringify(title)}
-    );
-    row.setAttribute('aria-label', ${JSON.stringify(title)});
-
-    const project = {
+  await installFloatingProjectSpecialistRow(cdp, {
+    title,
+    rowThreadKey: `local:${threadId}`,
+    project: {
       projectId: 'project-publication',
       label: 'Publication',
       path: '/Users/test/Documents/Publication',
       rootPaths: ['/Users/test/Documents/Publication'],
-      threadKeys: [${JSON.stringify(`local:${threadId}`)}],
+      threadKeys: [`local:${threadId}`],
       gitRepos: [{
         ownerRepo: {
           owner: 'smart-shadow',
@@ -2694,18 +2718,8 @@ test('a Department project specialist can use its exact owning project repositor
         root: '/Users/test/Documents/Publication',
         repoPath: '',
       }],
-    };
-    let fiber = {
-      memoizedProps: {group: project},
-      return: null,
-    };
-    for (let depth = 0; depth < 45; depth += 1) {
-      fiber = {memoizedProps: {}, return: fiber};
-    }
-    row.__reactFiber$fixture = fiber;
-    document.body.append(row);
-    return true;
-  })()`);
+    },
+  });
 
   await cdp.evaluate(RUNTIME);
   await waitFor(async () => {
@@ -2728,6 +2742,70 @@ test('a Department project specialist can use its exact owning project repositor
   assert.equal(opened.status.targetURL, targetURL);
   assert.deepEqual(opened.opens, [targetURL]);
   assert.equal(opened.selected, 'true');
+});
+
+test('a failed binding read cannot enable the project fallback', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #127｜绑定读取失败不能猜 Issue';
+  const threadId = '00000000-0000-4000-8000-000000000127';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/Users/test/Documents/Publication',
+  });
+  await installFloatingProjectSpecialistRow(cdp, {
+    title,
+    rowThreadKey: `local:${threadId}`,
+    project: {
+      projectId: 'project-publication',
+      label: 'Publication',
+      path: '/Users/test/Documents/Publication',
+      rootPaths: ['/Users/test/Documents/Publication'],
+      threadKeys: [`local:${threadId}`],
+      gitRepos: [{
+        ownerRepo: {
+          owner: 'smart-shadow',
+          repoName: 'Publication',
+        },
+        root: '/Users/test/Documents/Publication',
+        repoPath: '',
+      }],
+    },
+  });
+  await cdp.evaluate(`(() => {
+    const original = globalThis.electronBridge.sendMessageFromView;
+    globalThis.electronBridge.sendMessageFromView = message => {
+      const request = message.request;
+      if (request.method !== 'fs/readFile') return original(message);
+      queueMicrotask(() => window.dispatchEvent(new MessageEvent('message', {
+        data: {
+          type: 'mcp-response',
+          hostId: 'local',
+          message: {
+            id: request.id,
+            error: {code: -32601, message: 'Method not found'},
+          },
+        },
+      })));
+      return Promise.resolve();
+    };
+    return true;
+  })()`);
+
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult ===
+      'issue-binding-read-failed';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__issueNavigationOpens)',
+    )),
+    [],
+  );
 });
 
 test('ordinary and unbound specialist navigation without a project stay fail-closed', async t => {
@@ -2840,31 +2918,20 @@ test('ordinary and unbound specialist navigation without a project stay fail-clo
   );
 });
 
-test('a project group that omits the specialist thread cannot supply a fallback', async t => {
+test('a row without a thread ID cannot borrow a project fallback', async t => {
   const {cdp} = await launchRuntime(t);
   const title = '专员 #126｜不能借用无关项目';
   const threadId = '00000000-0000-4000-8000-000000000126';
   await installIssueNavigationFixture(cdp, {
     title,
     threadId,
+    mainThreadId: '',
     catalogCwd: '/Users/test/Documents/Unrelated',
   });
-  await cdp.evaluate(`(() => {
-    const row = document.createElement('div');
-    row.setAttribute('data-sidebar-cycle-item', '');
-    row.setAttribute('data-app-action-sidebar-thread-row', '');
-    row.setAttribute('data-app-action-sidebar-thread-selected', 'true');
-    row.setAttribute(
-      'data-app-action-sidebar-thread-id',
-      ${JSON.stringify(`local:${threadId}`)}
-    );
-    row.setAttribute(
-      'data-app-action-sidebar-thread-title',
-      ${JSON.stringify(title)}
-    );
-    row.setAttribute('aria-label', ${JSON.stringify(title)});
-
-    const project = {
+  await installFloatingProjectSpecialistRow(cdp, {
+    title,
+    rowThreadKey: null,
+    project: {
       projectId: 'project-publication',
       label: 'Publication',
       path: '/Users/test/Documents/Publication',
@@ -2880,14 +2947,54 @@ test('a project group that omits the specialist thread cannot supply a fallback'
         root: '/Users/test/Documents/Publication',
         repoPath: '',
       }],
-    };
-    row.__reactFiber$fixture = {
-      memoizedProps: {group: project},
-      return: null,
-    };
-    document.body.append(row);
-    return true;
-  })()`);
+    },
+  });
+
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'issue-binding-absent';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__issueNavigationOpens)',
+    )),
+    [],
+  );
+});
+
+test('a project group that omits the specialist thread cannot supply a fallback', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #128｜不能借用无关项目';
+  const threadId = '00000000-0000-4000-8000-000000000128';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/Users/test/Documents/Unrelated',
+  });
+  await installFloatingProjectSpecialistRow(cdp, {
+    title,
+    rowThreadKey: `local:${threadId}`,
+    project: {
+      projectId: 'project-publication',
+      label: 'Publication',
+      path: '/Users/test/Documents/Publication',
+      rootPaths: ['/Users/test/Documents/Publication'],
+      threadKeys: [
+        'local:00000000-0000-4000-8000-000000000999',
+      ],
+      gitRepos: [{
+        ownerRepo: {
+          owner: 'smart-shadow',
+          repoName: 'Publication',
+        },
+        root: '/Users/test/Documents/Publication',
+        repoPath: '',
+      }],
+    },
+  });
 
   await cdp.evaluate(RUNTIME);
   await waitFor(async () => {

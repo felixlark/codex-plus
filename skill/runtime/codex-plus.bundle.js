@@ -2370,12 +2370,12 @@
   }
 
   function reactGroup(element, requiredThreadKey = "") {
+    const wantedThreadKey = requiredThreadKey.trim().toLowerCase();
+    if (!wantedThreadKey) return null;
     const key = element && Object.keys(element).find(
       name => name.startsWith("__reactFiber$")
     );
     let fiber = key ? element[key] : null;
-    let fallback = null;
-    const wantedThreadKey = requiredThreadKey.trim().toLowerCase();
     for (let depth = 0; fiber && depth < 80; depth += 1, fiber = fiber.return) {
       const groups = [
         fiber.memoizedProps?.group,
@@ -2383,15 +2383,13 @@
       ];
       for (const group of groups) {
         if (!group || !Array.isArray(group.threadKeys)) continue;
-        if (!wantedThreadKey) return group;
         const containsThread = group.threadKeys.some(threadKey =>
           String(threadKey ?? "").trim().toLowerCase() === wantedThreadKey
         );
         if (containsThread) return group;
-        fallback ??= group;
       }
     }
-    return wantedThreadKey ? null : fallback;
+    return null;
   }
 
   function sidebarProjectGroups(rows = []) {
@@ -2609,7 +2607,7 @@
     const message = error instanceof Error
       ? error.message
       : String(error ?? "");
-    return /No such file or directory|os error 2|not found/iu.test(message);
+    return /No such file or directory|os error 2|\bENOENT\b/iu.test(message);
   }
 
   function ensureAppServerListener() {
