@@ -2617,38 +2617,43 @@
     return unique.size === 1 ? [...unique][0] : null;
   }
 
-  function projectIssueRepository(identity) {
+  function projectIssueRepository(
+    identity,
+    {useDepartmentMapping = false} = {}
+  ) {
     const groups = sidebarProjectGroups(identity.rows);
-    const departmentRepositories = [];
-    for (const group of groups) {
-      const canonicalRepository =
-        departmentProjectIssueRepositories.get(group.label);
-      if (!canonicalRepository) continue;
-      if (!projectRepositories(group).some(
-        repository =>
-          repository.repositoryPath === canonicalRepository
-      )) {
-        return null;
+    if (useDepartmentMapping) {
+      const departmentRepositories = [];
+      for (const group of groups) {
+        const canonicalRepository =
+          departmentProjectIssueRepositories.get(group.label);
+        if (!canonicalRepository) continue;
+        if (!projectRepositories(group).some(
+          repository =>
+            repository.repositoryPath === canonicalRepository
+        )) {
+          return null;
+        }
+        departmentRepositories.push(canonicalRepository);
       }
-      departmentRepositories.push(canonicalRepository);
-    }
-    const uniqueDepartmentRepositories =
-      new Set(departmentRepositories);
-    if (uniqueDepartmentRepositories.size === 1) {
-      return {
-        repositoryPath: [...uniqueDepartmentRepositories][0],
-        source: "department-project",
-      };
-    }
-    if (uniqueDepartmentRepositories.size > 1) return null;
+      const uniqueDepartmentRepositories =
+        new Set(departmentRepositories);
+      if (uniqueDepartmentRepositories.size === 1) {
+        return {
+          repositoryPath: [...uniqueDepartmentRepositories][0],
+          source: "department-project",
+        };
+      }
+      if (uniqueDepartmentRepositories.size > 1) return null;
 
-    const linkedRepository =
-      linkedDepartmentProjectRepository(identity);
-    if (linkedRepository) {
-      return {
-        repositoryPath: linkedRepository,
-        source: "linked-department-project",
-      };
+      const linkedRepository =
+        linkedDepartmentProjectRepository(identity);
+      if (linkedRepository) {
+        return {
+          repositoryPath: linkedRepository,
+          source: "linked-department-project",
+        };
+      }
     }
 
     const repositories = groups.flatMap(projectRepositories);
@@ -2874,7 +2879,10 @@
       const binding = await issueBindingForThread(identity.threadId, title);
       if (!binding.target) {
         if (binding.reason !== "issue-binding-absent") return binding;
-        const repository = projectIssueRepository(identity);
+        const repository = projectIssueRepository(
+          identity,
+          {useDepartmentMapping: true}
+        );
         if (!repository) return binding;
         const issueNumber = Number(specialist[1]);
         const targetURL =

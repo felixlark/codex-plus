@@ -1211,6 +1211,59 @@ test('project managers resolve the repository from their project workspace', asy
   ]);
 });
 
+test('project managers keep cwd precedence in a multi-repository department project', async t => {
+  const {cdp} = await launchRuntime(t);
+  const threadId = '00000000-0000-4000-8000-000000000068';
+  await installIssueNavigationFixture(cdp, {
+    title: '主管｜Development',
+    threadId,
+    catalogCwd: '/work/cabinet',
+    project: {
+      projectId: 'project-development',
+      label: 'Development',
+      path: '/work/development',
+      rootPaths: ['/work/development', '/work/cabinet'],
+      threadKeys: [`local:${threadId}`],
+      gitRepos: [
+        {
+          ownerRepo: {
+            owner: 'smart-shadow',
+            repoName: 'Development',
+          },
+          root: '/work/development',
+          repoPath: '',
+        },
+        {
+          ownerRepo: {
+            owner: 'smart-shadow',
+            repoName: 'Cabinet',
+          },
+          root: '/work/cabinet',
+          repoPath: '',
+        },
+      ],
+    },
+  });
+  await cdp.evaluate(RUNTIME);
+
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.phase === 'opened';
+  });
+  const opened = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    status: globalThis.__codexPlusSkill.status().issueNavigation,
+    opens: globalThis.__issueNavigationOpens.map(item => item.url),
+  })`));
+  assert.equal(opened.status.role, 'manager');
+  assert.equal(opened.status.source, 'project-cwd');
+  assert.equal(opened.status.repositoryPath, 'smart-shadow/Cabinet');
+  assert.deepEqual(opened.opens, [
+    'https://github.com/smart-shadow/Cabinet/issues',
+  ]);
+});
+
 test('project managers do not borrow an unrelated project repository', async t => {
   const {cdp} = await launchRuntime(t);
   const threadId = '00000000-0000-4000-8000-000000000069';
