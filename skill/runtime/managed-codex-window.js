@@ -1,5 +1,5 @@
 ;(() => {
-  const VERSION = 4;
+  const VERSION = 5;
   const STORAGE_KEY = "smart-shadow.managed-codex-window.v1";
   const DEFAULTS = Object.freeze({
     alwaysVisible: true,
@@ -44,6 +44,7 @@
   let queued = false;
   let observer = null;
   let mountTimer = null;
+  let applyTimer = null;
   let footer = null;
   let button = null;
   let panelHost = null;
@@ -73,6 +74,30 @@
   let splitGuardTimers = new Set();
   let knownSideChatIds = new Set();
   let knownSideChatSelectedId = null;
+  let timelineScheduled = false;
+  let timelineFrame = null;
+  let timelineItemsFrame = null;
+  let timelineThreadId = "";
+  let timelineTranscript = null;
+  let timelineOverlay = null;
+  let timelineResizeObserver = null;
+  let timelineScrollListener = null;
+  let timelineResizeListener = null;
+  let timelineRetryListener = null;
+  const timelineTurnItems = new Map();
+  const timelineTurnRequests = new Map();
+  const timelineTurnSignatures = new Map();
+  const timelineTurnFailures = new Set();
+  const timelineTurnCompletionRefreshes = new Set();
+  let timelineActiveRequests = 0;
+  let timelineState = {
+    threadId: "",
+    phase: "idle",
+    indexedTurns: 0,
+    itemTimes: 0,
+    overlayVisible: false,
+    error: "",
+  };
 
   if (storageReadError) {
     persistenceState = "读取失败";
@@ -100,6 +125,49 @@
     :root[data-smart-shadow-time-visible="true"] .icon-disclosure {
       opacity: 1 !important;
       visibility: visible !important;
+    }
+    .smart-shadow-item-time {
+      display: flex;
+      justify-content: flex-end;
+      margin-top: 2px;
+      color: var(--color-text-tertiary, GrayText);
+      font-size: 11px;
+      line-height: 1.35;
+      user-select: none;
+    }
+    .smart-shadow-item-time[data-role="assistant"] {
+      justify-content: flex-start;
+    }
+    .smart-shadow-turn-time {
+      position: fixed;
+      z-index: 2147483000;
+      display: none;
+      align-items: center;
+      gap: 5px;
+      max-width: min(460px, calc(100vw - 32px));
+      padding: 3px 9px;
+      border: 1px solid color-mix(in srgb, var(--color-border-default, GrayText) 26%, transparent);
+      border-radius: 999px;
+      color: var(--color-text-secondary, GrayText);
+      background: color-mix(in srgb, var(--color-surface, Canvas) 90%, transparent);
+      box-shadow: 0 4px 18px #0002;
+      backdrop-filter: blur(10px) saturate(1.15);
+      -webkit-backdrop-filter: blur(10px) saturate(1.15);
+      font-size: 11px;
+      line-height: 1.35;
+      white-space: nowrap;
+      pointer-events: none;
+    }
+    .smart-shadow-turn-time[data-visible="true"] {
+      display: flex;
+    }
+    .smart-shadow-turn-time .label {
+      font-weight: 600;
+      color: var(--color-text-primary, CanvasText);
+    }
+    :root[data-smart-shadow-time-visible="false"] .smart-shadow-item-time,
+    :root[data-smart-shadow-time-visible="false"] .smart-shadow-turn-time {
+      display: none !important;
     }
   `;
 
@@ -623,6 +691,557 @@
     }
   }
 
+  function timeThreadID(value) {
+    const match =
+      /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu
+        .exec(typeof value === "string" ? value.trim() : "");
+    return match?.[1].toLowerCase() ?? "";
+  }
+
+  function transcriptForTimeline() {
+    const candidates = [...document.querySelectorAll(
+      ".thread-scroll-container"
+    )].filter(element =>
+      visible(element)
+      && element.closest(
+        '[data-app-shell-focus-area="right-panel"]'
+      ) === null
+    );
+    if (!candidates.length) return null;
+    const main = candidates.filter(element =>
+      element.closest('[data-app-shell-focus-area="main"]')
+    );
+    const pool = main.length ? main : candidates;
+    return pool.sort((left, right) =>
+      right.clientWidth * right.clientHeight
+      - left.clientWidth * left.clientHeight
+    )[0] ?? null;
+  }
+
+  function currentTimelineThreadID(transcript) {
+    if (!transcript) return "";
+    const responseThread = transcript.querySelector(
+      "[data-response-update-thread]"
+    )?.getAttribute("data-response-update-thread");
+    const responseID = timeThreadID(responseThread);
+    if (responseID) return responseID;
+
+    const host = transcript.closest("[data-app-shell-focus-area]")
+      ? transcript.closest("[data-app-shell-focus-area]")
+      : transcript;
+    const marker = host.querySelector(
+      "[data-above-composer-conversation-id]"
+    )?.getAttribute("data-above-composer-conversation-id");
+    return timeThreadID(marker);
+  }
+
+  function timelineTurns(transcript) {
+    return transcript
+      ? [...transcript.querySelectorAll("[data-content-search-turn-key]")]
+      : [];
+  }
+
+  function turnID(turn) {
+    return timeThreadID(
+      turn?.getAttribute("data-content-search-turn-key")
+    );
+  }
+
+  function timelineTurnRect(turn) {
+    if (!turn) return null;
+    const range = document.createRange();
+    range.selectNodeContents(turn);
+    const rect = range.getBoundingClientRect();
+    if (rect.width || rect.height) return rect;
+    return turn.getBoundingClientRect();
+  }
+
+  function nativeTimeNodes(root, includeHidden = false) {
+    if (!root) return [];
+    return [...root.querySelectorAll(
+      "time[datetime], span.text-xs.text-tertiary[title], [data-smart-shadow-sent-at]"
+    )].filter(node =>
+      !(node instanceof HTMLElement)
+      || (
+        !node.closest("[data-smart-shadow-item-time]")
+        && (includeHidden || visible(node))
+      )
+    );
+  }
+
+  function timeValueForNode(node) {
+    if (!(node instanceof HTMLElement)) return null;
+    return node.tagName === "TIME"
+      ? node.getAttribute("datetime")
+      : node.getAttribute("data-smart-shadow-sent-at")
+        ?? node.getAttribute("title");
+  }
+
+  function turnTimestamp(turn) {
+    let earliest = null;
+    for (const node of nativeTimeNodes(turn, true)) {
+      const date = parseTimestamp(timeValueForNode(node));
+      if (date && (!earliest || date.getTime() < earliest.getTime())) {
+        earliest = date;
+      }
+    }
+    return earliest;
+  }
+
+  function exactTimeTitle(value, label) {
+    const date = parseTimestamp(value);
+    if (!date) return label;
+    const locale =
+      navigator.language || document.documentElement.lang || undefined;
+    return `${label} · ${new Intl.DateTimeFormat(locale, {
+      dateStyle: "full",
+      timeStyle: "medium",
+    }).format(date)}`;
+  }
+
+  function ensureTimelineOverlay() {
+    if (timelineOverlay?.isConnected) return timelineOverlay;
+    timelineOverlay = document.createElement("div");
+    timelineOverlay.id = "smart-shadow-turn-time";
+    timelineOverlay.className = "smart-shadow-turn-time";
+    timelineOverlay.setAttribute("role", "status");
+    timelineOverlay.setAttribute("aria-live", "polite");
+    timelineOverlay.innerHTML =
+      '<span class="label">回合时间</span><time></time>';
+    (document.body ?? document.documentElement).append(timelineOverlay);
+    return timelineOverlay;
+  }
+
+  function hideTimelineOverlay() {
+    if (!timelineOverlay) return;
+    timelineOverlay.dataset.visible = "false";
+    timelineState = { ...timelineState, overlayVisible: false };
+  }
+
+  function updateTimelineOverlay() {
+    timelineFrame = null;
+    if (disposed) return;
+    const transcript = transcriptForTimeline();
+    if (timelineTranscript !== transcript) {
+      timelineTranscript = transcript;
+      timelineResizeObserver?.disconnect();
+      timelineResizeObserver = null;
+      if (transcript && typeof ResizeObserver === "function") {
+        timelineResizeObserver = new ResizeObserver(scheduleTimelineOverlay);
+        timelineResizeObserver.observe(transcript);
+      }
+    }
+    if (!settings.alwaysVisible || !transcript) {
+      hideTimelineOverlay();
+      return;
+    }
+
+    const transcriptRect = transcript.getBoundingClientRect();
+    const viewportTop = Math.max(transcriptRect.top, 0);
+    const viewportBottom = Math.min(transcriptRect.bottom, window.innerHeight);
+    if (viewportBottom <= viewportTop) {
+      hideTimelineOverlay();
+      return;
+    }
+
+    const visibleTurns = timelineTurns(transcript)
+      .map(turn => ({ turn, rect: timelineTurnRect(turn) }))
+      .filter(({ rect }) =>
+        rect &&
+        rect.bottom > viewportTop && rect.top < viewportBottom
+      );
+    if (!visibleTurns.length) {
+      hideTimelineOverlay();
+      return;
+    }
+
+    const current = visibleTurns
+      .filter(({ rect }) =>
+        rect.top <= viewportTop && rect.bottom > viewportTop
+      )
+      .sort((left, right) => right.rect.top - left.rect.top)[0]
+      ?? visibleTurns.sort((left, right) => left.rect.top - right.rect.top)[0];
+    const time = turnTimestamp(current.turn);
+    if (!time) {
+      hideTimelineOverlay();
+      return;
+    }
+
+    const anotherTimeVisible = [
+      ...nativeTimeNodes(current.turn),
+      ...current.turn.querySelectorAll("[data-smart-shadow-item-time]"),
+    ].some(node => {
+      if (!(node instanceof HTMLElement) || !visible(node)) return false;
+      const rect = node.getBoundingClientRect();
+      return rect.bottom > viewportTop && rect.top < viewportBottom;
+    });
+    if (anotherTimeVisible) {
+      hideTimelineOverlay();
+      return;
+    }
+
+    const overlay = ensureTimelineOverlay();
+    const timeNode = overlay.querySelector("time");
+    const iso = time.toISOString();
+    if (timeNode) {
+      if (timeNode.getAttribute("datetime") !== iso) {
+        timeNode.setAttribute("datetime", iso);
+      }
+      const formatted = formatTimestamp(iso);
+      if (formatted && timeNode.textContent !== formatted) {
+        timeNode.textContent = formatted;
+      }
+    }
+    const overlayTitle = exactTimeTitle(iso, "回合时间");
+    if (overlay.title !== overlayTitle) overlay.title = overlayTitle;
+    overlay.style.top = `${Math.max(
+      transcriptRect.top,
+      0
+    ) + 8}px`;
+    overlay.style.left = `${
+      transcriptRect.left + transcriptRect.width / 2
+    }px`;
+    overlay.style.transform = "translateX(-50%)";
+    overlay.dataset.visible = "true";
+    timelineState = { ...timelineState, overlayVisible: true };
+  }
+
+  function scheduleTimelineOverlay() {
+    if (timelineFrame !== null || disposed) return;
+    timelineFrame = requestAnimationFrame(updateTimelineOverlay);
+  }
+
+  function hasNativeTime(element) {
+    return nativeTimeNodes(element, true).length > 0;
+  }
+
+  function itemTargets(turn) {
+    const targets = [];
+    for (const element of turn.querySelectorAll(
+      "[data-response-update-item]"
+    )) {
+      const id = element.getAttribute("data-response-update-item") ?? "";
+      if (timeThreadID(id) || /^[A-Za-z0-9_-]+$/u.test(id)) {
+        targets.push({element, id, role: "assistant"});
+      }
+    }
+    for (const element of turn.querySelectorAll(
+      "[data-history-message-id]"
+    )) {
+      if (!element.querySelector(
+        '[data-conversation-role="user"]'
+      )) continue;
+      const id = element.getAttribute("data-history-message-id") ?? "";
+      if (timeThreadID(id) || /^[A-Za-z0-9_-]+$/u.test(id)) {
+        targets.push({element, id, role: "user"});
+      }
+    }
+    return targets;
+  }
+
+  function finiteItemTime(value) {
+    if (value === null || value === undefined || value === "") return NaN;
+    return Number(value);
+  }
+
+  function timestampForItem(item, role) {
+    const completed = finiteItemTime(item?.completedAtMs);
+    const started = finiteItemTime(item?.startedAtMs);
+    if (role === "assistant" && Number.isFinite(completed)) {
+      return {milliseconds: completed, kind: "completed"};
+    }
+    if (Number.isFinite(started)) {
+      return {milliseconds: started, kind: "started"};
+    }
+    if (Number.isFinite(completed)) {
+      return {milliseconds: completed, kind: "completed"};
+    }
+    return null;
+  }
+
+  function applyTurnItemTimes(turn, times) {
+    const touched = new Set();
+    for (const {element, id, role} of itemTargets(turn)) {
+      const item = times.get(id);
+      const existing = element.querySelector(
+        ":scope > [data-smart-shadow-item-time]"
+      );
+      if (!item || hasNativeTime(element)) {
+        existing?.remove();
+        continue;
+      }
+      const timestamp = timestampForItem(item, role);
+      if (!timestamp) {
+        existing?.remove();
+        continue;
+      }
+      const date = new Date(timestamp.milliseconds);
+      if (!Number.isFinite(date.getTime())) {
+        existing?.remove();
+        continue;
+      }
+      const iso = date.toISOString();
+      let badge = existing;
+      if (!(badge instanceof HTMLElement)) {
+        badge = document.createElement("span");
+        badge.className = "smart-shadow-item-time";
+        badge.setAttribute("data-smart-shadow-item-time", "");
+        badge.setAttribute("data-role", role);
+        const label = document.createElement("span");
+        label.className = "sr-only";
+        label.textContent = role === "assistant"
+          ? "助手消息时间："
+          : "消息时间：";
+        const time = document.createElement("time");
+        time.setAttribute("datetime", iso);
+        badge.append(label, time);
+        element.append(badge);
+      }
+      badge.setAttribute("data-role", role);
+      const time = badge.querySelector("time");
+      if (time) {
+        if (time.getAttribute("datetime") !== iso) {
+          time.setAttribute("datetime", iso);
+        }
+        const formatted = formatTimestamp(iso);
+        if (formatted && time.textContent !== formatted) {
+          time.textContent = formatted;
+        }
+      }
+      const badgeTitle = exactTimeTitle(
+        iso,
+        role === "assistant"
+          ? (
+            timestamp.kind === "completed"
+              ? "助手消息完成时间"
+              : "助手消息开始时间"
+          )
+          : "消息时间"
+      );
+      if (badge.title !== badgeTitle) badge.title = badgeTitle;
+      touched.add(badge);
+    }
+    for (const badge of turn.querySelectorAll(
+      "[data-smart-shadow-item-time]"
+    )) {
+      if (!touched.has(badge)) badge.remove();
+    }
+  }
+
+  async function loadTurnItemTimes(threadID, turnIDValue) {
+    const times = new Map();
+    let cursor = null;
+    for (;;) {
+      const params = {
+        threadId: threadID,
+        turnId: turnIDValue,
+        limit: 100,
+        sortDirection: "asc",
+        deferOutput: {
+          commandExecution: true,
+          mcpToolCall: true,
+        },
+      };
+      if (cursor) params.cursor = cursor;
+      const result = await appServerRequest("thread/items/list", params);
+      for (const entry of result?.data ?? []) {
+        const item = entry?.item ?? entry;
+        if (entry?.turnId && entry.turnId !== turnIDValue) continue;
+        if (
+          item?.type !== "userMessage"
+          && item?.type !== "agentMessage"
+        ) continue;
+        if (typeof item.id !== "string" || !item.id) continue;
+        times.set(item.id, {
+          startedAtMs: entry?.startedAtMs ?? item.startedAtMs,
+          completedAtMs: entry?.completedAtMs ?? item.completedAtMs,
+        });
+      }
+      const next = result?.nextCursor;
+      if (!next || next === cursor) break;
+      cursor = next;
+    }
+    return times;
+  }
+
+  function requestTurnItemTimes(threadID, turnIDValue, signature) {
+    const current = timelineTurnRequests.get(turnIDValue);
+    if (current) {
+      current.dirty = true;
+      current.signature = signature;
+      return current.promise;
+    }
+    const request = {dirty: false, promise: null, signature};
+    timelineTurnSignatures.set(turnIDValue, signature);
+    timelineActiveRequests += 1;
+    request.promise = (async () => {
+      do {
+        request.dirty = false;
+        const times = await loadTurnItemTimes(threadID, turnIDValue);
+        if (disposed || timelineThreadId !== threadID) return;
+        timelineTurnItems.set(turnIDValue, times);
+        timelineTurnSignatures.set(turnIDValue, request.signature);
+        timelineState = {
+          ...timelineState,
+          phase: "ready",
+          indexedTurns: timelineTurnItems.size,
+          itemTimes: [...timelineTurnItems.values()]
+            .reduce((count, value) => count + value.size, 0),
+          error: "",
+        };
+        applyMessageTimes();
+      } while (request.dirty && !disposed);
+    })().catch(error => {
+      if (timelineThreadId !== threadID) return;
+      timelineTurnFailures.add(turnIDValue);
+      timelineState = {
+        ...timelineState,
+        phase: "partial",
+        error: error instanceof Error
+          ? error.message
+          : String(error) || "逐条时间读取失败",
+      };
+    }).finally(() => {
+      timelineTurnRequests.delete(turnIDValue);
+      timelineActiveRequests = Math.max(0, timelineActiveRequests - 1);
+      if (!disposed && timelineThreadId) scheduleTimeline();
+    });
+    timelineTurnRequests.set(turnIDValue, request);
+    return request.promise;
+  }
+
+  function retryTimelineFailures() {
+    if (
+      disposed
+      || !timelineTurnFailures.size
+      || document.visibilityState === "hidden"
+    ) {
+      return;
+    }
+    for (const turnIDValue of timelineTurnFailures) {
+      timelineTurnSignatures.delete(turnIDValue);
+    }
+    timelineTurnFailures.clear();
+    scheduleTimeline();
+  }
+
+  function applyMessageTimes() {
+    if (disposed || !settings.alwaysVisible) return;
+    const transcript = transcriptForTimeline();
+    const threadID = currentTimelineThreadID(transcript);
+    if (!transcript || !threadID) return;
+    if (timelineThreadId !== threadID) {
+      timelineThreadId = threadID;
+      timelineTurnItems.clear();
+      timelineTurnSignatures.clear();
+      timelineTurnFailures.clear();
+      timelineTurnCompletionRefreshes.clear();
+      timelineState = {
+        threadId: threadID,
+        phase: "loading",
+        indexedTurns: 0,
+        itemTimes: 0,
+        overlayVisible: false,
+        error: "",
+      };
+      for (const element of document.querySelectorAll(
+        "[data-smart-shadow-item-time]"
+      )) {
+        element.remove();
+      }
+    }
+
+    let pending = false;
+    let remaining = Math.max(0, 2 - timelineActiveRequests);
+    for (const turn of timelineTurns(transcript)) {
+      const id = turnID(turn);
+      if (!id) continue;
+      const rect = timelineTurnRect(turn);
+      const nearViewport = !rect
+        || (
+          rect.bottom >= -window.innerHeight * 0.5
+          && rect.top <= window.innerHeight * 1.5
+        );
+      const finalItem = turn.querySelector('[data-final-response="true"]');
+      if (
+        finalItem
+        && nativeTimeNodes(finalItem, true).length
+        && !timelineTurnCompletionRefreshes.has(id)
+      ) {
+        const cached = timelineTurnItems.get(id);
+        if (cached && [...cached.values()].some(item =>
+          item.completedAtMs === null
+          || item.completedAtMs === undefined
+        )) {
+          timelineTurnCompletionRefreshes.add(id);
+          timelineTurnItems.delete(id);
+          timelineTurnSignatures.delete(id);
+        }
+      }
+      const targets = itemTargets(turn);
+      const signature = targets
+        .map(target => `${target.role}:${target.id}`)
+        .sort()
+        .join("|");
+      const times = timelineTurnItems.get(id);
+      if (times) {
+        applyTurnItemTimes(turn, times);
+      }
+      const needsTimes = targets.some(target =>
+        !hasNativeTime(target.element)
+        && !times?.has(target.id)
+      );
+      if (
+        nearViewport
+        &&
+        needsTimes
+        && timelineTurnSignatures.get(id) !== signature
+        && !timelineTurnFailures.has(id)
+      ) {
+        if (timelineTurnRequests.has(id)) {
+          const request = timelineTurnRequests.get(id);
+          request.dirty = true;
+          request.signature = signature;
+          pending = true;
+        } else if (remaining > 0) {
+          remaining -= 1;
+          pending = true;
+          void requestTurnItemTimes(threadID, id, signature);
+        } else {
+          pending = true;
+        }
+      }
+    }
+    if (
+      !pending
+      && timelineState.phase === "loading"
+    ) {
+      timelineState = { ...timelineState, phase: "ready" };
+    }
+  }
+
+  function syncTimeline() {
+    updateTimelineOverlay();
+    applyMessageTimes();
+  }
+
+  function scheduleTimeline() {
+    if (timelineScheduled || disposed) return;
+    timelineScheduled = true;
+    queueMicrotask(() => {
+      timelineScheduled = false;
+      syncTimeline();
+    });
+  }
+
+  function scheduleTimelineItems() {
+    if (timelineItemsFrame !== null || disposed) return;
+    timelineItemsFrame = requestAnimationFrame(() => {
+      timelineItemsFrame = null;
+      applyMessageTimes();
+    });
+  }
+
   function installFormatter() {
     if (disposed) return;
     if (!settings.use24Hour) {
@@ -677,6 +1296,7 @@
     );
     installFormatter();
     refreshTimeLabels();
+    scheduleTimeline();
     applyRoleSort();
   }
 
@@ -1006,6 +1626,7 @@
           error: hookState.error,
           busy: hookState.busy,
         },
+        messageTimes: { ...timelineState },
         persistence: persistenceState,
         persistenceError,
         entryVisible: visible(button),
@@ -1031,7 +1652,55 @@
       shortcutKeyListener = null;
       panelKeyListener && document.removeEventListener("keydown", panelKeyListener, true);
       panelKeyListener = null;
+      timelineScrollListener && document.removeEventListener(
+        "scroll",
+        timelineScrollListener,
+        true
+      );
+      timelineScrollListener = null;
+      timelineResizeListener && window.removeEventListener(
+        "resize",
+        timelineResizeListener
+      );
+      timelineResizeListener = null;
+      timelineRetryListener && window.removeEventListener(
+        "focus",
+        timelineRetryListener
+      );
+      timelineRetryListener && document.removeEventListener(
+        "visibilitychange",
+        timelineRetryListener
+      );
+      timelineRetryListener && window.removeEventListener(
+        "pointerdown",
+        timelineRetryListener
+      );
+      timelineRetryListener = null;
+      timelineResizeObserver?.disconnect();
+      timelineResizeObserver = null;
+      if (timelineFrame !== null) cancelAnimationFrame(timelineFrame);
+      timelineFrame = null;
+      if (timelineItemsFrame !== null) cancelAnimationFrame(timelineItemsFrame);
+      timelineItemsFrame = null;
+      timelineScheduled = false;
+      timelineOverlay?.remove();
+      timelineOverlay = null;
+      timelineTranscript = null;
+      timelineThreadId = "";
+      timelineTurnItems.clear();
+      timelineTurnSignatures.clear();
+      timelineTurnCompletionRefreshes.clear();
+      timelineTurnRequests.clear();
+      timelineTurnFailures.clear();
+      timelineActiveRequests = 0;
+      for (const element of document.querySelectorAll(
+        "[data-smart-shadow-item-time]"
+      )) {
+        element.remove();
+      }
       clearSplitGuardTimers();
+      if (applyTimer !== null) clearTimeout(applyTimer);
+      applyTimer = null;
       if (mountTimer !== null) clearTimeout(mountTimer);
       mountTimer = null;
       button?.remove();
@@ -1058,12 +1727,30 @@
   (document.head ?? document.documentElement).append(style);
   shortcutKeyListener = handleShortcut;
   document.addEventListener("keydown", shortcutKeyListener, true);
+  timelineScrollListener = () => {
+    scheduleTimelineOverlay();
+    scheduleTimelineItems();
+  };
+  document.addEventListener("scroll", timelineScrollListener, true);
+  timelineResizeListener = timelineScrollListener;
+  window.addEventListener("resize", timelineResizeListener);
+  timelineRetryListener = retryTimelineFailures;
+  window.addEventListener("focus", timelineRetryListener);
+  document.addEventListener("visibilitychange", timelineRetryListener);
+  window.addEventListener("pointerdown", timelineRetryListener, {
+    passive: true,
+  });
   observer = new MutationObserver(() => {
+    if (applyTimer === null) {
+      applyTimer = setTimeout(() => {
+        applyTimer = null;
+        schedule();
+      }, 40);
+    }
     if (mountTimer !== null) return;
     mountTimer = setTimeout(() => {
       mountTimer = null;
       mountButton();
-      schedule();
       if (splitGuardTimers.size === 0) rememberSideChatTabs();
     }, 40);
   });

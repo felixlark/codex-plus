@@ -32,6 +32,7 @@
   let appServerMessageListener = null;
   const appServerPending = new Map();
   const issueTargetByTabID = new Map();
+  const rejectedIssueTabIDs = new Set();
   let lastRoute = new URL(location.href).searchParams.get("initialRoute") ?? "/";
 
   const departmentIssueRepositories = new Map([
@@ -476,6 +477,9 @@
   function normalizedBrowserURL(value) {
     try {
       const url = new URL(value);
+      if (url.protocol !== "http:" && url.protocol !== "https:") {
+        return "";
+      }
       return `${url.origin}${url.pathname.replace(/\/+$/u, "")}`;
     } catch {
       return "";
@@ -514,7 +518,26 @@
         if (id) ids.push(id);
       }
     }
-    return [...new Set(mainIDs.length ? mainIDs : unclassifiedIDs)];
+    const directIDs = [...new Set(
+      mainIDs.length ? mainIDs : unclassifiedIDs
+    )];
+    if (directIDs.length) return directIDs;
+
+    const messageIDs = [];
+    for (const area of [...document.querySelectorAll(
+      '[data-app-shell-focus-area="main"]'
+    )].filter(rightPanelSurfaceVisible)) {
+      for (const node of area.querySelectorAll(
+        "[data-response-update-thread]"
+      )) {
+        if (!rightPanelSurfaceVisible(node)) continue;
+        const id = threadID(
+          node.getAttribute("data-response-update-thread")
+        );
+        if (id) messageIDs.push(id);
+      }
+    }
+    return [...new Set(messageIDs)];
   }
 
   function activityThreadID(button) {
@@ -1163,25 +1186,55 @@
       ?.getAttribute("data-tab-id") ?? "";
   }
 
+  function browserTabElements() {
+    return browserTabStripSurfaces().flatMap(strip =>
+      [...strip.querySelectorAll('[role="tab"]')]
+    );
+  }
+
+  function browserTabElementByID(tabID) {
+    if (!tabID) return null;
+    return browserTabElements().find(tab =>
+      browserTabID(tab) === tabID
+    ) ?? null;
+  }
+
+  function browserTabWebviewByID(tabID) {
+    if (!tabID) return null;
+    return [...document.querySelectorAll(
+      "webview[data-browser-sidebar-browser-tab-id]"
+    )].find(
+      view => view.getAttribute(
+        "data-browser-sidebar-browser-tab-id"
+      ) === tabID
+    ) ?? null;
+  }
+
+  function browserTabURLByID(tabID) {
+    const webview = browserTabWebviewByID(tabID);
+    try {
+      return normalizedBrowserURL(
+        webview?.getURL?.() ?? webview?.src ?? ""
+      );
+    } catch {
+      return "";
+    }
+  }
+
   function browserTabWebview(tab) {
     const tabID = browserTabID(tab);
-    return tabID
-      ? [...document.querySelectorAll(
-        "webview[data-browser-sidebar-browser-tab-id]"
-      )].find(
-        view => view.getAttribute(
-          "data-browser-sidebar-browser-tab-id"
-        ) === tabID
-      ) ?? null
-      : null;
+    return tabID ? browserTabWebviewByID(tabID) : null;
   }
 
   function browserTabIDs() {
-    return new Set(browserTabs().map(browserTabID).filter(Boolean));
+    return browserTabIDsInDocument()
+      ?? new Set(
+        browserTabElements().map(browserTabID).filter(Boolean)
+      );
   }
 
   function newBrowserTabs(tabsBefore) {
-    return browserTabs()
+    return browserTabElements()
       .filter(tab => {
         const tabID = browserTabID(tab);
         return tabID && !tabsBefore.has(tabID);
@@ -1208,11 +1261,96 @@
     }
   }
 
-  function claimIssueTabTarget(tab, targetURL, {pending = false} = {}) {
+  function browserTabURLPending(tab) {
+    const webview = browserTabWebview(tab);
+    if (!webview) return false;
+    try {
+      return !normalizedBrowserURL(
+        webview.getURL?.() ?? webview.src ?? ""
+      );
+    } catch {
+      return true;
+    }
+  }
+
+  function expectedIssueTabLabel(task) {
+    if (task.tabLabel) return task.tabLabel;
+    if (
+      task.kind === "issue"
+      && task.issueNumber
+      && task.repositoryPath
+    ) {
+      return `Issue #${task.issueNumber} · ${task.repositoryPath}`;
+    }
+    return null;
+  }
+
+  function escapedPattern(value) {
+    return String(value).replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  }
+
+  function issueTabLabelMatches(task, label) {
+    const value = (label ?? "").trim();
+    if (!value) return false;
+    const expected = expectedIssueTabLabel(task);
+    if (expected && value === expected) return true;
+    if (
+      task.kind === "issue"
+      && task.issueNumber
+      && task.repositoryPath
+    ) {
+      const issue = new RegExp(
+        `(?:^|\\s)(?:Issue\\s+)?#${escapedPattern(task.issueNumber)}` +
+        `\\s*·\\s*${escapedPattern(task.repositoryPath)}(?:\\s|$)`,
+        "u"
+      );
+      return issue.test(value);
+    }
+    return task.kind === "issues"
+      && value === `Issues · ${task.repositoryPath}`;
+  }
+
+  function rejectedIssueTabKey(tabID, targetURL) {
+    return `${tabID}\n${normalizedBrowserURL(targetURL)}`;
+  }
+
+  function browserTabMayMatchTask(task, tab) {
+    const tabID = browserTabID(tab);
+    const claim = tabID ? issueTargetByTabID.get(tabID) : null;
+    if (
+      claim?.targetURL === normalizedBrowserURL(task.targetURL)
+    ) {
+      return true;
+    }
+    return !rejectedIssueTabIDs.has(
+      rejectedIssueTabKey(tabID, task.targetURL)
+    )
+      && browserTabVisible(tab)
+      && issueTabLabelMatches(
+        task,
+        tab.getAttribute("aria-label")
+      );
+  }
+
+  function browserTabMatchesConversation(task, webview) {
+    const conversation = webview?.getAttribute(
+      "data-browser-sidebar-conversation-id"
+    );
+    return !task.threadId
+      || !conversation
+      || conversation === task.threadId;
+  }
+
+  function claimIssueTabTarget(
+    tab,
+    targetURL,
+    {pending = false, owner = null} = {}
+  ) {
     const tabID = browserTabID(tab);
     if (!tabID) return null;
     const current = issueTargetByTabID.get(tabID);
     if (current?.targetURL === targetURL) {
+      if (owner) current.owner = owner;
       if (pending && browserTabIsLoadingMainFrame(tab)) {
         current.locked = false;
       }
@@ -1233,6 +1371,7 @@
       canonicalURL: initialURL || targetURL,
       redirectURL: "",
       locked: !(pending && loading) && Boolean(initialURL),
+      owner,
       webview: null,
       attach: null,
       dispose: null,
@@ -1301,9 +1440,9 @@
     return claim;
   }
 
-  function issueTab(task, tabsBefore = null) {
+  function issueTabCandidateState(task) {
     const targetURL = normalizedBrowserURL(task.targetURL);
-    const tabs = browserTabs();
+    const matches = new Map();
     const openTabIDs = browserTabIDsInDocument();
     if (openTabIDs) {
       for (const [tabID, claim] of issueTargetByTabID) {
@@ -1313,46 +1452,102 @@
       }
     }
 
-    for (const tab of tabs) {
-      const tabID = browserTabID(tab);
-      const pending = Boolean(tabID && tabsBefore?.has(tabID));
-      const claimed = tabID ? issueTargetByTabID.get(tabID) : null;
-      if (claimed?.targetURL === targetURL) {
-        if (pending && browserTabIsLoadingMainFrame(tab)) {
-          claimed.locked = false;
-        }
-        claimed.attach?.();
-        const currentURL = browserTabURL(tab);
-        if (
-          !claimed.locked ||
-          !currentURL ||
-          currentURL === claimed.canonicalURL
-        ) {
-          return tab;
-        }
-        claimed.dispose?.();
-        issueTargetByTabID.delete(tabID);
-      }
-      const webview = browserTabWebview(tab);
-      let currentURL = "";
-      try {
-        currentURL = webview?.getURL?.() ?? webview?.src ?? "";
-      } catch {}
+    const add = (tabID, source) => {
+      if (!tabID) return;
+      const current = matches.get(tabID) ?? {
+        tabID,
+        tab: browserTabElementByID(tabID),
+        webview: browserTabWebviewByID(tabID),
+        sources: new Set(),
+      };
+      current.tab ??= browserTabElementByID(tabID);
+      current.webview ??= browserTabWebviewByID(tabID);
+      current.sources.add(source);
+      matches.set(tabID, current);
+    };
+
+    for (const [tabID, claim] of issueTargetByTabID) {
+      if (claim.targetURL !== targetURL) continue;
+      const currentURL = browserTabURLByID(tabID);
       if (
-        normalizedBrowserURL(currentURL) === targetURL ||
-        (
-          task.kind === "issues" &&
-          tab.getAttribute("aria-label")?.trim() === task.tabLabel
+        claim.locked
+        && currentURL
+        && currentURL !== claim.canonicalURL
+      ) {
+        claim.dispose?.();
+        issueTargetByTabID.delete(tabID);
+        continue;
+      }
+      claim.attach?.();
+      add(tabID, "claim");
+    }
+
+    for (const tab of browserTabElements()) {
+      const tabID = browserTabID(tab);
+      const currentURL = browserTabURLByID(tabID);
+      if (currentURL === targetURL) {
+        add(tabID, "url");
+      } else if (
+        !currentURL
+        && !rejectedIssueTabIDs.has(
+          rejectedIssueTabKey(tabID, targetURL)
+        )
+        && browserTabVisible(tab)
+        && issueTabLabelMatches(
+          task,
+          tab.getAttribute("aria-label")
         )
       ) {
-        claimIssueTabTarget(tab, targetURL, {pending});
-        return tab;
+        add(tabID, "label");
       }
     }
-    return null;
+
+    for (const webview of document.querySelectorAll(
+      "webview[data-browser-sidebar-browser-tab-id]"
+    )) {
+      const tabID = webview.getAttribute(
+        "data-browser-sidebar-browser-tab-id"
+      );
+      if (!browserTabMatchesConversation(task, webview)) continue;
+      let currentURL = "";
+      try {
+        currentURL = normalizedBrowserURL(
+          webview.getURL?.() ?? webview.src ?? ""
+        );
+      } catch {}
+      if (currentURL === targetURL) add(tabID, "webview");
+    }
+
+    return {
+      targetURL,
+      matches: [...matches.values()].map(match => ({
+        ...match,
+        sources: [...match.sources],
+        selected: match.tab?.getAttribute("aria-selected") === "true",
+      })),
+    };
   }
 
-  function waitForOpenedIssueTab(task, tabsBefore, timeout = 5_000) {
+  function issueTab(task, pendingIDs = null, ignoredTabIDs = null) {
+    const state = issueTabCandidateState(task);
+    const matches = state.matches.filter(match =>
+      !ignoredTabIDs?.has(match.tabID)
+    );
+    if (matches.length !== 1) return null;
+    const match = matches[0];
+    if (!match.tab) return null;
+    claimIssueTabTarget(match.tab, state.targetURL, {
+      pending: Boolean(pendingIDs?.has(match.tabID)),
+    });
+    return match.tab;
+  }
+
+  function waitForOpenedIssueTab(
+    task,
+    tabsBefore,
+    ignoredTabIDs = null,
+    timeout = 5_000
+  ) {
     const targetURL = normalizedBrowserURL(task.targetURL);
     const navigationEvents = [
       "did-start-navigation",
@@ -1408,7 +1603,7 @@
         const pendingIDs = new Set(
           newBrowserTabs(tabsBefore).map(browserTabID).filter(Boolean)
         );
-        const existing = issueTab(task, pendingIDs);
+        const existing = issueTab(task, pendingIDs, ignoredTabIDs);
         if (existing) {
           finish({tab: existing, created: false});
           return;
@@ -1446,32 +1641,7 @@
     return null;
   }
 
-  async function ensureIssueTab(task) {
-    showBrowserTabs();
-    const tabsReady = await waitForCondition(
-      () => {
-        showBrowserTabs();
-        return browserTabsReady();
-      },
-      5_000
-    );
-    if (disposed || issueNavigationTask !== task) return;
-    if (!tabsReady) {
-      task.phase = "failed";
-      task.lastResult = "tabs-not-ready";
-      return;
-    }
-
-    const existing = issueTab(task);
-    if (existing) {
-      const selected = existing.getAttribute("aria-selected") === "true";
-      activateIssueTab(existing);
-      task.phase = selected ? "selected" : "switched";
-      task.lastResult = task.phase;
-      task.tabLabel = existing.getAttribute("aria-label");
-      return;
-    }
-
+  async function openIssueTab(task, ignoredTabIDs = null) {
     task.phase = "opening";
     const tabsBefore = browserTabIDs();
     const link = document.createElement("a");
@@ -1482,17 +1652,150 @@
     link.click();
     link.remove();
 
-    const opened = (await waitForOpenedIssueTab(task, tabsBefore))?.tab;
+    const opened = (await waitForOpenedIssueTab(
+      task,
+      tabsBefore,
+      ignoredTabIDs
+    ))?.tab;
     if (disposed || issueNavigationTask !== task) return;
     if (!opened) {
       task.phase = "failed";
       task.lastResult = "tab-not-found";
       return;
     }
+    task.tabMatchCount = 1;
+    task.tabMatchIDs = [browserTabID(opened)].filter(Boolean);
+    task.tabMatchURLs = [browserTabURL(opened)];
+    task.tabMatchSources = [["opened"]];
     activateIssueTab(opened);
     task.phase = "opened";
     task.lastResult = "opened";
     task.tabLabel = opened.getAttribute("aria-label");
+  }
+
+  async function ensureIssueTab(task) {
+    showBrowserTabs();
+    const surface = await waitForCondition(
+      () => {
+        showBrowserTabs();
+        const state = issueTabCandidateState(task);
+        if (state.matches.length) return state;
+        if (browserTabElements().some(tab =>
+          browserTabMayMatchTask(task, tab)
+          && browserTabURLPending(tab)
+        )) return null;
+        return browserTabsReady() ? state : null;
+      },
+      5_000
+    );
+    if (disposed || issueNavigationTask !== task) return;
+    if (!surface) {
+      task.phase = "failed";
+      task.lastResult = "tabs-not-ready";
+      return;
+    }
+
+    const recordMatches = state => {
+      task.tabMatchCount = state.matches.length;
+      task.tabMatchIDs = state.matches.map(match => match.tabID);
+      task.tabMatchURLs = state.matches.map(match =>
+        browserTabURLByID(match.tabID)
+      );
+      task.tabMatchSources = state.matches.map(match => match.sources);
+    };
+    recordMatches(surface);
+
+    if (surface.matches.length > 1) {
+      task.phase = "ambiguous";
+      task.lastResult = "multiple-target-tabs";
+      return;
+    }
+
+    if (surface.matches.length === 1) {
+      const resolved = await waitForCondition(
+        () => {
+          const state = issueTabCandidateState(task);
+          if (state.matches.length !== 1) return { state };
+          const tab = state.matches[0].tab;
+          if (!tab) return null;
+          tab.scrollIntoView?.({
+            block: "nearest",
+            inline: "nearest",
+          });
+          return rightPanelSurfaceVisible(tab) ? { state } : null;
+        },
+        5_000
+      );
+      if (disposed || issueNavigationTask !== task) return;
+      if (!resolved) {
+        task.phase = "failed";
+        task.lastResult = "tab-ui-not-mounted";
+        return;
+      }
+      recordMatches(resolved.state);
+      if (resolved.state.matches.length > 1) {
+        task.phase = "ambiguous";
+        task.lastResult = "multiple-target-tabs";
+        return;
+      }
+      const existing = resolved.state.matches[0]?.tab ?? null;
+      if (!existing) {
+        task.phase = "failed";
+        task.lastResult = "tab-ui-not-mounted";
+        return;
+      }
+      const sources = new Set(resolved.state.matches[0].sources);
+      const labelOnly = sources.size === 1 && sources.has("label");
+      const claim = claimIssueTabTarget(
+        existing,
+        surface.targetURL,
+        {owner: task}
+      );
+      const labelTabID = resolved.state.matches[0].tabID;
+      const releaseLabelClaim = () => {
+        const currentClaim = issueTargetByTabID.get(labelTabID);
+        if (currentClaim !== claim || currentClaim.owner !== task) {
+          return;
+        }
+        claim.dispose?.();
+        issueTargetByTabID.delete(labelTabID);
+      };
+      const selected = existing.getAttribute("aria-selected") === "true";
+      activateIssueTab(existing);
+      if (labelOnly) {
+        const verified = await waitForCondition(
+          () => {
+            if (disposed || issueNavigationTask !== task) {
+              return "cancelled";
+            }
+            return browserTabURLByID(labelTabID) ===
+              surface.targetURL;
+          }
+        );
+        if (disposed || issueNavigationTask !== task) {
+          releaseLabelClaim();
+          return;
+        }
+        if (verified === "cancelled") {
+          releaseLabelClaim();
+          return;
+        }
+        if (!verified) {
+          releaseLabelClaim();
+          rejectedIssueTabIDs.add(
+            rejectedIssueTabKey(labelTabID, surface.targetURL)
+          );
+          await openIssueTab(task, new Set([labelTabID]));
+          return;
+        }
+      }
+      task.phase = selected ? "selected" : "switched";
+      task.lastResult = task.phase;
+      task.tabLabel = existing.getAttribute("aria-label");
+      return;
+    }
+
+    await openIssueTab(task);
   }
 
   async function checkIssueNavigation() {
@@ -1541,6 +1844,7 @@
     const task = {
       ...resolution.target,
       taskTitle: title,
+      threadId: mainThreadId,
       phase: "pending",
       lastResult: null,
     };
@@ -1925,12 +2229,15 @@
     if (record.type === "attributes") {
       return record.target.hasAttribute(
         "data-above-composer-conversation-id"
+      ) || record.target.hasAttribute(
+        "data-response-update-thread"
       );
     }
     if (record.type !== "childList") return false;
     const selector =
       '[data-pip-anchor-host="codex-main-thread"],' +
-      "[data-above-composer-conversation-id]";
+      "[data-above-composer-conversation-id]," +
+      "[data-response-update-thread]";
     return [...record.addedNodes, ...record.removedNodes].some(node =>
       node.nodeType === Node.ELEMENT_NODE &&
       (node.matches(selector) || node.querySelector(selector))
@@ -1965,7 +2272,10 @@
     const mainRoot = document.querySelector("#root") ?? document.body;
     mainThreadObserver.observe(mainRoot, {
       attributes: true,
-      attributeFilter: ["data-above-composer-conversation-id"],
+      attributeFilter: [
+        "data-above-composer-conversation-id",
+        "data-response-update-thread",
+      ],
       childList: true,
       subtree: true,
     });
@@ -2018,6 +2328,7 @@
       claim.dispose?.();
     }
     issueTargetByTabID.clear();
+    rejectedIssueTabIDs.clear();
     globalThis.__codexPlusProjectOrder?.dispose?.();
     style.remove();
     notice?.remove();

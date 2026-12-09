@@ -52,6 +52,96 @@ const FIXTURE = `
   </div>
 `;
 
+const TIMELINE_THREAD = '11111111-1111-4111-8111-111111111111';
+const TIMELINE_NEXT_THREAD = '99999999-9999-4999-8999-999999999999';
+const TIMELINE_LONG_TURN = '22222222-2222-4222-8222-222222222222';
+const TIMELINE_NEXT_TURN = '88888888-8888-4888-8888-888888888888';
+const TIMELINE_SHORT_TURN = '33333333-3333-4333-8333-333333333333';
+const TIMELINE_USER = '44444444-4444-4444-8444-444444444444';
+const TIMELINE_CROSS_USER = '55555555-5555-4555-8555-555555555555';
+const TIMELINE_SHORT_USER = '66666666-6666-4666-8666-666666666666';
+const TIMELINE_AGENT_1 = '77777777-7777-4777-8777-777777777777';
+const TIMELINE_AGENT_2 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const TIMELINE_AGENT_3 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const TIMELINE_SHORT_AGENT = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const TIMELINE_AGENT_ACTIVE = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+
+const TIMELINE_FIXTURE = `
+  <div data-app-shell-focus-area="main">
+    <div data-pip-anchor-host="codex-main-thread">
+      <div data-above-composer-conversation-id="${TIMELINE_THREAD}"></div>
+    </div>
+    <div id="timeline-transcript" class="thread-scroll-container"
+      style="height:300px;width:900px;overflow-y:auto;border:1px solid #ccc">
+      <div data-content-search-turn-key="${TIMELINE_LONG_TURN}"
+        id="timeline-long-turn" style="display:contents">
+        <div class="turn-BAkky6">
+          <div data-history-message-id="${TIMELINE_USER}">
+            <div class="flex flex-col items-end gap-2">
+              <h4 data-conversation-role="user">You said:You</h4>
+              <div>普通用户消息</div>
+              <span id="timeline-native-start" class="text-xs text-tertiary"
+                title="Wednesday, December 2, 2026 at 08:00:00 GMT+8">08:00</span>
+            </div>
+          </div>
+          <div id="timeline-long-spacer" style="height:700px"></div>
+          <div data-history-message-id="${TIMELINE_CROSS_USER}">
+            <div class="flex flex-col items-end gap-2">
+              <h4 data-conversation-role="user">You said:You</h4>
+              <div id="timeline-cross-message">Sent by ChatGPT from another chat</div>
+            </div>
+          </div>
+          <div id="timeline-agent-1" data-response-update-host="local"
+            data-response-update-thread="${TIMELINE_THREAD}"
+            data-response-update-item="${TIMELINE_AGENT_1}">
+            <h4 data-conversation-role="assistant">ChatGPT said:</h4>
+            <div>助手中间正文一</div>
+          </div>
+          <div id="timeline-agent-2" data-response-update-host="local"
+            data-response-update-thread="${TIMELINE_THREAD}"
+            data-response-update-item="${TIMELINE_AGENT_2}">
+            <h4 data-conversation-role="assistant">ChatGPT said:</h4>
+            <div>助手中间正文二</div>
+          </div>
+          <div id="timeline-agent-3" data-response-update-host="local"
+            data-response-update-thread="${TIMELINE_THREAD}"
+            data-response-update-item="${TIMELINE_AGENT_3}">
+            <h4 data-conversation-role="assistant">ChatGPT said:</h4>
+            <div>助手最终正文</div>
+            <div class="turn-action-controls">
+              <span id="timeline-native-end" class="text-xs text-tertiary"
+                title="Wednesday, December 2, 2026 at 08:03:20 GMT+8">08:03</span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div data-content-search-turn-key="${TIMELINE_SHORT_TURN}"
+        id="timeline-short-turn" style="display:contents">
+        <div class="turn-BAkky6">
+          <div data-history-message-id="${TIMELINE_SHORT_USER}">
+            <div class="flex flex-col items-end gap-2">
+              <h4 data-conversation-role="user">You said:You</h4>
+              <div>短回合用户消息</div>
+              <span class="text-xs text-tertiary"
+                title="Wednesday, December 2, 2026 at 08:04:10 GMT+8">08:04</span>
+            </div>
+          </div>
+          <div data-response-update-host="local"
+            data-response-update-thread="${TIMELINE_THREAD}"
+            data-response-update-item="${TIMELINE_SHORT_AGENT}">
+            <h4 data-conversation-role="assistant">ChatGPT said:</h4>
+            <div>短回合助手正文</div>
+            <div class="turn-action-controls">
+              <span class="text-xs text-tertiary"
+                title="Wednesday, December 2, 2026 at 08:04:30 GMT+8">08:04</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+`;
+
 function wait(milliseconds) {
   return new Promise(resolve => setTimeout(resolve, milliseconds));
 }
@@ -217,6 +307,15 @@ async function preparePage(cdp) {
   await setFixture(cdp);
 }
 
+async function prepareTimelinePage(cdp) {
+  await resetPage(cdp);
+  await cdp.evaluate(`(() => {
+    document.documentElement.lang = 'en-US';
+    document.body.innerHTML = ${JSON.stringify(TIMELINE_FIXTURE)};
+    return true;
+  })()`);
+}
+
 async function setFixture(cdp) {
   await cdp.evaluate(`(() => {
     document.documentElement.lang = 'en-US';
@@ -266,7 +365,7 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
 
   await preparePage(cdp);
   const initial = await install(cdp);
-  assert.equal(initial.version, 4);
+  assert.equal(initial.version, 5);
   assert.deepEqual(initial.settings, {
     alwaysVisible: true,
     showDate: true,
@@ -431,7 +530,7 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
   await cdp.send('Page.reload', {ignoreCache: true});
   await waitFor(async () => await cdp.evaluate('document.readyState === "complete"'));
   await waitFor(async () => await cdp.evaluate(
-    'globalThis.__smartShadowManagedWindow?.version === 4',
+    'globalThis.__smartShadowManagedWindow?.version === 5',
   ));
   await setFixture(cdp);
   await wait(300);
@@ -542,6 +641,237 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
     Storage.prototype.setItem = window.__smartShadowOriginalSetItem;
     return true;
   })()`);
+});
+
+test('managed Codex long-turn message times come from native item timestamps', {
+  timeout: 60_000,
+}, async t => {
+  const cdp = await launchRuntime(t);
+  await prepareTimelinePage(cdp);
+  await installTimelineMock(cdp);
+  const initial = await install(cdp);
+  assert.equal(initial.version, 5);
+
+  await waitFor(async () => await cdp.evaluate(
+    `document.querySelectorAll('[data-smart-shadow-item-time]').length === 3`,
+  ));
+  const firstRender = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    badges: [...document.querySelectorAll(
+      '[data-smart-shadow-item-time]'
+    )].map(node => ({
+      role: node.getAttribute('data-role'),
+      text: node.querySelector('time')?.textContent,
+      datetime: node.querySelector('time')?.getAttribute('datetime'),
+      title: node.getAttribute('title'),
+    })),
+    shortCount: document.querySelectorAll(
+      '#timeline-short-turn [data-smart-shadow-item-time]'
+    ).length,
+    status: globalThis.__smartShadowManagedWindow.status().messageTimes,
+  })`));
+  assert.deepEqual(
+    firstRender.badges.map(({role, text}) => ({role, text})),
+    [
+      {role: 'user', text: 'Dec 2, 2026, 08:00'},
+      {role: 'assistant', text: 'Dec 2, 2026, 08:01'},
+      {role: 'assistant', text: 'Dec 2, 2026, 08:02'},
+    ],
+  );
+  assert.match(firstRender.badges[1].datetime, /T00:01:20\.000Z$/);
+  assert.match(firstRender.badges[1].title, /助手消息完成时间/);
+  assert.equal(firstRender.shortCount, 0);
+  assert.equal(firstRender.status.phase, 'ready');
+  assert.equal(firstRender.status.itemTimes, 5);
+
+  await cdp.evaluate(`(() => {
+    const transcript = document.querySelector('#timeline-transcript');
+    transcript.scrollTop = 300;
+    transcript.dispatchEvent(new Event('scroll'));
+    return true;
+  })()`);
+  await waitFor(async () => await cdp.evaluate(
+    `document.querySelector('#smart-shadow-turn-time')
+      ?.getAttribute('data-visible') === 'true'`,
+  ));
+  const overlay = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    text: document.querySelector('#smart-shadow-turn-time')?.textContent,
+    title: document.querySelector('#smart-shadow-turn-time')?.title,
+    rect: (() => {
+      const node = document.querySelector('#smart-shadow-turn-time');
+      const rect = node.getBoundingClientRect();
+      return {x: rect.x, y: rect.y, w: rect.width, h: rect.height};
+    })(),
+  })`));
+  assert.match(overlay.text, /回合时间/);
+  assert.match(overlay.text, /Dec 2, 2026, 08:00/);
+  assert.match(overlay.title, /回合时间/);
+  assert.ok(overlay.rect.w > 0 && overlay.rect.h > 0);
+
+  await clickSetting(cdp, 'showDate');
+  await waitFor(async () => await cdp.evaluate(
+    `document.querySelector(
+      '[data-smart-shadow-item-time] time'
+    )?.textContent === '08:00'`,
+  ));
+  assert.match(
+    await cdp.evaluate(
+      `document.querySelector('#smart-shadow-turn-time').textContent`,
+    ),
+    /08:00$/,
+  );
+
+  await clickSetting(cdp, 'use24Hour');
+  await waitFor(async () => /8:00\s*AM/.test(
+    await cdp.evaluate(
+      `document.querySelector(
+        '[data-smart-shadow-item-time] time'
+      )?.textContent`,
+    ),
+  ));
+  assert.match(
+    await cdp.evaluate(
+      `document.querySelector('#smart-shadow-turn-time').textContent`,
+    ),
+    /8:00\s*AM$/,
+  );
+
+  await clickSetting(cdp, 'alwaysVisible');
+  await waitFor(async () => {
+    const state = await cdp.evaluate(`(() => ({
+      badge: getComputedStyle(document.querySelector(
+        '[data-smart-shadow-item-time]'
+      )).display,
+      overlay: getComputedStyle(document.querySelector(
+        '#smart-shadow-turn-time'
+      )).display,
+    }))()`);
+    return state.badge === 'none' && state.overlay === 'none';
+  });
+  await clickSetting(cdp, 'alwaysVisible');
+  await waitFor(async () => {
+    const state = await cdp.evaluate(`(() => ({
+      badge: getComputedStyle(document.querySelector(
+        '[data-smart-shadow-item-time]'
+      )).display,
+      visible: document.querySelector('#smart-shadow-turn-time')
+        .getAttribute('data-visible'),
+    }))()`);
+    return state.badge !== 'none' && state.visible === 'true';
+  });
+
+  await cdp.evaluate(`(() => {
+    const pages = globalThis.__timelineMock.pages[
+      ${JSON.stringify(TIMELINE_LONG_TURN)}
+    ];
+    pages[1].nextCursor = 'timeline-page-3';
+    pages.push({
+      data: [{
+        turnId: ${JSON.stringify(TIMELINE_LONG_TURN)},
+        item: {
+          type: 'agentMessage',
+          id: ${JSON.stringify(TIMELINE_AGENT_ACTIVE)},
+        },
+        startedAtMs: Date.parse('2026-12-02T00:05:00Z'),
+        completedAtMs: null,
+      }],
+      nextCursor: null,
+    });
+    const turn = document.querySelector('#timeline-long-turn .turn-BAkky6');
+    const message = document.createElement('div');
+    message.id = 'timeline-agent-active';
+    message.dataset.responseUpdateHost = 'local';
+    message.dataset.responseUpdateThread = ${JSON.stringify(TIMELINE_THREAD)};
+    message.dataset.responseUpdateItem = ${JSON.stringify(TIMELINE_AGENT_ACTIVE)};
+    const heading = document.createElement('h4');
+    heading.dataset.conversationRole = 'assistant';
+    heading.textContent = 'ChatGPT said:';
+    const copy = document.createElement('div');
+    copy.textContent = '活跃回合新增正文';
+    message.append(heading, copy);
+    turn.append(message);
+    return true;
+  })()`);
+  await waitFor(async () => await cdp.evaluate(
+    `document.querySelectorAll('[data-smart-shadow-item-time]').length === 4`,
+  ));
+  assert.match(
+    await cdp.evaluate(`document.querySelector(
+      '#timeline-agent-active [data-smart-shadow-item-time] time'
+    )?.textContent`),
+    /08:05/,
+  );
+  assert.match(
+    await cdp.evaluate(`document.querySelector(
+      '#timeline-agent-active [data-smart-shadow-item-time]'
+    )?.title`),
+    /助手消息开始时间/,
+  );
+  assert.doesNotMatch(
+    await cdp.evaluate(`document.querySelector(
+      '#timeline-agent-active [data-smart-shadow-item-time] time'
+    )?.textContent`),
+    /1970/,
+  );
+
+  await cdp.evaluate(`(() => {
+    document.querySelector('#timeline-agent-3')
+      ?.setAttribute('data-final-response', 'true');
+    const pages = globalThis.__timelineMock.pages[
+      ${JSON.stringify(TIMELINE_LONG_TURN)}
+    ];
+    pages[2].data[0].completedAtMs = Date.parse('2026-12-02T00:06:00Z');
+    document.querySelector('#timeline-long-turn .turn-BAkky6')
+      .append(document.createElement('span'));
+    return true;
+  })()`);
+  await waitFor(async () => await cdp.evaluate(
+    `document.querySelector(
+      '#timeline-agent-active [data-smart-shadow-item-time] time'
+    )?.getAttribute('datetime') === '2026-12-02T00:06:00.000Z'`,
+  ));
+  assert.match(
+    await cdp.evaluate(`document.querySelector(
+      '#timeline-agent-active [data-smart-shadow-item-time]'
+    )?.title`),
+    /助手消息完成时间/,
+  );
+
+  await cdp.evaluate(`(() => {
+    const turn = document.querySelector('#timeline-long-turn .turn-BAkky6');
+    const message = document.createElement('div');
+    message.id = 'timeline-missing-item';
+    message.dataset.responseUpdateHost = 'local';
+    message.dataset.responseUpdateThread = ${JSON.stringify(TIMELINE_THREAD)};
+    message.dataset.responseUpdateItem = 'missing-item-without-time';
+    const heading = document.createElement('h4');
+    heading.dataset.conversationRole = 'assistant';
+    heading.textContent = 'ChatGPT said:';
+    const copy = document.createElement('div');
+    copy.textContent = '没有逐条时间的目标';
+    message.append(heading, copy);
+    turn.append(message);
+    return true;
+  })()`);
+  await wait(700);
+  const requestCount = await cdp.evaluate(`globalThis.__timelineMock.calls
+    .filter(call => call.turnId === ${JSON.stringify(TIMELINE_LONG_TURN)})
+    .length`);
+  await cdp.evaluate(`(() => {
+    const turn = document.querySelector('#timeline-long-turn .turn-BAkky6');
+    for (let index = 0; index < 12; index += 1) {
+      const node = document.createElement('span');
+      node.textContent = 'stream-' + index;
+      turn.append(node);
+    }
+    return true;
+  })()`);
+  await wait(250);
+  assert.equal(
+    await cdp.evaluate(`globalThis.__timelineMock.calls
+      .filter(call => call.turnId === ${JSON.stringify(TIMELINE_LONG_TURN)})
+      .length`),
+    requestCount,
+  );
 });
 
 async function readHookPanel(cdp) {
@@ -698,6 +1028,172 @@ async function installAppServerMock(cdp, options = {}) {
     return true;
   })()`);
 }
+
+async function installTimelineMock(cdp) {
+  return await cdp.evaluate(`(() => {
+    const pages = {
+      ${JSON.stringify(TIMELINE_LONG_TURN)}: [
+        {
+          data: [
+            {
+              turnId: ${JSON.stringify(TIMELINE_LONG_TURN)},
+              item: {
+                type: 'userMessage',
+                id: ${JSON.stringify(TIMELINE_USER)},
+              },
+              startedAtMs: Date.parse('2026-12-02T00:00:00Z'),
+              completedAtMs: Date.parse('2026-12-02T00:00:00Z'),
+            },
+            {
+              turnId: ${JSON.stringify(TIMELINE_LONG_TURN)},
+              item: {
+                type: 'userMessage',
+                id: ${JSON.stringify(TIMELINE_CROSS_USER)},
+              },
+              startedAtMs: Date.parse('2026-12-02T00:00:30Z'),
+              completedAtMs: Date.parse('2026-12-02T00:00:30Z'),
+            },
+            {
+              turnId: ${JSON.stringify(TIMELINE_LONG_TURN)},
+              item: {
+                type: 'agentMessage',
+                id: ${JSON.stringify(TIMELINE_AGENT_1)},
+              },
+              startedAtMs: Date.parse('2026-12-02T00:01:00Z'),
+              completedAtMs: Date.parse('2026-12-02T00:01:20Z'),
+            },
+          ],
+          nextCursor: 'timeline-page-2',
+        },
+        {
+          data: [
+            {
+              turnId: ${JSON.stringify(TIMELINE_LONG_TURN)},
+              item: {
+                type: 'agentMessage',
+                id: ${JSON.stringify(TIMELINE_AGENT_2)},
+              },
+              startedAtMs: Date.parse('2026-12-02T00:02:00Z'),
+              completedAtMs: Date.parse('2026-12-02T00:02:10Z'),
+            },
+            {
+              turnId: ${JSON.stringify(TIMELINE_LONG_TURN)},
+              item: {
+                type: 'agentMessage',
+                id: ${JSON.stringify(TIMELINE_AGENT_3)},
+              },
+              startedAtMs: Date.parse('2026-12-02T00:03:00Z'),
+              completedAtMs: Date.parse('2026-12-02T00:03:20Z'),
+            },
+          ],
+          nextCursor: null,
+        },
+      ],
+      ${JSON.stringify(TIMELINE_SHORT_TURN)}: [{
+        data: [
+          {
+            turnId: ${JSON.stringify(TIMELINE_SHORT_TURN)},
+            item: {
+              type: 'userMessage',
+              id: ${JSON.stringify(TIMELINE_SHORT_USER)},
+            },
+            startedAtMs: Date.parse('2026-12-02T00:04:10Z'),
+            completedAtMs: Date.parse('2026-12-02T00:04:10Z'),
+          },
+          {
+            turnId: ${JSON.stringify(TIMELINE_SHORT_TURN)},
+            item: {
+              type: 'agentMessage',
+              id: ${JSON.stringify(TIMELINE_SHORT_AGENT)},
+            },
+            startedAtMs: Date.parse('2026-12-02T00:04:20Z'),
+            completedAtMs: Date.parse('2026-12-02T00:04:30Z'),
+          },
+        ],
+        nextCursor: null,
+      }],
+    };
+    const pageIndex = {};
+    const calls = [];
+    const respond = (request, result, error) => {
+      window.dispatchEvent(new MessageEvent('message', {
+        data: {
+          type: 'mcp-response',
+          hostId: 'local',
+          message: error
+            ? {id: request.id, error}
+            : {id: request.id, result},
+        },
+        origin: window.location.origin,
+        source: window,
+      }));
+    };
+    globalThis.electronBridge = {
+      sendMessageFromView: async message => {
+        const request = message.request;
+        calls.push({
+          method: request.method,
+          turnId: request.params?.turnId ?? null,
+          cursor: request.params?.cursor ?? null,
+        });
+        if (request.method === 'thread/items/list') {
+          const turnID = request.params?.turnId;
+          const candidates = pages[turnID] ?? [{data: [], nextCursor: null}];
+          if (!request.params?.cursor) pageIndex[turnID] = 0;
+          const index = pageIndex[turnID] ?? 0;
+          pageIndex[turnID] = index + 1;
+          respond(
+            request,
+            candidates[Math.min(index, candidates.length - 1)]
+          );
+          return;
+        }
+        if (request.method === 'config/read') {
+          respond(request, {
+            layers: [{
+              name: {
+                type: 'user',
+                file: '/Users/test/.codex/config.toml',
+              },
+            }],
+          });
+          return;
+        }
+        respond(request, null, {
+          code: -32603,
+          message: 'No such file or directory (os error 2)',
+        });
+      },
+    };
+    globalThis.__timelineMock = {pages, pageIndex, calls};
+    return true;
+  })()`);
+}
+
+test('managed Codex retries item times after a transient bridge failure', {
+  timeout: 60_000,
+}, async t => {
+  const cdp = await launchRuntime(t);
+  await prepareTimelinePage(cdp);
+  await install(cdp);
+  await waitFor(async () => {
+    const status = await cdp.evaluate(
+      'globalThis.__smartShadowManagedWindow.status().messageTimes',
+    );
+    return status.phase === 'partial';
+  });
+  await installTimelineMock(cdp);
+  await cdp.evaluate('window.dispatchEvent(new Event("focus"))');
+  await waitFor(async () => await cdp.evaluate(
+    `document.querySelectorAll('[data-smart-shadow-item-time]').length === 3`,
+  ));
+  assert.equal(
+    await cdp.evaluate(
+      'globalThis.__smartShadowManagedWindow.status().messageTimes.phase',
+    ),
+    'ready',
+  );
+});
 
 test('managed Codex hook control reads and writes host state', {timeout: 60_000}, async t => {
   const cdp = await launchRuntime(t);
