@@ -3025,19 +3025,45 @@
     return null;
   }
 
+  function escapedPattern(value) {
+    return String(value).replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  }
+
+  function issueTabLabelMatches(task, label) {
+    const value = (label ?? "").trim();
+    if (!value) return false;
+    const expected = expectedIssueTabLabel(task);
+    if (expected && value === expected) return true;
+    if (
+      task.kind === "issue"
+      && task.issueNumber
+      && task.repositoryPath
+    ) {
+      const issue = new RegExp(
+        `(?:^|\\s)(?:Issue\\s+)?#${escapedPattern(task.issueNumber)}` +
+        `\\s*·\\s*${escapedPattern(task.repositoryPath)}(?:\\s|$)`,
+        "u"
+      );
+      return issue.test(value);
+    }
+    return task.kind === "issues"
+      && value === `Issues · ${task.repositoryPath}`;
+  }
+
   function browserTabMayMatchTask(task, tab) {
     const tabID = browserTabID(tab);
     const webview = browserTabWebview(tab);
-    if (!browserTabMatchesConversation(task, webview)) return false;
     const claim = tabID ? issueTargetByTabID.get(tabID) : null;
     if (
       claim?.targetURL === normalizedBrowserURL(task.targetURL)
     ) {
       return true;
     }
-    return expectedIssueTabLabel(task)
-      && tab.getAttribute("aria-label")?.trim()
-        === expectedIssueTabLabel(task);
+    if (!browserTabMatchesConversation(task, webview)) return false;
+    return issueTabLabelMatches(
+      task,
+      tab.getAttribute("aria-label")
+    );
   }
 
   function browserTabMatchesConversation(task, webview) {
@@ -3170,12 +3196,6 @@
 
     for (const [tabID, claim] of issueTargetByTabID) {
       if (claim.targetURL !== targetURL) continue;
-      const webview = browserTabWebviewByID(tabID);
-      if (!browserTabMatchesConversation(task, webview)) {
-        claim.dispose?.();
-        issueTargetByTabID.delete(tabID);
-        continue;
-      }
       const currentURL = browserTabURLByID(tabID);
       if (
         claim.locked
@@ -3193,15 +3213,16 @@
     for (const tab of browserTabElements()) {
       const tabID = browserTabID(tab);
       const webview = browserTabWebviewByID(tabID);
-      if (!browserTabMatchesConversation(task, webview)) continue;
       const currentURL = browserTabURLByID(tabID);
-      const tabLabel = expectedIssueTabLabel(task);
       if (currentURL === targetURL) {
         add(tabID, "url");
       } else if (
         !currentURL
-        && tabLabel
-        && tab.getAttribute("aria-label")?.trim() === tabLabel
+        && browserTabMatchesConversation(task, webview)
+        && issueTabLabelMatches(
+          task,
+          tab.getAttribute("aria-label")
+        )
       ) {
         add(tabID, "label");
       }
