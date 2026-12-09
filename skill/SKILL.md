@@ -74,14 +74,14 @@ Codex 的空白新任务落地页本身不接受 `Command+T`；因此自动分�
 - 当 `manual_hold=true` 时，还必须有 `codex_plus_manual_hold_reason`、`codex_plus_manual_hold_at`、`codex_plus_manual_hold_actor`
 - `codex_plus_project_issue` 可选；提供时必须是 `codex_plus_repository` 下的 Issue URL
 
-页面按精确 thread ID、项目根和 Git 远端核对线程，并要求 `projectGroupID`、主管 thread ID、repository、heartbeat automation ID 和 Project 引用分别唯一。缺字段、重复身份、project/issue 引用非法、线程身份或 `canAcceptDirectInput` 不符、API 失败或 Pinned 观察不完整时保持 `waiting-for-registry` / `registry-incomplete` / `identity-mismatch` / `observation-unknown`，不注入、不猜、不恢复 heartbeat。
+页面按精确 thread ID、项目根和 Git 远端核对线程，并要求 `projectGroupID`、主管 thread ID、repository、heartbeat automation ID 和 Project 引用分别唯一。缺字段、重复身份、project/issue 引用非法、线程身份不符、API 失败或 Pinned 观察不完整时保持 `waiting-for-registry` / `registry-incomplete` / `identity-mismatch` / `observation-unknown`，不注入、不猜、不恢复 heartbeat。`canAcceptDirectInput=false` 时拒绝；真实页面返回 `notLoaded/null` 时只允许走 `turn/start`，由服务端加载线程并做准入校验。
 
-多窗口记录按 `codex-plus.pin-board.v1.window.<projectGroupID>:<windowId>` 分键写入，避免整对象读改写互相覆盖。每个运行本 runtime 的受管页面每 5 秒写一次观察，15 秒未更新即过期；离窗、重载、`thread/read` 失败或身份不符写 `pinned=null` 和对应证据，不伪造 Unpin。正常离场记录在 15 秒内仍阻断暂停，过期后可判定为已离场；崩溃留下的非离场过期记录继续使 coverage 保持 partial。仅当所有已登记且存活的 runtime 窗口明确 Unpin 才允许暂停。没有官方窗口枚举入口时，coverage 的 `scope=registered-runtime-windows` 只代表已加载本 runtime 的窗口，不能外推为操作系统全部窗口。项目级 Web Lock 串行化同一 action 的 ledger 读写和投递，锁不可用时 fail closed。
+多窗口记录按 `codex-plus.pin-board.v1.window.<projectGroupID>:<windowId>` 分键写入，避免整对象读改写互相覆盖。每个运行本 runtime 的受管页面每 5 秒写一次观察，15 秒未更新即过期；离窗、重载、`thread/read` 失败或身份不符写 `pinned=null` 和对应证据，不伪造 Unpin。正常离场记录在 15 秒内仍阻断暂停，过期后可判定为已离场；崩溃留下的非离场过期记录继续使 coverage 保持 partial。决定暂停前，页面通过 `BroadcastChannel` 向所有已知 runtime 窗口发出带 `requestId` 的新鲜观察请求；任一有项目记录的窗口不回复、身份不符或返回 unknown，就不暂停。仅当所有已登记且存活的 runtime 窗口明确 Unpin 才允许暂停。没有官方窗口枚举入口时，coverage 的 `scope=registered-runtime-windows` 只代表已加载本 runtime 的窗口，不能外推为操作系统全部窗口；注入任务同时带 `coverageScope`。项目级 Web Lock 串行化同一 action 的 ledger 读写和投递，锁不可用时 fail closed。
 
 `manual_hold` 只从上述项目 metadata 读取，页面不写这个字段。Pin 遇到 `true` 或 `unknown` 都不恢复 heartbeat；`true` 可以核回 PAUSED，`unknown` 直接 fail closed。Unpin 可以请求 PAUSED，但不得写、清或覆盖 `manual_hold`。
 
 `heartbeat.createAllowed` 仅在 Pin、`manual_hold=false` 且没有既有 automation ID 时为 `true`。其他情况，包括 Unpin，任务都不得创建 heartbeat。`requestedDesiredState` 只表示 heartbeat 期望状态；`boardDesiredState` 只表示 Project 处理方式。
 
-主管任务负责创建或复用唯一项目 Issue，并按项目规则直接执行或只创建一个专员。Project 和项目 Issue 确认后，主管用官方项目组 metadata 入口写回 `codex_plus_github_project` 与 `codex_plus_project_issue` 并读回；页面只读登记，不代替写回。
+主管任务负责创建或复用唯一项目 Issue，并按项目规则直接执行或只创建一个专员。Project、项目 Issue 和新建 heartbeat 确认后，主管用官方项目组 metadata 入口写回 `codex_plus_github_project`、`codex_plus_project_issue` 和 `codex_plus_heartbeat_automation_id` 并读回；页面只读登记，不代替写回。
 
-投递先用本地 ledger 记 `sending`，再按线程状态走 `turn/start` 或 `thread/queue/add`；没有精确 `clientId` 读回时只记 `unconfirmed` / `pending`，不当成已发送。结果回写 ledger 失败时记 `unknown`，不把内存里的成功响应当成持久回执。之后自动或用 `refresh({force:true})` 重试时沿用同一事实版本和幂等键，不新建 Issue、专员或 automation。ledger 初始不可写时不发送。`globalThis.__codexPlusPinProjectBoard.status()` 可读回版本、协议、当前窗口、项目观察、coverage 和投递 receipt。
+投递先用本地 ledger 记 `sending`，再按线程状态走 `turn/start` 或 `thread/queue/add`。active 线程优先把 queue/add 响应里的精确 `clientUserMessageId` 作为回执，避免 queue item 已被消费时误报未送达；只有响应不带精确 key 才分页查询 queue。没有精确 `clientId` 读回时只记 `unconfirmed` / `pending`，不当成已发送。结果回写 ledger 失败时记 `unknown`，不把内存里的成功响应当成持久回执。之后自动或用 `refresh({force:true})` 重试时沿用同一事实版本和幂等键，不新建 Issue、专员或 automation。ledger 初始不可写时不发送。`globalThis.__codexPlusPinProjectBoard.status()` 可读回版本、协议、当前窗口、项目观察、coverage、peer channel 和投递 receipt。

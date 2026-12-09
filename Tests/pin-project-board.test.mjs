@@ -218,7 +218,28 @@ async function launchRuntime(t) {
       document.readyState === "complete" &&
       Boolean(document.body)`,
   ));
+  cdp.pageURL = url;
+  cdp.debugPort = port;
   return cdp;
+}
+
+async function openRuntimePage(t, cdp) {
+  const response = await fetch(
+    `http://127.0.0.1:${cdp.debugPort}/json/new?` +
+      encodeURIComponent(cdp.pageURL),
+    {method: 'PUT'},
+  );
+  const target = await response.json();
+  const page = new CDP(target.webSocketDebuggerUrl);
+  await page.connect();
+  t.after(() => page.close());
+  await page.send('Page.enable');
+  await waitFor(async () => await page.evaluate(
+    `location.href === ${JSON.stringify(cdp.pageURL)} &&
+      document.readyState === "complete" &&
+      Boolean(document.body)`,
+  ));
+  return page;
 }
 
 async function installFixture(cdp, {
@@ -232,12 +253,14 @@ async function installFixture(cdp, {
   failThreadRead = false,
   suppressReadback = false,
   queueSecondPageOnly = false,
+  queueAddReturnsClientID = true,
   failDispatchWriteAt = [],
   windowId = 'current-window',
   preloadWindows = null,
+  resetStorage = true,
 } = {}) {
   await cdp.evaluate(`(() => {
-    localStorage.clear();
+    if (${JSON.stringify(resetStorage)}) localStorage.clear();
     sessionStorage.clear();
     sessionStorage.setItem(
       'codex-plus.pin-board.window-id.v1',
@@ -259,6 +282,7 @@ async function installFixture(cdp, {
         failThreadRead,
         suppressReadback,
         queueSecondPageOnly,
+        queueAddReturnsClientID,
         failDispatchWriteAt,
       })},
     };
@@ -336,7 +360,9 @@ async function installFixture(cdp, {
           reply({
             queuedSubmission: {
               id: 'queue-' + state.queueCount,
-              clientUserMessageId: state.lastQueueClientID,
+              clientUserMessageId: config.queueAddReturnsClientID
+                ? state.lastQueueClientID
+                : '',
               input: request.params.input,
             },
           });
@@ -423,6 +449,13 @@ function dispatchRequests(list, method = 'turn/start') {
   return list.filter(request => request.method === method);
 }
 
+function taskRequests(list) {
+  return list.filter(request =>
+    request.method === 'turn/start' ||
+    request.method === 'thread/queue/add'
+  ).map(taskFromRequest);
+}
+
 test('Pin sends one structured task and duplicate refresh does not resend', async t => {
   const cdp = await launchRuntime(t);
   await installFixture(cdp);
@@ -459,6 +492,11 @@ test('Pin sends one structured task and duplicate refresh does not resend', asyn
     task.registryWriteback.projectIssueKey,
     'codex_plus_project_issue',
   );
+  assert.equal(
+    task.registryWriteback.heartbeatAutomationIDKey,
+    'codex_plus_heartbeat_automation_id',
+  );
+  assert.equal(task.coverageScope, 'registered-runtime-windows');
   assert.equal(task.execution.mode, 'direct-or-single-specialist');
   assert.equal(task.coverage, 'complete');
   assert.match(task.factRevision, /^sha256:[0-9a-f]{64}$/u);
@@ -504,40 +542,32 @@ test('reload keeps the same dispatch key and does not resend', async t => {
   );
 });
 
-test('all covered windows must be unpinned before a pause task', async t => {
+test('a fresh peer snapshot overrides a stale false and pause runs once', async t => {
   const cdp = await launchRuntime(t);
+  const other = await openRuntimePage(t, cdp);
+  await installFixture(other, {
+    pinned: true,
+    windowId: 'window-b',
+  });
+  await waitFor(async () =>
+    (await other.evaluate(
+      'globalThis.__codexPlusPinProjectBoard.status()',
+    )).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+
   await installFixture(cdp, {
     pinned: false,
     threadData: thread({section: null}),
-    preloadWindows: {
-      'current-window': {
-        windowId: 'current-window',
-        pinned: false,
-        evidence: 'canonical-unpinned',
-        observedAt: Date.now(),
-      },
-      'other-window': {
-        windowId: 'other-window',
-        pinned: true,
-        evidence: 'pinned-row',
-        observedAt: Date.now(),
-      },
-    },
+    windowId: 'window-a',
+    resetStorage: false,
   });
-  const storeKey =
-    `codex-plus.pin-board.v1.window.${PROJECT_ID}:other-window`;
-  await cdp.evaluate(
-    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
-  );
-  await waitFor(async () =>
-    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
-  );
-  let list = await requests(cdp);
-  assert.equal(dispatchRequests(list).length, 1);
-  assert.equal(taskFromRequest(dispatchRequests(list)[0]).action, 'pin');
+  await waitFor(async () => (await state(cdp)).projects?.length === 1);
+  await cdp.evaluate('globalThis.__pinTest.requests.length = 0');
 
+  const peerRecordKey =
+    `codex-plus.pin-board.v1.window.${PROJECT_ID}:window-b`;
   await cdp.evaluate(`(() => {
-    const key = ${JSON.stringify(storeKey)};
+    const key = ${JSON.stringify(peerRecordKey)};
     const value = JSON.parse(localStorage.getItem(key));
     value.pinned = false;
     value.evidence = 'canonical-unpinned';
@@ -547,19 +577,57 @@ test('all covered windows must be unpinned before a pause task', async t => {
   await cdp.evaluate(
     'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
   );
-  await waitFor(async () => {
-    const value = await requests(cdp);
-    return dispatchRequests(value).length === 2 &&
-      (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent';
+  assert.equal(
+    taskRequests(await requests(cdp)).some(task => task.action === 'unpin'),
+    false,
+  );
+
+  await other.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(pinnedDOM(false))};
+    globalThis.__pinTest.config.thread.section = null;
+  })()`);
+  await other.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await wait(300);
+
+  const unpins = [
+    ...taskRequests(await requests(cdp)),
+    ...taskRequests(await other.evaluate('globalThis.__pinTest.requests')),
+  ].filter(task => task.action === 'unpin');
+  assert.equal(unpins.length, 1);
+});
+
+test('a known peer that stops answering keeps pause unknown', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp, {
+    pinned: false,
+    threadData: thread({section: null}),
+    windowId: 'window-a',
+    preloadWindows: {
+      'missing-window': {
+        windowId: 'missing-window',
+        pinned: false,
+        evidence: 'canonical-unpinned',
+        observedAt: Date.now(),
+      },
+    },
   });
-  list = await requests(cdp);
-  const starts = dispatchRequests(list);
-  assert.equal(starts.length, 2);
-  const unpin = taskFromRequest(starts[1]);
-  assert.equal(unpin.action, 'unpin');
-  assert.equal(unpin.requestedDesiredState, 'PAUSED');
-  assert.equal(unpin.boardDesiredState, 'PRESERVE');
-  assert.equal(unpin.heartbeat.desiredState, 'PAUSED');
+  await waitFor(async () => (await state(cdp)).projects?.length === 1);
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.coverage?.reason ===
+      'peer-snapshot-timeout',
+  );
+  assert.equal(
+    taskRequests(await requests(cdp)).some(task => task.action === 'unpin'),
+    false,
+  );
 });
 
 test('a stale window keeps coverage partial and blocks pause', async t => {
@@ -717,11 +785,38 @@ test('an active supervisor thread uses the native queue and reads it back', asyn
   const list = await requests(cdp);
   assert.equal(dispatchRequests(list, 'turn/start').length, 0);
   assert.equal(dispatchRequests(list, 'thread/queue/add').length, 1);
-  assert.equal(dispatchRequests(list, 'thread/queue/list').length, 1);
+  assert.equal(dispatchRequests(list, 'thread/queue/list').length, 0);
   const task = taskFromRequest(
     list.find(request => request.method === 'thread/queue/add'),
   );
   assert.equal(task.action, 'pin');
+  assert.equal(
+    (await state(cdp)).projects[0].dispatch.receipt.readbackSource,
+    'queue-add',
+  );
+});
+
+test('queue/add exact clientId remains queued after the queue is consumed', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp, {
+    threadData: thread({status: {type: 'active', activeFlags: []}}),
+    suppressReadback: true,
+  });
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'queued',
+  );
+  let list = await requests(cdp);
+  assert.equal(dispatchRequests(list, 'thread/queue/add').length, 1);
+  assert.equal(dispatchRequests(list, 'thread/queue/list').length, 0);
+  assert.equal(
+    (await state(cdp)).projects[0].dispatch.receipt.readbackSource,
+    'queue-add',
+  );
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  list = await requests(cdp);
+  assert.equal(dispatchRequests(list, 'thread/queue/add').length, 1);
 });
 
 test('a missing registry record stays waiting and never guesses', async t => {
@@ -819,6 +914,39 @@ test('project/list and thread/read failures stay unknown', async t => {
   assert.equal(record.evidence, 'thread-read-failed');
 });
 
+test('a failed project/list overwrites the window with registry unknown', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp, {
+    projectData: project(),
+    preloadWindows: {
+      'other-window': {
+        windowId: 'other-window',
+        pinned: false,
+        evidence: 'canonical-unpinned',
+        observedAt: Date.now(),
+      },
+    },
+  });
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  await cdp.evaluate('globalThis.__pinTest.config.failProjectList = true');
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.error?.includes(
+      'project list failed',
+    ),
+  );
+  const record = JSON.parse(await cdp.evaluate(`localStorage.getItem(
+    'codex-plus.pin-board.v1.window.${PROJECT_ID}:current-window'
+  )`));
+  assert.equal(record.pinned, null);
+  assert.equal(record.evidence, 'registry-unavailable');
+  assert.equal(dispatchRequests(await requests(cdp)).length, 1);
+});
+
 test('thread-not-ready is rejected before dispatch', async t => {
   const cdp = await launchRuntime(t);
   await installFixture(cdp, {
@@ -830,6 +958,22 @@ test('thread-not-ready is rejected before dispatch', async t => {
     (await state(cdp)).projects[0].error,
     'thread-not-ready',
   );
+});
+
+test('a notLoaded Pinned supervisor is sent through turn/start', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp, {
+    threadData: thread({
+      status: {type: 'notLoaded', activeFlags: []},
+      canAcceptDirectInput: null,
+    }),
+  });
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  const starts = dispatchRequests(await requests(cdp));
+  assert.equal(starts.length, 1);
+  assert.equal(taskFromRequest(starts[0]).action, 'pin');
 });
 
 test('unconfirmed delivery retries with the same key after force', async t => {
@@ -1022,6 +1166,7 @@ test('queue readback paginates and unconfirmed queue retries the same key', asyn
   const cdp = await launchRuntime(t);
   await installFixture(cdp, {
     threadData: thread({status: {type: 'active', activeFlags: []}}),
+    queueAddReturnsClientID: false,
     queueSecondPageOnly: true,
   });
   await waitFor(async () =>

@@ -5751,6 +5751,8 @@
   const TICK_MS = 5_000;
   const RETRY_MS = 15_000;
   const DEBOUNCE_MS = 250;
+  const PEER_CHANNEL_NAME = "codex-plus.pin-board.v1.peers";
+  const SNAPSHOT_TIMEOUT_MS = 2_000;
   const REGISTRY_CACHE_MS = 5_000;
   const READBACK_ATTEMPTS = 4;
   const READBACK_DELAY_MS = 250;
@@ -5784,8 +5786,14 @@
   };
   let windowId = "";
   let windowStoreError = "";
+  let peerChannelError = "";
   let lastError = "";
   let lastRefreshAt = 0;
+  let peerChannel = null;
+  let peerInstanceID = "";
+  let snapshotSequence = 0;
+  const peerWindows = new Map();
+  const snapshotWaiters = new Map();
 
   function normalizePath(value) {
     return typeof value === "string"
@@ -6220,6 +6228,7 @@
   }
 
   function recordWindow(projectGroupID, observation) {
+    if (disposed) return "runtime-disposed";
     if (!windowId) return "window-id-unavailable";
     return writeWindowRecord(projectGroupID, {
       windowId,
@@ -6243,23 +6252,14 @@
     });
   }
 
-  function windowCoverage(projectGroupID) {
-    const store = readWindowStore(projectGroupID);
-    if (store.error) {
-      return {
-        scope: "registered-runtime-windows",
-        complete: false,
-        anyPinned: false,
-        allUnpinned: false,
-        observations: [],
-        reason: store.error,
-      };
-    }
+  function deriveWindowCoverage(records) {
     const now = Date.now();
-    const observations = Object.values(store.windows)
+    const observations = records
       .map(record => ({
         ...record,
-        live: now - record.observedAt <= WINDOW_TTL_MS,
+        live: typeof record.live === "boolean"
+          ? record.live
+          : now - record.observedAt <= WINDOW_TTL_MS,
       }))
       .sort((left, right) => left.windowId.localeCompare(right.windowId));
     const live = observations.filter(record => record.live);
@@ -6283,6 +6283,311 @@
         ? "stale-window"
         : unknown ? "unknown-window" : "",
     };
+  }
+
+  function windowCoverage(projectGroupID) {
+    const store = readWindowStore(projectGroupID);
+    if (store.error) {
+      return {
+        scope: "registered-runtime-windows",
+        complete: false,
+        anyPinned: false,
+        allUnpinned: false,
+        observations: [],
+        reason: store.error,
+      };
+    }
+    return deriveWindowCoverage(Object.values(store.windows));
+  }
+
+  function postPeer(payload) {
+    if (!peerChannel) return false;
+    try {
+      peerChannel.postMessage({
+        schema: "codex-plus.pin-board/v1",
+        instanceId: peerInstanceID,
+        windowId,
+        sentAt: Date.now(),
+        ...payload,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function trackPeer(data) {
+    if (
+      !data?.instanceId ||
+      data.instanceId === peerInstanceID ||
+      !data.windowId
+    ) {
+      return;
+    }
+    peerWindows.set(data.instanceId, {
+      instanceId: data.instanceId,
+      windowId: data.windowId,
+      lastSeen: Date.now(),
+    });
+  }
+
+  function finishSnapshot(requestID, timedOut) {
+    const waiter = snapshotWaiters.get(requestID);
+    if (!waiter) return;
+    clearTimeout(waiter.timer);
+    snapshotWaiters.delete(requestID);
+    waiter.resolve({
+      responses: waiter.responses,
+      timedOut,
+    });
+  }
+
+  function waitForSnapshots(known) {
+    const requestID =
+      `codex-plus-pin-snapshot-${Date.now()}-${++snapshotSequence}`;
+    const promise = new Promise(resolve => {
+      const timer = setTimeout(() => {
+        finishSnapshot(requestID, true);
+      }, SNAPSHOT_TIMEOUT_MS);
+      snapshotWaiters.set(requestID, {
+        known,
+        responses: new Map(),
+        resolve,
+        timer,
+      });
+    });
+    return {requestID, promise};
+  }
+
+  function freshObservationRecords(coverage, responses, known) {
+    const merged = coverage.observations.map(record => ({...record}));
+    const byWindow = new Map(
+      merged.map((record, index) => [record.windowId, index])
+    );
+    let failure = "";
+    for (const [windowID, response] of responses) {
+      const record = known.get(windowID);
+      if (response.status === "not-applicable") {
+        if (record?.fromRecord) {
+          failure ||= "peer-project-missing";
+        }
+        continue;
+      }
+      if (response.status !== "ok") {
+        failure ||= response.error || "peer-snapshot-unknown";
+        continue;
+      }
+      const observation = response.observation;
+      if (
+        !observation ||
+        (observation.pinned !== true &&
+          observation.pinned !== false &&
+          observation.pinned !== null) ||
+        typeof observation.evidence !== "string" ||
+        typeof response.observedAt !== "number" ||
+        !Number.isFinite(response.observedAt)
+      ) {
+        failure ||= "peer-snapshot-invalid";
+        continue;
+      }
+      const fresh = {
+        windowId: windowID,
+        pinned: observation.pinned,
+        evidence: observation.evidence,
+        observedAt: response.observedAt,
+        pageVisible: response.pageVisible === true,
+        live: true,
+      };
+      const index = byWindow.get(windowID);
+      if (index === undefined) {
+        byWindow.set(windowID, merged.length);
+        merged.push(fresh);
+      } else {
+        merged[index] = {...merged[index], ...fresh};
+      }
+    }
+    for (const windowID of known.keys()) {
+      if (!responses.has(windowID)) {
+        failure ||= "peer-snapshot-timeout";
+      }
+    }
+    return {observations: merged, failure};
+  }
+
+  async function requestFreshCoverage(
+    projectGroupID,
+    supervisorThreadID,
+    coverage
+  ) {
+    const now = Date.now();
+    const known = new Map();
+    for (const record of coverage.observations) {
+      if (
+        record.windowId === windowId ||
+        !record.live ||
+        record.evidence === "window-leaving"
+      ) {
+        continue;
+      }
+      known.set(record.windowId, {
+        windowId: record.windowId,
+        fromRecord: true,
+      });
+    }
+    for (const peer of peerWindows.values()) {
+      if (
+        now - peer.lastSeen > WINDOW_TTL_MS ||
+        peer.windowId === windowId ||
+        known.has(peer.windowId)
+      ) {
+        continue;
+      }
+      known.set(peer.windowId, {
+        windowId: peer.windowId,
+        fromRecord: false,
+      });
+    }
+    if (known.size === 0) return coverage;
+    if (!peerChannel) {
+      return {
+        ...coverage,
+        complete: false,
+        allUnpinned: false,
+        reason: "peer-channel-unavailable",
+      };
+    }
+    const {requestID, promise} = waitForSnapshots(known);
+    const posted = postPeer({
+      type: "snapshot-request",
+      requestID,
+      projectGroupID,
+      supervisorThreadID,
+    });
+    if (!posted) finishSnapshot(requestID, true);
+    const result = await promise;
+    const {observations, failure: responseFailure} =
+      freshObservationRecords(coverage, result.responses, known);
+    const failure = result.timedOut
+      ? responseFailure || "peer-snapshot-timeout"
+      : responseFailure;
+    const derived = deriveWindowCoverage(observations);
+    return failure
+      ? {
+        ...derived,
+        complete: false,
+        allUnpinned: false,
+        reason: failure,
+      }
+      : derived;
+  }
+
+  async function answerSnapshotRequest(data) {
+    const response = {
+      type: "snapshot-response",
+      requestID: data.requestID,
+      projectGroupID: data.projectGroupID,
+      status: "unknown",
+      error: "",
+      observation: null,
+      observedAt: Date.now(),
+      pageVisible: document.visibilityState !== "hidden",
+    };
+    try {
+      let registry = registryCache;
+      let record = registry.projects.find(
+        project => project.projectGroupID === data.projectGroupID
+      );
+      if (!record) {
+        const invalid = registry.invalid.find(
+          project => project.projectGroupID === data.projectGroupID
+        );
+        if (invalid) throw new Error(invalid.error);
+        registry = await loadRegistry(true);
+        record = registry.projects.find(
+          project => project.projectGroupID === data.projectGroupID
+        );
+        const nextInvalid = registry.invalid.find(
+          project => project.projectGroupID === data.projectGroupID
+        );
+        if (!record && nextInvalid) throw new Error(nextInvalid.error);
+      }
+      if (!record) {
+        response.status = "not-applicable";
+        return;
+      }
+      if (record.supervisorThreadID !== data.supervisorThreadID) {
+        throw new Error("supervisor-identity-changed");
+      }
+      const thread = await threadRead(record.supervisorThreadID);
+      const mismatch = threadIdentity(record, thread);
+      if (mismatch) throw new Error(mismatch);
+      const observation = pinnedObservation(
+        record.supervisorThreadID,
+        thread.section?.name ?? ""
+      );
+      const recordError = recordWindow(record.projectGroupID, observation);
+      if (recordError) throw new Error(recordError);
+      response.status = "ok";
+      response.observation = observation;
+      response.observedAt = Date.now();
+    } catch (error) {
+      response.error = error instanceof Error
+        ? error.message
+        : String(error ?? "peer-snapshot-failed");
+    } finally {
+      postPeer(response);
+    }
+  }
+
+  async function handlePeerMessage(data) {
+    if (
+      !data ||
+      data.schema !== "codex-plus.pin-board/v1" ||
+      data.instanceId === peerInstanceID
+    ) {
+      return;
+    }
+    trackPeer(data);
+    if (data.type === "hello") {
+      postPeer({type: "hello-ack"});
+      return;
+    }
+    if (data.type === "snapshot-response") {
+      const waiter = snapshotWaiters.get(data.requestID);
+      if (!waiter) return;
+      waiter.responses.set(data.windowId, data);
+      if ([...waiter.known.keys()].every(
+        windowID => waiter.responses.has(windowID)
+      )) {
+        finishSnapshot(data.requestID, false);
+      }
+      return;
+    }
+    if (data.type === "snapshot-request") {
+      await answerSnapshotRequest(data);
+    }
+  }
+
+  function announcePeer() {
+    if (peerChannel) postPeer({type: "hello"});
+  }
+
+  function installPeerChannel() {
+    if (typeof globalThis.BroadcastChannel !== "function") {
+      peerChannelError = "peer-channel-unavailable";
+      return;
+    }
+    try {
+      peerInstanceID = globalThis.crypto.randomUUID();
+      peerChannel = new BroadcastChannel(PEER_CHANNEL_NAME);
+      peerChannel.addEventListener("message", event => {
+        void handlePeerMessage(event.data);
+      });
+      announcePeer();
+    } catch {
+      peerChannel = null;
+      peerChannelError = "peer-channel-install-failed";
+    }
   }
 
   function pinnedSection() {
@@ -6397,6 +6702,7 @@
       "Project：githubProject.reference 存在则复用；absenceConfirmed=true 时按 githubProject.owner 创建或复用唯一 Project。Pin 设置 Backlog / Todo / In progress / In review / Done 五列；Issue 关闭原因留在 state_reason，不把 Not planned、Duplicate 做成工作列。",
       "Issue：projectIssue.reference 存在则复用；否则创建或复用唯一项目 Issue，使用本任务 idempotencyKey 的稳定标记；重试不得再建第二个项目 Issue。",
       "登记回写：Project 和项目 Issue 创建或确认后，用官方项目组 metadata 入口写回 githubProject.reference（`owner#number`）与 Project Issue URL 并读回；只补这两个引用，不清 manual_hold。官方没有 metadata 写入口时报告缺口，不手改文件。",
+      "登记回写：heartbeat 由本任务新建时，把 automation ID 写回 heartbeatAutomationIDKey 并读回；不得覆盖或清除 manual_hold。官方没有 metadata 写入口时报告缺口，不手改文件。",
       "执行：按项目规则直接执行或只创建一个专员；不得建第二专员。",
       "heartbeat：automationID 存在则复用；只有 createAllowed=true 时才可按 heartbeat.rrule 创建一个；其余情况（含 Unpin 或 manual_hold 非 false）不得创建，也不得改已有频率、另建第二个 automation 或删除配置。",
       holdLine,
@@ -6518,7 +6824,9 @@
           receipt: null,
         };
       }
-      const readback = await readQueuedClientID(
+      const addReadback =
+        queuedSubmission.clientUserMessageId === task.idempotencyKey;
+      const readback = addReadback || await readQueuedClientID(
         record.supervisorThreadID,
         task.idempotencyKey
       );
@@ -6530,6 +6838,7 @@
           id: queuedSubmission.id,
           clientUserMessageId: task.idempotencyKey,
           readback: readback ? "client-id" : "pending",
+          readbackSource: addReadback ? "queue-add" : "queue-list",
         },
       };
     }
@@ -6613,6 +6922,7 @@
       registryWriteback: {
         projectKey: "codex_plus_github_project",
         projectIssueKey: "codex_plus_project_issue",
+        heartbeatAutomationIDKey: "codex_plus_heartbeat_automation_id",
         mode: action === "pin" ? "write-after-readback" : "preserve",
       },
       execution: {
@@ -6626,6 +6936,7 @@
       unionPinned: action === "pin",
       windowObservationSet: coverage.observations,
       coverage: coverage.complete ? "complete" : "partial",
+      coverageScope: coverage.scope,
       factRevision: revision,
       idempotencyKey,
       observedAt: new Date().toISOString(),
@@ -6788,7 +7099,9 @@
       return "thread-repository-mismatch";
     }
     if (thread?.canAcceptDirectInput !== true) {
-      return "thread-not-ready";
+      const notLoaded = thread?.canAcceptDirectInput === null &&
+        thread?.status?.type === "notLoaded";
+      if (!notLoaded) return "thread-not-ready";
     }
     if (thread?.status?.type === "systemError") {
       return "thread-system-error";
@@ -6852,10 +7165,17 @@
       thread.section?.name ?? ""
     );
     const recordError = recordWindow(record.projectGroupID, observation);
-    const coverage = windowCoverage(record.projectGroupID);
+    let coverage = windowCoverage(record.projectGroupID);
     if (recordError) {
       coverage.complete = false;
       coverage.reason ||= recordError;
+    }
+    if (coverage.complete && coverage.allUnpinned) {
+      coverage = await requestFreshCoverage(
+        record.projectGroupID,
+        record.supervisorThreadID,
+        coverage
+      );
     }
     let action = null;
     if (coverage.anyPinned) action = "pin";
@@ -6917,6 +7237,7 @@
 
   async function runRefresh(options = {}) {
     if (disposed) return status();
+    announcePeer();
     const force = options?.force === true;
     const run = ++generation;
     try {
@@ -6951,9 +7272,19 @@
       return status();
     } catch (error) {
       if (run === generation && !disposed) {
-        lastError = error instanceof Error
+        const message = error instanceof Error
           ? error.message
           : String(error ?? "");
+        lastError = message;
+        for (const record of registryCache.projects) {
+          const state = unknownProjectState(
+            record,
+            "registry-unknown",
+            message,
+            "registry-unavailable"
+          );
+          projectStates.set(record.projectGroupID, state);
+        }
       }
       return status();
     }
@@ -7011,6 +7342,8 @@
       error: lastError,
       windowId,
       windowStoreError,
+      peerChannelError,
+      peerCount: peerWindows.size,
       lastRefreshAt,
       invalid: registryCache.invalid,
       projects: projects.map(project => ({
@@ -7043,6 +7376,18 @@
     )) {
       markWindowLeaving(projectGroupID);
     }
+    for (const waiter of snapshotWaiters.values()) {
+      clearTimeout(waiter.timer);
+      waiter.resolve({responses: waiter.responses, timedOut: true});
+    }
+    snapshotWaiters.clear();
+    peerWindows.clear();
+    try {
+      peerChannel?.close();
+    } catch {
+      // The peer channel is already unusable.
+    }
+    peerChannel = null;
   }
 
   function dispose() {
@@ -7083,6 +7428,7 @@
   };
   globalThis.__codexPlusPinProjectBoard = api;
   installWindowID();
+  installPeerChannel();
   window.addEventListener("pagehide", onPageHide);
   observer = new MutationObserver(() => {
     if (queued) return;
