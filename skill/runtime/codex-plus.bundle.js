@@ -3109,11 +3109,16 @@
       || conversation === task.threadId;
   }
 
-  function claimIssueTabTarget(tab, targetURL, {pending = false} = {}) {
+  function claimIssueTabTarget(
+    tab,
+    targetURL,
+    {pending = false, owner = null} = {}
+  ) {
     const tabID = browserTabID(tab);
     if (!tabID) return null;
     const current = issueTargetByTabID.get(tabID);
     if (current?.targetURL === targetURL) {
+      if (owner) current.owner = owner;
       if (pending && browserTabIsLoadingMainFrame(tab)) {
         current.locked = false;
       }
@@ -3134,6 +3139,7 @@
       canonicalURL: initialURL || targetURL,
       redirectURL: "",
       locked: !(pending && loading) && Boolean(initialURL),
+      owner,
       webview: null,
       attach: null,
       dispose: null,
@@ -3287,10 +3293,13 @@
     };
   }
 
-  function issueTab(task, pendingIDs = null) {
+  function issueTab(task, pendingIDs = null, ignoredTabIDs = null) {
     const state = issueTabCandidateState(task);
-    if (state.matches.length !== 1) return null;
-    const match = state.matches[0];
+    const matches = state.matches.filter(match =>
+      !ignoredTabIDs?.has(match.tabID)
+    );
+    if (matches.length !== 1) return null;
+    const match = matches[0];
     if (!match.tab) return null;
     claimIssueTabTarget(match.tab, state.targetURL, {
       pending: Boolean(pendingIDs?.has(match.tabID)),
@@ -3298,7 +3307,12 @@
     return match.tab;
   }
 
-  function waitForOpenedIssueTab(task, tabsBefore, timeout = 5_000) {
+  function waitForOpenedIssueTab(
+    task,
+    tabsBefore,
+    ignoredTabIDs = null,
+    timeout = 5_000
+  ) {
     const targetURL = normalizedBrowserURL(task.targetURL);
     const navigationEvents = [
       "did-start-navigation",
@@ -3354,7 +3368,7 @@
         const pendingIDs = new Set(
           newBrowserTabs(tabsBefore).map(browserTabID).filter(Boolean)
         );
-        const existing = issueTab(task, pendingIDs);
+        const existing = issueTab(task, pendingIDs, ignoredTabIDs);
         if (existing) {
           finish({tab: existing, created: false});
           return;
@@ -3392,7 +3406,7 @@
     return null;
   }
 
-  async function openIssueTab(task) {
+  async function openIssueTab(task, ignoredTabIDs = null) {
     task.phase = "opening";
     const tabsBefore = browserTabIDs();
     const link = document.createElement("a");
@@ -3403,7 +3417,11 @@
     link.click();
     link.remove();
 
-    const opened = (await waitForOpenedIssueTab(task, tabsBefore))?.tab;
+    const opened = (await waitForOpenedIssueTab(
+      task,
+      tabsBefore,
+      ignoredTabIDs
+    ))?.tab;
     if (disposed || issueNavigationTask !== task) return;
     if (!opened) {
       task.phase = "failed";
@@ -3495,23 +3513,37 @@
       const labelOnly = sources.size === 1 && sources.has("label");
       const claim = claimIssueTabTarget(
         existing,
-        surface.targetURL
+        surface.targetURL,
+        {owner: task}
       );
+      const labelTabID = resolved.state.matches[0].tabID;
+      const releaseLabelClaim = () => {
+        const currentClaim = issueTargetByTabID.get(labelTabID);
+        if (currentClaim !== claim || currentClaim.owner !== task) {
+          return;
+        }
+        claim.dispose?.();
+        issueTargetByTabID.delete(labelTabID);
+      };
       const selected = existing.getAttribute("aria-selected") === "true";
       activateIssueTab(existing);
       if (labelOnly) {
         const verified = await waitForCondition(
-          () => browserTabURLByID(
-            resolved.state.matches[0].tabID
-          ) === surface.targetURL
+          () => {
+            if (disposed || issueNavigationTask !== task) {
+              return "cancelled";
+            }
+            return browserTabURLByID(labelTabID) ===
+              surface.targetURL;
+          }
         );
-        if (disposed || issueNavigationTask !== task) return;
+        if (verified === "cancelled") {
+          releaseLabelClaim();
+          return;
+        }
         if (!verified) {
-          claim?.dispose?.();
-          issueTargetByTabID.delete(
-            resolved.state.matches[0].tabID
-          );
-          await openIssueTab(task);
+          releaseLabelClaim();
+          await openIssueTab(task, new Set([labelTabID]));
           return;
         }
       }
