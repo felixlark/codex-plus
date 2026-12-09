@@ -21,43 +21,78 @@ if [[ -z "$EXPECTED_VERSION" || "$EXPECTED_VERSION" == "null" ]]; then
 fi
 
 click_result="$(osascript 2>&1 <<'APPLESCRIPT'
+on matchingButton(candidateElement)
+  tell application "System Events"
+    try
+      set elementRole to role of candidateElement as text
+      if elementRole is not equal to "AXButton" then return false
+    on error
+      return false
+    end try
+    try
+      set identifierValue to value of attribute "AXIdentifier" of candidateElement as text
+      if identifierValue is "reload-codex-plus" then return true
+    end try
+    try
+      set buttonDescription to description of candidateElement as text
+      if buttonDescription is "重载 Codex Plus" then return true
+      if buttonDescription starts with "重载 Codex Plus (" then return true
+    end try
+  end tell
+  return false
+end matchingButton
+
+on collectReloadButtons(rootElement, depth, matches)
+  if depth > 8 then return matches
+  tell application "System Events"
+    set childElements to {}
+    try
+      set childElements to UI elements of rootElement
+    end try
+    repeat with candidateElement in childElements
+      if my matchingButton(candidateElement) then
+        set end of matches to candidateElement
+      end if
+      set matches to my collectReloadButtons(candidateElement, depth + 1, matches)
+    end repeat
+  end tell
+  return matches
+end collectReloadButtons
+
 tell application "System Events"
   if not (exists process "SmartShadow") then
     error "SmartShadow 未运行"
   end if
   tell process "SmartShadow"
+    set allMatches to {}
     repeat with candidateWindow in windows
-      set reloadButton to missing value
       try
-        repeat with candidateButton in buttons of toolbar 1 of candidateWindow
-          set buttonDescription to missing value
-          try
-            set buttonDescription to description of candidateButton as text
-          end try
-          if buttonDescription is not missing value and (buttonDescription is "重载 Codex Plus" or buttonDescription starts with "重载 Codex Plus (") then
-            set reloadButton to candidateButton
-            exit repeat
-          end if
-        end repeat
+        set allMatches to allMatches & my collectReloadButtons(toolbar 1 of candidateWindow, 0, {})
       end try
-      if reloadButton is not missing value then
-        set buttonStatus to missing value
-        try
-          set buttonStatus to value of attribute "AXValue" of reloadButton as text
-        end try
-        if buttonStatus is missing value then
-          set buttonStatus to help of reloadButton as text
-        end if
-        if not (enabled of reloadButton) then
-          error "“重载 Codex Plus”当前不可用：" & buttonStatus
-        end if
-        click reloadButton
-        return "clicked"
-      end if
     end repeat
+    if (count of allMatches) is 0 then
+      error "未找到 SmartShadow 主窗口中的“重载 Codex Plus”按钮"
+    end if
+    if (count of allMatches) is greater than 1 then
+      error "发现多个“重载 Codex Plus”按钮，拒绝猜测"
+    end if
+    set reloadButton to item 1 of allMatches
+    set buttonStatus to missing value
+    try
+      set buttonStatus to value of attribute "AXValue" of reloadButton as text
+    end try
+    if buttonStatus is missing value then
+      try
+        set buttonStatus to help of reloadButton as text
+      end try
+    end if
+    if not (enabled of reloadButton) then
+      error "“重载 Codex Plus”当前不可用：" & buttonStatus
+    end if
+    click reloadButton
+    return "clicked"
   end tell
 end tell
-error "未找到 SmartShadow 主窗口中的“重载 Codex Plus”按钮"
 APPLESCRIPT
 )" || {
   printf 'reload-codex-plus: %s\n' "$click_result" >&2
@@ -71,39 +106,74 @@ LAST_STATUS="$click_result"
 while (( SECONDS - STARTED_AT < TIMEOUT )); do
   sleep 0.5
   CURRENT_STATUS="$(osascript 2>&1 <<'APPLESCRIPT'
+on matchingButton(candidateElement)
+  tell application "System Events"
+    try
+      set elementRole to role of candidateElement as text
+      if elementRole is not equal to "AXButton" then return false
+    on error
+      return false
+    end try
+    try
+      set identifierValue to value of attribute "AXIdentifier" of candidateElement as text
+      if identifierValue is "reload-codex-plus" then return true
+    end try
+    try
+      set buttonDescription to description of candidateElement as text
+      if buttonDescription is "重载 Codex Plus" then return true
+      if buttonDescription starts with "重载 Codex Plus (" then return true
+    end try
+  end tell
+  return false
+end matchingButton
+
+on collectReloadButtons(rootElement, depth, matches)
+  if depth > 8 then return matches
+  tell application "System Events"
+    set childElements to {}
+    try
+      set childElements to UI elements of rootElement
+    end try
+    repeat with candidateElement in childElements
+      if my matchingButton(candidateElement) then
+        set end of matches to candidateElement
+      end if
+      set matches to my collectReloadButtons(candidateElement, depth + 1, matches)
+    end repeat
+  end tell
+  return matches
+end collectReloadButtons
+
 tell application "System Events"
   if not (exists process "SmartShadow") then
     error "SmartShadow 未运行"
   end if
   tell process "SmartShadow"
+    set allMatches to {}
     repeat with candidateWindow in windows
-      set reloadButton to missing value
       try
-        repeat with candidateButton in buttons of toolbar 1 of candidateWindow
-          set buttonDescription to missing value
-          try
-            set buttonDescription to description of candidateButton as text
-          end try
-          if buttonDescription is not missing value and (buttonDescription is "重载 Codex Plus" or buttonDescription starts with "重载 Codex Plus (") then
-            set reloadButton to candidateButton
-            exit repeat
-          end if
-        end repeat
+        set allMatches to allMatches & my collectReloadButtons(toolbar 1 of candidateWindow, 0, {})
       end try
-      if reloadButton is not missing value then
-        set buttonStatus to missing value
-        try
-          set buttonStatus to value of attribute "AXValue" of reloadButton as text
-        end try
-        if buttonStatus is missing value then
-          set buttonStatus to help of reloadButton as text
-        end if
-        return buttonStatus
-      end if
     end repeat
+    if (count of allMatches) is 0 then
+      error "未找到 SmartShadow 主窗口中的“重载 Codex Plus”按钮"
+    end if
+    if (count of allMatches) is greater than 1 then
+      error "发现多个“重载 Codex Plus”按钮，拒绝猜测"
+    end if
+    set reloadButton to item 1 of allMatches
+    set buttonStatus to missing value
+    try
+      set buttonStatus to value of attribute "AXValue" of reloadButton as text
+    end try
+    if buttonStatus is missing value then
+      try
+        set buttonStatus to help of reloadButton as text
+      end try
+    end if
+    return buttonStatus
   end tell
 end tell
-error "未找到 SmartShadow 主窗口中的“重载 Codex Plus”按钮"
 APPLESCRIPT
 )" || {
     printf 'reload-codex-plus: %s\n' "$CURRENT_STATUS" >&2
