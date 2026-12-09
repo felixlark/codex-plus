@@ -30,6 +30,7 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 - `runtime/managed-codex-window.js`：Smart Shadow 设置、收尾检查开关、消息日期时间、`Command+T` 分屏和主管/专员排序。
 - `runtime/codex-plus.js`：设置入口复用、项目新任务自动分屏和贪吃蛇。
 - `runtime/project-order.js`：Projects 区项目组按待决、进行中、仅有未读、其余排序，同级按最近更新时间；同时覆盖旧侧栏和新版 Projects 表格。
+- `runtime/pin-project-board.js`：观察项目组主管进入或离开 Pinned 区，按项目组 metadata 的精确主管 thread ID 生成结构化任务，并通过受管页面 app-server 投递；不持有 GitHub token，不直接改 automation 文件。
 - `runtime/codex-plus.bundle.js`：由脚本生成，是 Smart Shadow 实际读取的 runtime。
 
 ## 更新流程
@@ -52,8 +53,37 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 - 打开专员任务时，优先按当前线程的已登记标题绑定打开唯一主 Issue 详情。绑定明确缺失时，十部门项目按已核实的项目名到规范仓映射选仓库，并核对规范仓确实挂在该项目；Cabinet 这类 ChatGPT-backed 项目还要核对本地项目、provider 项目和线程顺序三项绑定。普通项目只有在原生项目组真实包含当前线程且仓库解析唯一时才打开。没有可信项目组、仓库有歧义或绑定冲突时保持失败关闭。右侧已有会话时只采用主区线程身份，不替换右栏标签或内容。
 - 在 Projects 下方显示“贪吃蛇”入口。
 - 点击项目行里的“新建任务 / 新聊天”后，等 Codex 真正建立任务，再自动触发 `Command+T` 分屏。
+- 项目组主管进入 Pinned 区后，按项目组登记 metadata 的 `codex_plus_supervisor_thread_id` 找到唯一主管任务，生成 `codex-plus.project-pin-board/v1` 结构化任务并投递；支持 Pin / Unpin、多窗口并集、重复 Pin/重载幂等和 `manual_hold` fail closed。页面只记录投递 receipt，不把投递写成 Project、Issue、heartbeat 或列已创建。
 
 Codex 的空白新任务落地页本身不接受 `Command+T`；因此自动分屏会等首条任务建立后再执行，不会在空白页硬发无效按键。
 等待期间，Codex 在切换新任务时产生的内部导航点击不会取消分屏；只有用户在新任务落地前明确切到其它任务才会取消。
 
 后续页面增强在本仓迭代，并保持 `globalThis.__codexPlusSkill.status()` 可读回 `installed` 和 `version`。
+
+## Pinned 项目组登记
+
+项目组登记复用 Codex `project/list` / `project/read` 的 project metadata，不新增第二份项目登记表。启用 Pin 自动任务前，项目 metadata 必须有：
+
+- `codex_plus_supervisor_thread_id`
+- `codex_plus_repository`
+- `codex_plus_github_project`（空字符串表示确认尚无 Project；已有引用格式 `owner#number`）
+- `codex_plus_github_project_owner`（`codex_plus_github_project` 为空时必填）
+- `codex_plus_registry_source`
+- `codex_plus_heartbeat_automation_id`，或在尚无 automation 时提供 `codex_plus_heartbeat_rrule`（`FREQ=` 开头）
+- `codex_plus_manual_hold`（`true` / `false` / `unknown`；缺失按 `unknown`）
+- 当 `manual_hold=true` 时，还必须有 `codex_plus_manual_hold_reason`、`codex_plus_manual_hold_at`、`codex_plus_manual_hold_actor`
+- `codex_plus_project_issue` 可选；提供时必须是 `codex_plus_repository` 下的 Issue URL
+
+页面按精确 thread ID、项目根和 Git 远端核对线程，并要求 `projectGroupID`、主管 thread ID、repository、heartbeat automation ID 和 Project 引用分别唯一。缺字段、重复身份、project/issue 引用非法、线程身份不符、API 失败或 Pinned 观察不完整时保持 `waiting-for-registry` / `registry-incomplete` / `identity-mismatch` / `observation-unknown`，不注入、不猜、不恢复 heartbeat。`canAcceptDirectInput=false` 时拒绝；真实页面返回 `notLoaded/null` 时只允许走 `turn/start`，由服务端加载线程并做准入校验。
+
+多窗口记录按 `codex-plus.pin-board.v1.window.<projectGroupID>:<windowId>` 分键写入，避免整对象读改写互相覆盖。每个运行本 runtime 的受管页面每 5 秒写一次观察，15 秒未更新即过期；离窗、重载、`thread/read` 失败或身份不符写 `pinned=null` 和对应证据，不伪造 Unpin。正常离场记录在 15 秒内仍阻断暂停，过期后可判定为已离场；崩溃留下的非离场过期记录继续使 coverage 保持 partial。决定暂停前，页面通过 `BroadcastChannel` 向所有已知 runtime 窗口发出带 `requestId` 的新鲜观察请求；任一有项目记录的窗口不回复、身份不符或返回 unknown，就不暂停。仅当所有已登记且存活的 runtime 窗口明确 Unpin 才允许暂停。没有官方窗口枚举入口时，coverage 的 `scope=registered-runtime-windows` 只代表已加载本 runtime 的窗口，不能外推为操作系统全部窗口；注入任务同时带 `coverageScope`。项目级 Web Lock 串行化同一 action 的 ledger 读写和投递，锁不可用时 fail closed。
+
+`manual_hold` 只从上述项目 metadata 读取，页面不写这个字段。Pin 遇到 `true` 或 `unknown` 都不恢复 heartbeat；`true` 可以核回 PAUSED，`unknown` 直接 fail closed。Unpin 可以请求 PAUSED，但不得写、清或覆盖 `manual_hold`。
+
+`heartbeat.createAllowed` 仅在 Pin、`manual_hold=false` 且没有既有 automation ID 时为 `true`。其他情况，包括 Unpin，任务都不得创建 heartbeat。Pin 的 `requestedDesiredState` 只表示 heartbeat 期望状态，`boardDesiredState` 只表示 Project 处理方式。
+
+Unpin 是 heartbeat-only 任务：只允许把已登记的唯一 heartbeat 从 ACTIVE 改为 PAUSED；已 PAUSED 时幂等 no-op。Unpin 任务不携带 `githubProject`、`projectIssue`、`registryWriteback`、`execution` 或 `boardDesiredState`，并明确 `preserve.projectWrites=NONE`。不得创建、删除、归档、修改、移动或重建 Project，也不得改五列、fields、views、workflow、automation、Items/cards、原 Issue 或评论。保留 heartbeat ID、target、rrule、prompt 和历史，且不写、不清、不覆盖 `manual_hold`。
+
+主管任务负责创建或复用唯一项目 Issue，并按项目规则直接执行或只创建一个专员。Project、项目 Issue 和新建 heartbeat 确认后，主管用官方项目组 metadata 入口写回 `codex_plus_github_project`、`codex_plus_project_issue` 和 `codex_plus_heartbeat_automation_id` 并读回；页面只读登记，不代替写回。
+
+投递先用本地 ledger 记 `sending`，再按线程状态走 `turn/start` 或 `thread/queue/add`。active 线程优先把 queue/add 响应里的精确 `clientUserMessageId` 作为回执，避免 queue item 已被消费时误报未送达；只有响应不带精确 key 才分页查询 queue。没有精确 `clientId` 读回时只记 `unconfirmed` / `pending`，不当成已发送。结果回写 ledger 失败时记 `unknown`，不把内存里的成功响应当成持久回执。之后自动或用 `refresh({force:true})` 重试时沿用同一事实版本和幂等键，不新建 Issue、专员或 automation。ledger 初始不可写时不发送。`globalThis.__codexPlusPinProjectBoard.status()` 可读回版本、协议、当前窗口、项目观察、coverage、peer channel 和投递 receipt。
