@@ -4255,9 +4255,14 @@ test('an existing Issue tab from another task is reused by its title while its U
       'data-browser-sidebar-conversation-id',
       'other-task-conversation'
     );
+    let ready = false;
     webview.getURL = () => {
+      if (ready) return ${JSON.stringify(targetURL)};
       throw new Error('webview-not-ready');
     };
+    setTimeout(() => {
+      ready = true;
+    }, 350);
     globalThis.__activateBrowserTab(
       document.querySelector('#browser-tabs [role="tab"]')
     );
@@ -4282,6 +4287,77 @@ test('an existing Issue tab from another task is reused by its title while its U
     {
       opens: [],
       tabs: [{id: 'browser-tab-1', selected: 'true'}],
+    },
+  );
+});
+
+test('a label-only tab that loads another Issue is replaced by the target', async t => {
+  const {cdp} = await launchRuntime(t);
+  const title = '专员 #67｜错页标签重新打开';
+  const threadId = '00000000-0000-4000-8000-000000000737';
+  const targetURL = 'https://github.com/example/alpha/issues/67';
+  await installIssueNavigationFixture(cdp, {
+    title,
+    threadId,
+    catalogCwd: '/work/alpha',
+    binding: {
+      issue: targetURL,
+      title,
+      thread_id: threadId,
+    },
+  });
+  await cdp.evaluate(`(() => {
+    document.querySelector('#show-tabs').style.display = 'none';
+    document.querySelector('#right-panel-fixture').style.display = 'block';
+    document.querySelector('#browser-tabs').style.display = 'block';
+    globalThis.__addBrowserTab(
+      ${JSON.stringify(targetURL)},
+      '旧页面 · Issue #67 · example/alpha'
+    );
+    const shell = document.querySelector('#browser-tabs [data-tab-id]');
+    const webview = document.querySelector(
+      'webview[data-browser-sidebar-browser-tab-id="' +
+      shell.dataset.tabId + '"]'
+    );
+    webview.setAttribute(
+      'data-browser-sidebar-conversation-id',
+      'other-task-conversation'
+    );
+    let destination = '';
+    webview.getURL = () => {
+      if (!destination) throw new Error('webview-not-ready');
+      return destination;
+    };
+    setTimeout(() => {
+      destination = 'https://github.com/example/alpha/issues/99';
+    }, 350);
+    globalThis.__activateBrowserTab(
+      document.querySelector('#browser-tabs [role="tab"]')
+    );
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => {
+    const status = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status())',
+    ));
+    return status.issueNavigation?.lastResult === 'opened';
+  });
+  assert.deepEqual(
+    JSON.parse(await cdp.evaluate(`JSON.stringify({
+      opens: globalThis.__issueNavigationOpens.map(item => item.url),
+      tabs: [...document.querySelectorAll('#browser-tabs [role="tab"]')]
+        .map(tab => ({
+          id: tab.closest('[data-tab-id]')?.getAttribute('data-tab-id'),
+          selected: tab.getAttribute('aria-selected'),
+        })),
+    })`)),
+    {
+      opens: [targetURL],
+      tabs: [
+        {id: 'browser-tab-1', selected: 'false'},
+        {id: 'browser-tab-2', selected: 'true'},
+      ],
     },
   );
 });

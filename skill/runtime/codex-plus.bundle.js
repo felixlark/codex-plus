@@ -3093,10 +3093,11 @@
     ) {
       return true;
     }
-    return issueTabLabelMatches(
-      task,
-      tab.getAttribute("aria-label")
-    );
+    return browserTabVisible(tab)
+      && issueTabLabelMatches(
+        task,
+        tab.getAttribute("aria-label")
+      );
   }
 
   function browserTabMatchesConversation(task, webview) {
@@ -3250,6 +3251,7 @@
         add(tabID, "url");
       } else if (
         !currentURL
+        && browserTabVisible(tab)
         && issueTabLabelMatches(
           task,
           tab.getAttribute("aria-label")
@@ -3390,6 +3392,34 @@
     return null;
   }
 
+  async function openIssueTab(task) {
+    task.phase = "opening";
+    const tabsBefore = browserTabIDs();
+    const link = document.createElement("a");
+    link.href = task.url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    document.body.append(link);
+    link.click();
+    link.remove();
+
+    const opened = (await waitForOpenedIssueTab(task, tabsBefore))?.tab;
+    if (disposed || issueNavigationTask !== task) return;
+    if (!opened) {
+      task.phase = "failed";
+      task.lastResult = "tab-not-found";
+      return;
+    }
+    task.tabMatchCount = 1;
+    task.tabMatchIDs = [browserTabID(opened)].filter(Boolean);
+    task.tabMatchURLs = [browserTabURL(opened)];
+    task.tabMatchSources = [["opened"]];
+    activateIssueTab(opened);
+    task.phase = "opened";
+    task.lastResult = "opened";
+    task.tabLabel = opened.getAttribute("aria-label");
+  }
+
   async function ensureIssueTab(task) {
     showBrowserTabs();
     const surface = await waitForCondition(
@@ -3461,40 +3491,37 @@
         task.lastResult = "tab-ui-not-mounted";
         return;
       }
-      claimIssueTabTarget(existing, surface.targetURL);
+      const sources = new Set(resolved.state.matches[0].sources);
+      const labelOnly = sources.size === 1 && sources.has("label");
+      const claim = claimIssueTabTarget(
+        existing,
+        surface.targetURL
+      );
       const selected = existing.getAttribute("aria-selected") === "true";
       activateIssueTab(existing);
+      if (labelOnly) {
+        const verified = await waitForCondition(
+          () => browserTabURLByID(
+            resolved.state.matches[0].tabID
+          ) === surface.targetURL
+        );
+        if (disposed || issueNavigationTask !== task) return;
+        if (!verified) {
+          claim?.dispose?.();
+          issueTargetByTabID.delete(
+            resolved.state.matches[0].tabID
+          );
+          await openIssueTab(task);
+          return;
+        }
+      }
       task.phase = selected ? "selected" : "switched";
       task.lastResult = task.phase;
       task.tabLabel = existing.getAttribute("aria-label");
       return;
     }
 
-    task.phase = "opening";
-    const tabsBefore = browserTabIDs();
-    const link = document.createElement("a");
-    link.href = task.url;
-    link.target = "_blank";
-    link.rel = "noopener noreferrer";
-    document.body.append(link);
-    link.click();
-    link.remove();
-
-    const opened = (await waitForOpenedIssueTab(task, tabsBefore))?.tab;
-    if (disposed || issueNavigationTask !== task) return;
-    if (!opened) {
-      task.phase = "failed";
-      task.lastResult = "tab-not-found";
-      return;
-    }
-    task.tabMatchCount = 1;
-    task.tabMatchIDs = [browserTabID(opened)].filter(Boolean);
-    task.tabMatchURLs = [browserTabURL(opened)];
-    task.tabMatchSources = [["opened"]];
-    activateIssueTab(opened);
-    task.phase = "opened";
-    task.lastResult = "opened";
-    task.tabLabel = opened.getAttribute("aria-label");
+    await openIssueTab(task);
   }
 
   async function checkIssueNavigation() {
