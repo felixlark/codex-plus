@@ -80,7 +80,9 @@ Codex 的空白新任务落地页本身不接受 `Command+T`；因此自动分�
 
 `manual_hold` 只从上述项目 metadata 读取，页面不写这个字段。Pin 遇到 `true` 或 `unknown` 都不恢复 heartbeat；`true` 可以核回 PAUSED，`unknown` 直接 fail closed。Unpin 可以请求 PAUSED，但不得写、清或覆盖 `manual_hold`。
 
-`heartbeat.createAllowed` 仅在 Pin、`manual_hold=false` 且没有既有 automation ID 时为 `true`。其他情况，包括 Unpin，任务都不得创建 heartbeat。`requestedDesiredState` 只表示 heartbeat 期望状态；`boardDesiredState` 只表示 Project 处理方式。
+`heartbeat.createAllowed` 仅在 Pin、`manual_hold=false` 且没有既有 automation ID 时为 `true`。其他情况，包括 Unpin，任务都不得创建 heartbeat。Pin 的 `requestedDesiredState` 只表示 heartbeat 期望状态，`boardDesiredState` 只表示 Project 处理方式。
+
+Unpin 是 heartbeat-only 任务：只允许把已登记的唯一 heartbeat 从 ACTIVE 改为 PAUSED；已 PAUSED 时幂等 no-op。Unpin 任务不携带 `githubProject`、`projectIssue`、`registryWriteback`、`execution` 或 `boardDesiredState`，并明确 `preserve.projectWrites=NONE`。不得创建、删除、归档、修改、移动或重建 Project，也不得改五列、fields、views、workflow、automation、Items/cards、原 Issue 或评论。保留 heartbeat ID、target、rrule、prompt 和历史，且不写、不清、不覆盖 `manual_hold`。
 
 主管任务负责创建或复用唯一项目 Issue，并按项目规则直接执行或只创建一个专员。Project、项目 Issue 和新建 heartbeat 确认后，主管用官方项目组 metadata 入口写回 `codex_plus_github_project`、`codex_plus_project_issue` 和 `codex_plus_heartbeat_automation_id` 并读回；页面只读登记，不代替写回。
 

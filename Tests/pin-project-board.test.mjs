@@ -688,7 +688,9 @@ test('a stale graceful leave does not block an otherwise complete pause', async 
   );
   const starts = dispatchRequests(await requests(cdp));
   assert.equal(starts.length, 1);
-  assert.equal(taskFromRequest(starts[0]).action, 'unpin');
+  const task = taskFromRequest(starts[0]);
+  assert.equal(task.action, 'unpin');
+  assert.equal(task.heartbeatOnly, true);
   const status = await state(cdp);
   assert.equal(status.projects[0].coverage.complete, true);
   assert.equal(status.projects[0].coverage.reason, '');
@@ -1071,15 +1073,84 @@ test('unknown manual_hold on Unpin only requests a pause', async t => {
   assert.equal(starts.length, 1);
   const task = taskFromRequest(starts[0]);
   assert.equal(task.action, 'unpin');
+  assert.equal(task.heartbeatOnly, true);
   assert.equal(task.heartbeat.manualHold, 'unknown');
   assert.equal(task.heartbeat.desiredState, 'PAUSED');
   assert.equal(task.requestedDesiredState, 'PAUSED');
+  assert.equal(task.heartbeat.operation, 'PAUSE');
+  assert.equal(task.heartbeat.activeStatePolicy, 'ACTIVE_TO_PAUSED');
+  assert.equal(task.heartbeat.pausedStatePolicy, 'NOOP');
+  assert.equal(task.heartbeat.manualHoldWrite, false);
   assert.equal(task.heartbeat.resumeAllowed, false);
   assert.equal(task.heartbeat.createAllowed, false);
-  assert.match(
-    starts[0].params.input[0].text,
-    /若当前 ACTIVE，按 Unpin 置 PAUSED/u,
+  assert.deepEqual(
+    task.heartbeat.preserveConfig,
+    ['id', 'target', 'rrule', 'prompt', 'history'],
   );
+  assert.equal(task.preserve.projectWrites, 'NONE');
+  assert.equal(task.preserve.issueWrites, 'NONE');
+  assert.equal(task.preserve.commentWrites, 'NONE');
+  assert.equal(task.preserve.manualHoldWrites, 'NONE');
+  for (const key of [
+    'githubProject',
+    'projectIssue',
+    'registryWriteback',
+    'execution',
+    'boardDesiredState',
+  ]) {
+    assert.equal(Object.hasOwn(task, key), false, `${key} is absent`);
+  }
+  const text = starts[0].params.input[0].text;
+  assert.match(
+    text,
+    /唯一允许的副作用：把本项目组已登记的唯一 heartbeat 从 ACTIVE 改为 PAUSED/u,
+  );
+  assert.match(text, /若 heartbeat 已是 PAUSED，本任务幂等 no-op/u);
+  assert.match(text, /禁止任何 Project、看板、Issue 或评论写入/u);
+  assert.match(text, /不写、不清、不覆盖 manual_hold/u);
+  assert.doesNotMatch(
+    text,
+    /Project：githubProject\.reference 存在则复用/u,
+  );
+  const projectWrites = (await requests(cdp)).filter(request =>
+    request.method.startsWith('project/') &&
+    request.method !== 'project/list'
+  );
+  assert.deepEqual(projectWrites, []);
+});
+
+test('repeated and delayed Unpin sends one heartbeat pause', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp, {
+    pinned: false,
+    threadData: thread({section: null}),
+  });
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  const first = dispatchRequests(await requests(cdp));
+  assert.equal(first.length, 1);
+  const key = first[0].params.clientUserMessageId;
+
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  assert.equal(dispatchRequests(await requests(cdp)).length, 1);
+
+  await cdp.evaluate('globalThis.__codexPlusPinProjectBoard.dispose()');
+  await cdp.evaluate(RUNTIME);
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  const after = dispatchRequests(await requests(cdp));
+  assert.equal(after.length, 1);
+  assert.equal(after[0].params.clientUserMessageId, key);
 });
 
 test('cwd and repository mismatches never dispatch', async t => {

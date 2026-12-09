@@ -6687,13 +6687,26 @@
   }
 
   function taskInstructions(task) {
+    if (task.action === "unpin") {
+      return [
+        "[Codex Plus｜项目组 Unpin 暂停任务]",
+        "你是本项目组唯一主管。这是 heartbeat-only 任务；页面只完成投递，不代表 heartbeat 已暂停或已接受。",
+        "唯一允许的副作用：把本项目组已登记的唯一 heartbeat 从 ACTIVE 改为 PAUSED。",
+        "先核 heartbeat.automationID、target 和项目组归属。automationID 缺失、不唯一或归属不一致时保持 no-write，报告 unknown；不得创建新 automation。",
+        "若 heartbeat 已是 PAUSED，本任务幂等 no-op；若 ACTIVE，只把状态改为 PAUSED。保留 heartbeat ID、target、rrule、prompt 和历史。",
+        "禁止任何 Project、看板、Issue 或评论写入：不得创建、删除、归档、修改、移动或重建 Project；不得改 Project ID、URL、owner、可见性、关联 Issue、五列及顺序、fields、views、workflow、automation、Items/cards、卡片列位或顺序；不得改原 Issue 和评论。",
+        "Unpin 是自动行为，不写、不清、不覆盖 manual_hold；人工暂停标记只由用户手工暂停动作产生和清除。",
+        "用官方 automation API 读回心跳 ID、target、rrule、prompt 和 PAUSED 状态。若官方 Project 读接口可用，只做暂停前后只读快照比较；不能写。读取受阻时如实分层记录未验项。",
+        "同一 idempotencyKey 的重复或延迟 Unpin 已处理时，先查当前 heartbeat；已 PAUSED 就 no-op，不重复写。登记或事实已变化时 no-write 并报告冲突。",
+        "```json",
+        JSON.stringify(task, null, 2),
+        "```",
+        "回复时请使用说人话技能，重新格式化。",
+      ].join("\n");
+    }
     const holdLine = task.heartbeat.manualHold === "true"
       ? "manual_hold=true：heartbeat 只能保持或核回 PAUSED，禁止清除人工暂停标记。"
-      : task.heartbeat.manualHold === "false"
-        ? "manual_hold=false：没有人工暂停，可按本任务期望状态处理。"
-        : task.action === "unpin"
-          ? "manual_hold=unknown：不得恢复 heartbeat；若当前 ACTIVE，按 Unpin 置 PAUSED；若已 PAUSED，保持并核回 unknown，不写人工标记。"
-          : "manual_hold=unknown：禁止恢复 heartbeat；只核回当前状态和缺失标记。";
+      : "manual_hold=false：没有人工暂停，可按本任务期望状态处理。";
     return [
       "[Codex Plus｜项目组 Pin 任务]",
       "你是本项目组唯一主管。页面只完成投递，不代表 Project、Issue、heartbeat 或列已创建、已启用或已接受。",
@@ -6706,7 +6719,6 @@
       "执行：按项目规则直接执行或只创建一个专员；不得建第二专员。",
       "heartbeat：automationID 存在则复用；只有 createAllowed=true 时才可按 heartbeat.rrule 创建一个；其余情况（含 Unpin 或 manual_hold 非 false）不得创建，也不得改已有频率、另建第二个 automation 或删除配置。",
       holdLine,
-      "Unpin：只把没有 manual_hold 的 heartbeat 置为 PAUSED；Project、Issue、评论、历史卡片和 heartbeat 配置全部保留，不删除用户数据。",
       "每层分别用官方 GitHub／automation 接口读回：Project 编号/URL、五列、Issue 迁移、automation ID/target/rrule/status、manual_hold。部分成功就报部分完成和下一动作。",
       "若官方工具没有 Project 写入、Status 选项创建/更新权限，或登记缺字段，立即 fail closed，报告准确缺口；不要猜模板、列、频率或 owner，不要用页面代写。",
       "机器字段：requestedDesiredState 指 heartbeat，boardDesiredState 指 Project；不要混用。",
@@ -6886,12 +6898,59 @@
       : record.manualHold === "true"
         ? "PAUSED"
         : "ACTIVE";
-    return {
+    const heartbeat = {
+      automationID: record.heartbeatAutomationID || null,
+      rrule: action === "unpin"
+        ? record.heartbeatRrule
+        : record.heartbeatAutomationID
+          ? ""
+          : record.heartbeatRrule,
+      desiredState: heartbeatDesiredState,
+      manualHold: record.manualHold,
+      manualHoldReason: record.manualHoldReason,
+      manualHoldAt: record.manualHoldAt,
+      manualHoldActor: record.manualHoldActor,
+      manualHoldWrite: false,
+      manualHoldSource: "project-metadata:codex_plus_manual_hold",
+    };
+    const common = {
       schema: "codex-plus.project-pin-board/v1",
       action,
       projectGroupID: record.projectGroupID,
       supervisorThreadID: record.supervisorThreadID,
       repository: record.repository,
+      requestedDesiredState: heartbeatDesiredState,
+      unionPinned: action === "pin",
+      windowObservationSet: coverage.observations,
+      coverage: coverage.complete ? "complete" : "partial",
+      coverageScope: coverage.scope,
+      factRevision: revision,
+      idempotencyKey,
+      observedAt: new Date().toISOString(),
+    };
+    if (action === "unpin") {
+      return {
+        ...common,
+        heartbeatOnly: true,
+        heartbeat: {
+          ...heartbeat,
+          operation: "PAUSE",
+          activeStatePolicy: "ACTIVE_TO_PAUSED",
+          pausedStatePolicy: "NOOP",
+          createAllowed: false,
+          resumeAllowed: false,
+          preserveConfig: ["id", "target", "rrule", "prompt", "history"],
+        },
+        preserve: {
+          projectWrites: "NONE",
+          issueWrites: "NONE",
+          commentWrites: "NONE",
+          manualHoldWrites: "NONE",
+        },
+      };
+    }
+    return {
+      ...common,
       githubProject: {
         reference: record.githubProject.reference,
         absenceConfirmed: record.githubProject.absenceConfirmed,
@@ -6899,21 +6958,13 @@
           record.githubProjectOwner,
       },
       heartbeat: {
-        automationID: record.heartbeatAutomationID || null,
-        rrule: record.heartbeatAutomationID
-          ? ""
-          : record.heartbeatRrule,
-        desiredState: heartbeatDesiredState,
-        manualHold: record.manualHold,
-        manualHoldReason: record.manualHoldReason,
-        manualHoldAt: record.manualHoldAt,
-        manualHoldActor: record.manualHoldActor,
+        ...heartbeat,
+        operation: "ENSURE_ACTIVE",
         resumeAllowed: action === "pin" &&
           record.manualHold === "false",
         createAllowed: action === "pin" &&
           record.manualHold === "false" &&
           !record.heartbeatAutomationID,
-        manualHoldSource: "project-metadata:codex_plus_manual_hold",
       },
       projectIssue: {
         reference: record.projectIssue?.reference ?? null,
@@ -6929,17 +6980,7 @@
         mode: "direct-or-single-specialist",
         specialistLimit: 1,
       },
-      boardDesiredState: action === "pin"
-        ? "CREATE_OR_REUSE"
-        : "PRESERVE",
-      requestedDesiredState: heartbeatDesiredState,
-      unionPinned: action === "pin",
-      windowObservationSet: coverage.observations,
-      coverage: coverage.complete ? "complete" : "partial",
-      coverageScope: coverage.scope,
-      factRevision: revision,
-      idempotencyKey,
-      observedAt: new Date().toISOString(),
+      boardDesiredState: "CREATE_OR_REUSE",
     };
   }
 
