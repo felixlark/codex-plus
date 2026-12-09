@@ -30,6 +30,7 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 - `runtime/managed-codex-window.js`：Smart Shadow 设置、收尾检查开关、消息日期时间、`Command+T` 分屏和主管/专员排序。
 - `runtime/codex-plus.js`：设置入口复用、项目新任务自动分屏和贪吃蛇。
 - `runtime/project-order.js`：Projects 区项目组按待决、进行中、仅有未读、其余排序，同级按最近更新时间；同时覆盖旧侧栏和新版 Projects 表格。
+- `runtime/pin-project-board.js`：观察项目组主管进入或离开 Pinned 区，按项目组 metadata 的精确主管 thread ID 生成结构化任务，并通过受管页面 app-server 投递；不持有 GitHub token，不直接改 automation 文件。
 - `runtime/codex-plus.bundle.js`：由脚本生成，是 Smart Shadow 实际读取的 runtime。
 
 ## 更新流程
@@ -52,8 +53,24 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 - 打开已登记标题绑定的专员任务时，按当前线程读取本机绑定并打开唯一主 Issue 详情；右侧已有会话时只采用主区线程身份，不替换右栏标签或内容。标题中的编号、未注册绑定、绑定标题不一致或同号跨仓都不会被猜成目标。读取复用 Codex 页面现有 app-server 文件接口；不可用时保持原行为。
 - 在 Projects 下方显示“贪吃蛇”入口。
 - 点击项目行里的“新建任务 / 新聊天”后，等 Codex 真正建立任务，再自动触发 `Command+T` 分屏。
+- 项目组主管进入 Pinned 区后，按项目组登记 metadata 的 `codex_plus_supervisor_thread_id` 找到唯一主管任务，生成 `codex-plus.project-pin-board/v1` 结构化任务并投递；支持 Pin / Unpin、多窗口并集、重复 Pin/重载幂等和 `manual_hold` fail closed。页面只记录投递 receipt，不把投递写成 Project、Issue、heartbeat 或列已创建。
 
 Codex 的空白新任务落地页本身不接受 `Command+T`；因此自动分屏会等首条任务建立后再执行，不会在空白页硬发无效按键。
 等待期间，Codex 在切换新任务时产生的内部导航点击不会取消分屏；只有用户在新任务落地前明确切到其它任务才会取消。
 
 后续页面增强在本仓迭代，并保持 `globalThis.__codexPlusSkill.status()` 可读回 `installed` 和 `version`。
+
+## Pinned 项目组登记
+
+项目组登记复用 Codex `project/list` / `project/read` 的 project metadata，不新增第二份项目登记表。启用 Pin 自动任务前，项目 metadata 必须有：
+
+- `codex_plus_supervisor_thread_id`
+- `codex_plus_repository`
+- `codex_plus_github_project`（空字符串表示确认尚无 Project）
+- `codex_plus_heartbeat_automation_id`
+- `codex_plus_manual_hold`（`true` / `false` / `unknown`；缺失按 `unknown`）
+- 当 `manual_hold=true` 时，还必须有 `codex_plus_manual_hold_reason`、`codex_plus_manual_hold_at`、`codex_plus_manual_hold_actor`
+
+页面按精确 thread ID、项目根、Git 远端和唯一登记匹配；缺字段、重复主管、project 引用非法、线程身份不符或 Pinned 观察不完整时保持 `waiting-for-registry` / `registry-incomplete` / `observation-unknown`，不注入、不猜、不恢复 heartbeat。
+
+`globalThis.__codexPlusPinProjectBoard.status()` 可读回版本、协议、当前窗口、项目观察和投递 receipt；`refresh({force:true})` 只用于显式重试，仍沿用同一事实版本和幂等键。
