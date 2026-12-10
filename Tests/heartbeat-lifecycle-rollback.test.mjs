@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {execFileSync, spawn} from 'node:child_process';
 import {existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -13,6 +13,18 @@ const manifest = JSON.parse(
 const bundle = readFileSync(
   path.join(root, 'skill', manifest.runtime),
   'utf8',
+);
+const BUNDLE_170_COMMIT = '8fd0921318a95059cc431dd328568f653013b599';
+const BUNDLE_170 = execFileSync(
+  'git',
+  [
+    '-C',
+    root,
+    'cat-file',
+    '-p',
+    `${BUNDLE_170_COMMIT}:skill/runtime/codex-plus.bundle.js`,
+  ],
+  {encoding: 'utf8', maxBuffer: 8 * 1024 * 1024},
 );
 const CHROME = process.env.CHROME_BIN
   ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
@@ -388,4 +400,164 @@ test('a Pinned supervisor produces no delivery or heartbeat lifecycle', async t 
     'codex-plus.pin-board.v1.dispatch.${PROJECT_ID}'
   ))`);
   assert.deepEqual(preserved, {key: 'preserved-user-data', phase: 'sent'});
+});
+
+test('hot upgrade from 1.7.0 cannot revive the removed lifecycle', async t => {
+  assert.match(BUNDLE_170, /const VERSION = "1\.7\.0";/u);
+  assert.match(BUNDLE_170, /__codexPlusSupervisorBootstrapRetry = timer;/u);
+  const cdp = await launchPage(t);
+  await cdp.evaluate(`(() => {
+    const project = {
+      id: ${JSON.stringify(PROJECT_ID)},
+      name: 'codex-plus',
+      roots: [{path: ${JSON.stringify(ROOT)}}],
+      metadata: {
+        codex_plus_supervisor_thread_id: ${JSON.stringify(TARGET_ID)},
+        codex_plus_repository: 'felixlark/codex-plus',
+        codex_plus_github_project: 'smart-shadow#15',
+        codex_plus_github_project_owner: 'smart-shadow',
+        codex_plus_heartbeat_automation_id: 'codex-plus',
+        codex_plus_manual_hold: 'false',
+        codex_plus_registry_source:
+          'https://github.com/felixlark/codex-plus/issues/91',
+      },
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    document.body.innerHTML = ${JSON.stringify(FIXTURE)};
+    localStorage.clear();
+    sessionStorage.clear();
+    globalThis.__upgradeTest = {
+      project,
+      requests: [],
+      bridgeInstalled: false,
+    };
+    return true;
+  })()`);
+  await cdp.evaluate(BUNDLE_170);
+  const legacy = await waitFor(async () => {
+    const state = await cdp.evaluate(`(() => ({
+      retry: Boolean(globalThis.__codexPlusSupervisorBootstrapRetry),
+      pin: typeof globalThis.__codexPlusPinProjectBoard,
+      bootstrap: typeof globalThis.__codexPlusSupervisorBootstrap,
+    }))()`);
+    return state.retry ? state : null;
+  });
+  assert.equal(legacy.pin, 'object');
+  assert.equal(legacy.bootstrap, 'undefined');
+
+  await cdp.evaluate(bundle);
+  await waitFor(async () => await cdp.evaluate(
+    `globalThis.__codexPlusSkill?.status?.().version
+      === ${JSON.stringify(manifest.version)}`,
+  ));
+  const cleared = await cdp.evaluate(`(() => ({
+    retry: typeof globalThis.__codexPlusSupervisorBootstrapRetry,
+    pin: typeof globalThis.__codexPlusPinProjectBoard,
+    bootstrap: typeof globalThis.__codexPlusSupervisorBootstrap,
+    factory: typeof globalThis.__codexPlusSupervisorBootstrapFactory,
+  }))()`);
+  assert.equal(cleared.retry, 'undefined');
+  assert.equal(cleared.pin, 'undefined');
+  assert.equal(cleared.bootstrap, 'undefined');
+  assert.equal(cleared.factory, 'undefined');
+
+  await cdp.evaluate(`(() => {
+    const project = globalThis.__upgradeTest.project;
+    const thread = {
+      id: ${JSON.stringify(TARGET_ID)},
+      name: '主管｜codex-plus',
+      cwd: ${JSON.stringify(ROOT)},
+      gitInfo: {
+        originUrl: 'git@github.com:felixlark/codex-plus.git',
+      },
+      section: {id: 'pinned-section', name: 'Pinned', appearance: null},
+      status: {type: 'idle', activeFlags: []},
+      canAcceptDirectInput: true,
+      modelProvider: 'openai',
+      source: 'vscode',
+      createdAt: 1,
+      updatedAt: 2,
+      turns: [],
+    };
+    globalThis.electronBridge = {
+      async getInitialSidebarBootstrap() {
+        return {
+          catalogEntries: [],
+          workspaceRootOptions: {labels: {}, roots: []},
+        };
+      },
+      async sendMessageFromView(message) {
+        const request = message.request;
+        globalThis.__upgradeTest.requests.push({
+          method: request.method,
+          params: request.params,
+        });
+        let result = {};
+        if (request.method === 'project/list') {
+          result = {data: [project], nextCursor: null};
+        } else if (request.method === 'thread/read') {
+          result = {thread};
+        } else if (request.method === 'config/read') {
+          result = {
+            layers: [{
+              name: {type: 'user', file: '/tmp/config.toml'},
+            }],
+          };
+        }
+        const response = {id: request.id, result};
+        queueMicrotask(() => window.dispatchEvent(new MessageEvent('message', {
+          data: {type: 'mcp-response', hostId: 'local', message: response},
+        })));
+      },
+    };
+    globalThis.__upgradeTest.bridgeInstalled = true;
+    return true;
+  })()`);
+  await wait(2_500);
+  await cdp.evaluate(`(() => {
+    const section = document.querySelector(
+      '[data-app-action-sidebar-section]'
+    );
+    const row = section.querySelector(
+      '[data-app-action-sidebar-thread-row]'
+    );
+    row.setAttribute('data-app-action-sidebar-thread-pinned', 'false');
+    section.setAttribute(
+      'data-app-action-sidebar-section-heading',
+      'Projects'
+    );
+    row.remove();
+    return true;
+  })()`);
+  await wait(1_500);
+  const after = await cdp.evaluate(`(() => ({
+    retry: typeof globalThis.__codexPlusSupervisorBootstrapRetry,
+    pin: typeof globalThis.__codexPlusPinProjectBoard,
+    bootstrap: typeof globalThis.__codexPlusSupervisorBootstrap,
+    factory: typeof globalThis.__codexPlusSupervisorBootstrapFactory,
+    methods: globalThis.__upgradeTest.requests.map(item => item.method),
+    bootstrapKeys: Object.keys(localStorage).filter(key =>
+      key.startsWith('codex-plus.supervisor-bootstrap.')
+    ),
+    pinKeys: Object.keys(localStorage).filter(key =>
+      key.startsWith('codex-plus.pin-board.')
+    ),
+  }))()`);
+  assert.equal(after.retry, 'undefined');
+  assert.equal(after.pin, 'undefined');
+  assert.equal(after.bootstrap, 'undefined');
+  assert.equal(after.factory, 'undefined');
+  assert.deepEqual(after.bootstrapKeys, []);
+  assert.deepEqual(after.methods, []);
+  for (const forbidden of [
+    'thread/start',
+    'thread/name/set',
+    'turn/start',
+    'thread/metadata/update',
+    'mcpServer/tool/call',
+    'automation_update',
+  ]) {
+    assert.equal(after.methods.includes(forbidden), false, forbidden);
+  }
 });
