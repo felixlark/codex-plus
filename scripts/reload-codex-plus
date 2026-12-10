@@ -264,6 +264,53 @@ on statusTextOf(statusButton)
   end tell
 end statusTextOf
 
+on findErrorText(rootElement, depth)
+  if depth > 12 then return ""
+  tell application "System Events"
+    try
+      if (role of rootElement as text) is "AXStaticText" then
+        set labelValue to missing value
+        try
+          set labelValue to value of attribute "AXValue" of rootElement as text
+        end try
+        if labelValue is "当前错误" then
+          set parentElement to missing value
+          try
+            set parentElement to parent of rootElement
+          end try
+          if parentElement is not missing value then
+            set siblingTexts to {}
+            try
+              set siblingElements to UI elements of parentElement
+              repeat with siblingElement in siblingElements
+                try
+                  if (role of siblingElement as text) is "AXStaticText" then
+                    set siblingValue to value of attribute "AXValue" of siblingElement as text
+                    if siblingValue is not "当前错误" and siblingValue is not "" then
+                      set end of siblingTexts to siblingValue
+                    end if
+                  end if
+                end try
+              end repeat
+            end try
+            if (count of siblingTexts) is greater than 0 then return item 1 of siblingTexts
+          end if
+        end if
+      end if
+    end try
+    try
+      set childElements to UI elements of rootElement
+    on error
+      return ""
+    end try
+    repeat with candidateElement in childElements
+      set errorText to my findErrorText(candidateElement, depth + 1)
+      if errorText is not "" then return errorText
+    end repeat
+  end tell
+  return ""
+end findErrorText
+
 on run argv
   set originalTab to item 1 of argv
   set expectedVersion to item 2 of argv
@@ -293,8 +340,12 @@ on run argv
             set finalStatus to statusText
             exit repeat
           end if
-          if statusText is not "正在重载 Codex Plus…" and statusText is not ("Codex Plus " & expectedVersion & " 可用") then
+          if statusText is not "正在重载 Codex Plus…" and statusText is not "Codex Plus 尚未读取" and statusText is not ("Codex Plus " & expectedVersion & " 可用") then
             set failureText to statusText
+            try
+              set errorDetail to my findErrorText(mainWindow, 0)
+              if errorDetail is not "" then set failureText to statusText & "：" & errorDetail
+            end try
             exit repeat
           end if
         end if
