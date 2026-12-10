@@ -1304,30 +1304,6 @@
       normalized.idempotencyKey,
     ].join("\n"));
     const payloadHash = await sha256(payloadFingerprint(normalized));
-    const ledger = readLedger(digest);
-    if (ledger.error) {
-      return makeResult("blocked", normalized, digest, {
-        error: ledger.error,
-      });
-    }
-    if (ledger.entry) {
-      if (ledger.entry.payloadHash !== payloadHash) {
-        return makeResult("blocked", normalized, digest, {
-          error: "idempotency_conflict",
-        });
-      }
-      if (ledger.entry.status === "sending") {
-        writeLedger(digest, {
-          idempotencyKey: normalized.idempotencyKey,
-          targetThreadID: normalized.targetThreadID,
-          payloadHash,
-          status: "unknown",
-          error: "interrupted_delivery",
-          receipt: ledger.entry.receipt ?? null,
-        });
-      }
-      return replayResult(ledger.entry, normalized);
-    }
     const locks = globalThis.navigator?.locks;
     if (typeof locks?.request !== "function") {
       return makeResult("blocked", normalized, digest, {

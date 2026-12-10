@@ -250,6 +250,7 @@ async function installFixture(cdp, {
   threadData = thread(),
   failProjectList = false,
   failTurnStart = false,
+  throwRelay = false,
   failThreadRead = false,
   threadReadDelayMs = 0,
   suppressReadback = false,
@@ -269,12 +270,14 @@ async function installFixture(cdp, {
     document.body.innerHTML = ${JSON.stringify(pinnedDOM(pinned, collapsed))};
     globalThis.__pinTest = {
       requests: [],
+      relayPayloads: {},
       dispatchWrites: 0,
       config: ${JSON.stringify({
         projects: projects ?? [projectData],
         thread: threadData,
         failProjectList,
         failTurnStart,
+        throwRelay,
         failThreadRead,
         threadReadDelayMs,
         suppressReadback,
@@ -285,6 +288,19 @@ async function installFixture(cdp, {
     globalThis.__codexPlusSupervisorRelay = {
       async deliver(payload) {
         const state = globalThis.__pinTest;
+        const previousMessage =
+          state.relayPayloads[payload.idempotencyKey];
+        if (
+          previousMessage !== undefined &&
+          previousMessage !== payload.message
+        ) {
+          return {
+            status: 'blocked',
+            error: 'idempotency_conflict',
+            receipt: null,
+          };
+        }
+        state.relayPayloads[payload.idempotencyKey] = payload.message;
         state.requests.push({
           method: 'relay/deliver',
           params: {
@@ -293,6 +309,9 @@ async function installFixture(cdp, {
             input: [{type: 'text', text: payload.message}],
           },
         });
+        if (state.config.throwRelay) {
+          throw new Error('relay transport failed');
+        }
         if (state.config.failTurnStart) {
           return {
             status: 'blocked',
@@ -481,6 +500,10 @@ test('Pin sends one structured task and duplicate refresh does not resend', asyn
   assert.equal(
     starts[0].params.clientUserMessageId,
     task.idempotencyKey,
+  );
+  assert.equal(
+    starts[0].params.issueURL,
+    metadata().codex_plus_registry_source,
   );
 
   await cdp.evaluate(
@@ -733,6 +756,7 @@ test('a failed send retries with the same idempotency key', async t => {
   let list = await requests(cdp);
   assert.ok(dispatchRequests(list).length >= 1);
   const firstKey = dispatchRequests(list)[0].params.clientUserMessageId;
+  const firstMessage = dispatchRequests(list)[0].params.input[0].text;
   assert.equal(
     (await state(cdp)).projects[0].dispatch.phase,
     'failed',
@@ -750,6 +774,70 @@ test('a failed send retries with the same idempotency key', async t => {
   assert.ok(starts.length >= 2);
   assert.ok(starts.every(
     request => request.params.clientUserMessageId === firstKey,
+  ));
+  assert.ok(starts.every(
+    request => request.params.input[0].text === firstMessage,
+  ));
+});
+
+test('a relay unknown retry reuses the same payload', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp, {suppressReadback: true});
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'unknown',
+  );
+  let starts = dispatchRequests(await requests(cdp));
+  assert.equal(starts.length, 1);
+  const key = starts[0].params.clientUserMessageId;
+  const message = starts[0].params.input[0].text;
+
+  await cdp.evaluate('globalThis.__pinTest.config.suppressReadback = false');
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  starts = dispatchRequests(await requests(cdp));
+  assert.equal(starts.length, 2);
+  assert.ok(starts.every(request =>
+    request.params.clientUserMessageId === key
+  ));
+  assert.ok(starts.every(request =>
+    request.params.input[0].text === message
+  ));
+});
+
+test('a thrown relay retry reuses the original task body', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp, {throwRelay: true});
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'failed',
+  );
+  let starts = dispatchRequests(await requests(cdp));
+  assert.equal(starts.length, 1);
+  const key = starts[0].params.clientUserMessageId;
+  const body = starts[0].params.input[0].text;
+  const stored = await cdp.evaluate(`JSON.parse(localStorage.getItem(
+    ${JSON.stringify(`codex-plus.pin-board.v1.dispatch.${PROJECT_ID}`)}
+  ))`);
+  assert.equal(stored.message, body);
+  assert.notEqual(stored.message, 'relay transport failed');
+
+  await cdp.evaluate('globalThis.__pinTest.config.throwRelay = false');
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  starts = dispatchRequests(await requests(cdp));
+  assert.equal(starts.length, 2);
+  assert.ok(starts.every(request =>
+    request.params.clientUserMessageId === key
+  ));
+  assert.ok(starts.every(request =>
+    request.params.input[0].text === body
   ));
 });
 
@@ -1158,6 +1246,8 @@ test('duplicate Project references fail closed', async t => {
       codex_plus_supervisor_thread_id:
         '01a23a76-7603-7041-90de-8e31b94dfe15',
       codex_plus_repository: 'felixlark/codex-plus-second',
+      codex_plus_registry_source:
+        'https://github.com/felixlark/codex-plus-second/issues/1',
       codex_plus_heartbeat_automation_id: 'codex-plus-second',
       codex_plus_github_project: sharedProject,
     }),
@@ -1201,6 +1291,29 @@ test('a project Issue from another repository is rejected', async t => {
   );
 });
 
+test('registry source must be a same-repo Issue without projectIssue', async t => {
+  const cdp = await launchRuntime(t);
+  for (const registrySource of [
+    'https://github.com/felixlark/other/issues/1',
+    'https://example.com/registry',
+  ]) {
+    await installFixture(cdp, {
+      projectData: project({
+        metadata: metadata({
+          codex_plus_registry_source: registrySource,
+        }),
+      }),
+    });
+    await waitFor(async () => (await state(cdp)).invalid.length > 0);
+    assert.equal(dispatchRequests(await requests(cdp)).length, 0);
+    assert.ok(
+      (await state(cdp)).invalid.some(item =>
+        item.missing.includes('codex_plus_registry_source')
+      ),
+    );
+  }
+});
+
 test('dispatch ledger write failures block, then stay unknown until retry', async t => {
   const cdp = await launchRuntime(t);
   await installFixture(cdp, {failDispatchPhase: 'sending'});
@@ -1223,6 +1336,7 @@ test('dispatch ledger write failures block, then stay unknown until retry', asyn
   );
   let starts = dispatchRequests(await requests(cdp));
   assert.equal(starts.length, 1);
+  const firstMessage = starts[0].params.input[0].text;
   assert.equal(
     (await state(cdp)).projects[0].dispatch.error,
     'dispatch-ledger-write-failed',
@@ -1240,6 +1354,9 @@ test('dispatch ledger write failures block, then stay unknown until retry', asyn
   assert.equal(starts.length, 2);
   assert.ok(starts.every(request =>
     request.params.clientUserMessageId === key
+  ));
+  assert.ok(starts.every(request =>
+    request.params.input[0].text === firstMessage
   ));
 });
 

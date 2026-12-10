@@ -7208,30 +7208,6 @@
       normalized.idempotencyKey,
     ].join("\n"));
     const payloadHash = await sha256(payloadFingerprint(normalized));
-    const ledger = readLedger(digest);
-    if (ledger.error) {
-      return makeResult("blocked", normalized, digest, {
-        error: ledger.error,
-      });
-    }
-    if (ledger.entry) {
-      if (ledger.entry.payloadHash !== payloadHash) {
-        return makeResult("blocked", normalized, digest, {
-          error: "idempotency_conflict",
-        });
-      }
-      if (ledger.entry.status === "sending") {
-        writeLedger(digest, {
-          idempotencyKey: normalized.idempotencyKey,
-          targetThreadID: normalized.targetThreadID,
-          payloadHash,
-          status: "unknown",
-          error: "interrupted_delivery",
-          receipt: ledger.entry.receipt ?? null,
-        });
-      }
-      return replayResult(ledger.entry, normalized);
-    }
     const locks = globalThis.navigator?.locks;
     if (typeof locks?.request !== "function") {
       return makeResult("blocked", normalized, digest, {
@@ -7471,6 +7447,7 @@
       metadata,
       "codex_plus_registry_source"
     );
+    const registryIssue = parseIssueURL(registrySource);
     const manualHold = normalizeManualHold(
       metadataValue(metadata, "codex_plus_manual_hold")
     );
@@ -7521,6 +7498,13 @@
       missing.push("codex_plus_project_issue");
     }
     if (!registrySource) missing.push("codex_plus_registry_source");
+    if (
+      registrySource &&
+      !projectIssue.reference &&
+      registryIssue.reference?.repositoryPath !== repository
+    ) {
+      missing.push("codex_plus_registry_source");
+    }
     if (
       manualHold === "true" &&
       (!manualHoldReason ||
@@ -8325,7 +8309,7 @@
     }
   }
 
-  async function sendTask(record, task, thread) {
+  async function sendTask(record, task, thread, message) {
     const relay = globalThis.__codexPlusSupervisorRelay;
     if (typeof relay?.deliver !== "function") {
       return {
@@ -8342,7 +8326,7 @@
       title: task.action === "unpin"
         ? `Codex Plus 项目组 Unpin 任务｜${record.repository}`
         : `Codex Plus 项目组 Pin 任务｜${record.repository}`,
-      message: taskInstructions(task),
+      message,
       issueURL: record.projectIssue?.url || record.registrySource,
     });
     const phase = result?.status === "delivered"
@@ -8492,6 +8476,10 @@
         skipped: true,
       };
     }
+    const message = same && typeof previous?.message === "string" &&
+      previous.message
+      ? previous.message
+      : taskInstructions(task);
     const confirmed =
       previous?.phase === "sent" &&
       previous?.receipt?.messageReadback === true;
@@ -8535,6 +8523,7 @@
       action,
       phase: "sending",
       at: now,
+      message,
       receipt: null,
       error: "",
     });
@@ -8548,12 +8537,13 @@
       };
     }
     try {
-      const result = await sendTask(record, task, thread);
+      const result = await sendTask(record, task, thread, message);
       const wroteResult = writeDispatch(record.projectGroupID, {
         key: task.idempotencyKey,
         action,
         phase: result.phase,
         at: Date.now(),
+        message,
         receipt: result.receipt,
         error: result.error,
       });
@@ -8573,7 +8563,7 @@
         skipped: false,
       };
     } catch (error) {
-      const message = error instanceof Error
+      const errorMessage = error instanceof Error
         ? error.message
         : String(error ?? "");
       writeDispatch(record.projectGroupID, {
@@ -8581,12 +8571,13 @@
         action,
         phase: "failed",
         at: Date.now(),
+        message,
         receipt: null,
-        error: message,
+        error: errorMessage,
       });
       return {
         phase: "failed",
-        error: message,
+        error: errorMessage,
         task,
         receipt: null,
         skipped: false,

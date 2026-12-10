@@ -77,12 +77,17 @@ ledger key 为 `codex-plus.supervisor-relay.v1.ledger.<digest>`。在注入前�
 - composer 有草稿、身份不符、DOM 不唯一、bridge 不可用或 section 恢复失败：失败关闭。
 
 页面级 Web Lock 串行化投递。页面重载或 CDP 断线不会清除 ledger，也不会自动循环重发。
+同一 key 的 `sending` 判定和状态迁移只在 Web Lock 内进行；锁外的并发调用不能把仍在投递的记录误报为 `interrupted_delivery`，也不能覆盖已写入的 `delivered`。
 
 ## Pin / Unpin
 
 `pin-project-board.js` 继续负责 Pinned 多窗口并集、事实版本、`manual_hold`、Unpin 只暂停 heartbeat 和 Project 零写边界。它不再自己维护 Queue/turn 发送分支，只把结构化 Pin/Unpin 任务交给本入口。
 
 同一项目组、同一 idempotencyKey 的旧 `queue`／`turn` dispatch receipt 视为旧传输已收到过任务：新 Pin runtime 返回 `unknown(legacy_delivery_unverified)`，保留原 receipt、ID 和 ledger，不写新 transport，也不在 `RETRY_MS` 后自动改走 CDP relay。只有人工对账并明确清理旧记录后才继续。
+
+Pin 首次投递时把稳定任务正文写入 dispatch ledger；同 key 重试复用该正文，不让 `observedAt` 等观察字段改变 relay payloadHash。`relay.deliver` 返回 unknown 或抛异常后，重试仍使用同一正文。
+
+没有 `codex_plus_project_issue` 时，`codex_plus_registry_source` 必须是同一 repository 下的 GitHub Issue URL；否则在项目登记阶段 fail closed，不进入 relay。已有合法 project Issue 时，registry source 只作来源记录。
 
 页面不写 automation。目标主管收到任务后，使用自己的正式 automation 入口处理 heartbeat。`project/update` 最多保存项目组 metadata，不执行投递或 heartbeat。
 
@@ -97,7 +102,10 @@ ledger key 为 `codex-plus.supervisor-relay.v1.ledger.<digest>`。在注入前�
 - composer 重挂载竞态不会向旧 editor 提交；
 - 已有 marker 的恢复、重复 marker 拒绝，以及发送后重复 marker 保持 `unknown`；
 - 同 key 去重与 payload 冲突；
+- 同 key 并发只发送一次，后到调用等待锁内结果而不是 `interrupted_delivery`；
 - 旧 `queue`／`turn` receipt 保持 `unknown(legacy_delivery_unverified)`，不再调用 CDP relay；
+- Pin 在 ledger 写失败、relay unknown 或 relay 抛异常后，同 key 重试复用原任务正文；
+- 无 project Issue 时 registry source 必须是同仓 Issue URL，非法或跨仓在登记阶段失败关闭；
 - 页面重载后的 delivered replay 和 interrupted `unknown`；
 - bridge 不可用、发送后读回失败、原现场恢复失败；
 - 源码不含新进程、worker 或三类退役传输调用。

@@ -311,6 +311,7 @@ async function installFixture(cdp, {
   exposeStaleTransition = false,
   spaceBeforeURLAfterSetText = false,
   queuedReadback = false,
+  readbackDelayMs = 0,
   bridgeAvailable = true,
 } = {}) {
   await cdp.evaluate(`(() => {
@@ -356,6 +357,7 @@ async function installFixture(cdp, {
         exposeStaleTransition,
         spaceBeforeURLAfterSetText,
         queuedReadback,
+        readbackDelayMs,
       })},
     };
     const state = globalThis.__relayTest;
@@ -543,7 +545,8 @@ async function installFixture(cdp, {
       const currentEditor = activeEditor();
       state.sendClicks += 1;
       const text = currentEditor.innerText;
-      if (!state.config.suppressReadback) {
+      const appendReadback = () => {
+        if (state.config.suppressReadback) return;
         if (state.config.queuedReadback) {
           const preview = document.createElement('div');
           preview.setAttribute('role', 'group');
@@ -564,6 +567,11 @@ async function installFixture(cdp, {
             document.querySelector('#messages').append(bubble);
           }
         }
+      };
+      if (state.config.readbackDelayMs > 0) {
+        setTimeout(appendReadback, state.config.readbackDelayMs);
+      } else {
+        appendReadback();
       }
       state.drafts[state.currentThreadID] = '';
       renderDraft(currentEditor, state.currentThreadID);
@@ -1114,6 +1122,42 @@ test('the same idempotency key never injects twice', async t => {
   assert.equal(conflict.status, 'blocked');
   assert.equal(conflict.error, 'idempotency_conflict');
   assert.equal((await fixtureState(cdp)).sendClicks, 1);
+});
+
+test('concurrent same-key calls send once and keep delivered', async t => {
+  const cdp = await launchPage(t);
+  await installFixture(cdp, {
+    readbackDelayMs: 1_200,
+  });
+  const value = payload({
+    idempotencyKey: 'cp-relay-test:concurrent',
+  });
+  const [first, second] = await Promise.all([
+    deliver(cdp, value),
+    deliver(cdp, value),
+  ]);
+  assert.equal(first.status, 'delivered', JSON.stringify(first));
+  assert.equal(second.status, 'delivered', JSON.stringify(second));
+  assert.equal([first, second].filter(result => result.replayed).length, 1);
+  const state = await fixtureState(cdp);
+  assert.equal(state.sendClicks, 1);
+  assert.equal(state.bubbles.length, 1);
+  const entry = await cdp.evaluate(`(async () => {
+    const enc = new TextEncoder();
+    const hash = async text => [...new Uint8Array(
+      await crypto.subtle.digest('SHA-256', enc.encode(text))
+    )].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    const digest = await hash([
+      'codex-plus.supervisor-relay/v1',
+      ${JSON.stringify(value.targetThreadID)},
+      ${JSON.stringify(value.expectedRepository)},
+      ${JSON.stringify(value.idempotencyKey)},
+    ].join('\\n'));
+    return JSON.parse(localStorage.getItem(
+      'codex-plus.supervisor-relay.v1.ledger.' + digest
+    ));
+  })()`);
+  assert.equal(entry.status, 'delivered');
 });
 
 test('a delivered receipt survives page reload without a second send', async t => {
