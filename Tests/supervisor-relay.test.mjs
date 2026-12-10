@@ -308,6 +308,7 @@ async function installFixture(cdp, {
   loseOriginalAttachmentsOnReturn = false,
   originalAttachmentReturnLabel = '',
   duplicateReadbackOnSend = false,
+  exposeStaleTransition = false,
   bridgeAvailable = true,
 } = {}) {
   await cdp.evaluate(`(() => {
@@ -331,6 +332,7 @@ async function installFixture(cdp, {
       },
       currentThreadID: ${JSON.stringify(ORIGINAL_ID)},
       originalReturnCount: 0,
+      transitionShown: false,
       attachments: {
         [${JSON.stringify(ORIGINAL_ID)}]: ${JSON.stringify(
           originalAttachmentID ? [originalAttachmentID] : []
@@ -349,6 +351,7 @@ async function installFixture(cdp, {
         loseOriginalAttachmentsOnReturn,
         originalAttachmentReturnLabel,
         duplicateReadbackOnSend,
+        exposeStaleTransition,
       })},
     };
     const state = globalThis.__relayTest;
@@ -506,10 +509,33 @@ async function installFixture(cdp, {
         )) row.hidden = !collapsed;
       }, {signal: controller.signal});
     }
-    editor.addEventListener('input', updateSend, {
-      signal: controller.signal,
-    });
+    editor.addEventListener('input', () => {
+      updateSend();
+      const currentEditor = activeEditor();
+      if (
+        !state.config.exposeStaleTransition ||
+        state.transitionShown ||
+        !currentEditor?.innerText.includes(
+          'codex-plus-supervisor-relay'
+        )
+      ) {
+        return;
+      }
+      state.transitionShown = true;
+      const stale = document.createElement('div');
+      stale.setAttribute('data-codex-composer-root', '');
+      stale.setAttribute('data-stale-transition', 'true');
+      stale.style.cssText = 'position:absolute;width:200px;height:40px';
+      const marker = document.createElement('div');
+      marker.setAttribute(
+        'data-above-composer-conversation-id',
+        '01a20000-0000-4000-8000-000000000001'
+      );
+      stale.append(marker);
+      activeRoot().after(stale);
+    }, {signal: controller.signal});
     send.addEventListener('click', () => {
+      document.querySelector('[data-stale-transition]')?.remove();
       const currentEditor = activeEditor();
       state.sendClicks += 1;
       const text = currentEditor.innerText;
@@ -739,6 +765,7 @@ async function fixtureState(cdp) {
         '[data-app-shell-focus-area="right-panel"]'
       )?.innerText ?? '',
       sendClicks: globalThis.__relayTest.sendClicks,
+      transitionShown: globalThis.__relayTest.transitionShown,
       requests: globalThis.__relayTest.requests,
       originalDraft: globalThis.__relayTest.drafts[${JSON.stringify(ORIGINAL_ID)}],
       targetDraft: globalThis.__relayTest.drafts[${JSON.stringify(TARGET_ID)}],
@@ -815,6 +842,24 @@ test('delivers once through the native UI and restores the selected task', async
     state.sectionStates.find(item => item.heading === 'Projects').collapsed,
     'true',
   );
+});
+
+test('a transient second visible composer does not block the target send', async t => {
+  const cdp = await launchPage(t);
+  await installFixture(cdp, {
+    exposeStaleTransition: true,
+  });
+  const result = await deliver(cdp, payload({
+    idempotencyKey: 'cp-relay-test:transition-composer',
+  }));
+  assert.equal(result.status, 'delivered', JSON.stringify(result));
+  const state = await fixtureState(cdp);
+  assert.equal(state.transitionShown, true);
+  assert.equal(state.sendClicks, 1);
+  assert.equal(state.currentThreadID, ORIGINAL_ID);
+  assert.equal(state.editorText, '保留这段未发送内容');
+  assert.equal(state.bubbles.length, 1);
+  assert.match(state.bubbles[0], /codex-plus-supervisor-relay/u);
 });
 
 test('target draft blocks injection and preserves both drafts', async t => {

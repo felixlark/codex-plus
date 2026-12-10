@@ -861,7 +861,7 @@
     }
     editor.focus({preventScroll: true});
     if (!selectEditorContents(editor)) return false;
-    document.execCommand("insertText", false, "");
+    document.execCommand("delete", false);
     return normalizedEditorText(editorText(editor)).trim() === "";
   }
 
@@ -1132,7 +1132,6 @@
       }
       if (
         !composerIsCurrent(payload.targetThreadID, root, editor) ||
-        currentConversationID().threadID !== payload.targetThreadID ||
         !sameEditorText(editorText(editor), text)
       ) {
         const replaced = !composerIsCurrent(
