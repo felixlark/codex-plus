@@ -29,7 +29,7 @@ Codex Plus 继续使用已有的本地项目 `~/Projects/codex-plus` 和 GitHub 
 ## 迭代边界
 
 以后新增或修改窗口增强，先改本仓 `skill/runtime/`，运行 `./scripts/test`，再运行
-`./scripts/install-skill`。安装脚本会自动点击 Smart Shadow 标题栏的“重载 Codex Plus”，
+`./scripts/install-skill`。安装脚本会自动调用 Smart Shadow 的「操作 → 重载 Codex Plus」，
 并等待当前清单版本返回 `已重载`；自动重载失败时发布不算完成。
 
 只有宿主启动、窗口所有权、CDP 加载接口或 App 内展示需要变化时，才修改 Smart Shadow App。纯页面增强不再改 Development 源码，也不要求重装 Smart Shadow。
@@ -38,7 +38,7 @@ Codex Plus 继续使用已有的本地项目 `~/Projects/codex-plus` 和 GitHub 
 
 ## 回退
 
-本仓保留迁移前的固定源码和历史。若新 Skill 加载失败，Smart Shadow 会保留或恢复上一有效运行时；需要人工回退时，从本仓上一提交重新运行安装和标题栏重载。
+本仓保留迁移前的固定源码和历史。若新 Skill 加载失败，Smart Shadow 会保留或恢复上一有效运行时；需要人工回退时，从本仓上一提交重新运行安装和自动重载。
 
 ## 安装验收
 

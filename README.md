@@ -9,13 +9,13 @@ Codex Plus 是 Smart Shadow 受管 Codex 的页面增强源码与可安装 Skill
 - 测试：`./scripts/test`
 - 安装位置：`~/.agents/skills/codex-plus`
 
-Smart Shadow App 只负责唯一受管 Codex 宿主、CDP 注入和标题栏“重载 Codex Plus”。日期时间、`Command+T` 分屏、设置面板、主管/专员 GitHub Issue 导航、Projects 区待决/未读优先排序、通用主管 CDP 投递、项目组 Pinned 自动任务、项目新任务自动分屏、贪吃蛇等页面功能在本仓迭代，更新 Skill 后不需要重装 App。
+Smart Shadow App 只负责唯一受管 Codex 宿主、CDP 注入，以及「操作 → 重载 Codex Plus」菜单项和设置页同名手动入口。日期时间、`Command+T` 分屏、设置面板、主管/专员 GitHub Issue 导航、Projects 区待决/未读优先排序、通用主管 CDP 投递、项目组 Pinned 自动任务、项目新任务自动分屏、贪吃蛇等页面功能在本仓迭代，更新 Skill 后不需要重装 App。
 
 通用投递入口是 `globalThis.__codexPlusSupervisorRelay.deliver(payload)`：它在现有受管页面内核对精确主管身份，保存并恢复当前任务／侧栏／未发送输入，只在目标 composer 为空时注入带 marker 的任务，经原生发送按钮提交并从正文读回同一 marker。该路径不启动 F Server、helper daemon、代理或第二 app-server，也不调用 `thread/queue/add`、`thread/resume` 或 `turn/start`。
 
 消息时间优先使用 Codex 官方逐条起止时间；长回合没有可见原生时间时，显示真实回合时间的可见标记，不生成假时间。GitHub Issue 导航先按稳定标签身份和 webview URL 查找唯一目标，已有标签直接复用，多个同目标只记录、不自动清理。专员缺少标题绑定时，只有十部门规范和当前线程的项目归属都核实一致，或普通项目组能确认唯一仓库，才按仓库和标题编号打开详情。
 
-`install-skill` 安装后会自动点击“重载 Codex Plus”，并等到 Smart Shadow 返回 `Codex Plus <版本> 已重载`。Smart Shadow 未运行、受管 Codex 页面未就绪或重载失败时，命令会报错，不能把仅安装成功当作已经生效。
+`install-skill` 安装后会自动调用「操作 → 重载 Codex Plus」菜单项，并等到 Smart Shadow 返回 `Codex Plus <版本> 已重载`。Smart Shadow 未运行、受管 Codex 页面未就绪、菜单项不可用或重载失败时，命令会报错，不能把仅安装成功当作已经生效。
 
 [Skill 源码回归迁移](docs/skill-migration-20261201.md)
 

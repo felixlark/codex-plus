@@ -31,16 +31,16 @@ function makeFixture() {
     fakeOsascript,
     `#!/bin/bash
 set -euo pipefail
-if [[ -n "\${FAKE_CLICK_ERROR:-}" ]]; then
-  printf '%s\\n' "$FAKE_CLICK_ERROR" >&2
-  exit 1
-fi
 if [[ ! -e "$FAKE_STATE_FILE" ]]; then
   touch "$FAKE_STATE_FILE"
-  printf 'clicked\\n'
+  printf 'ORIGINAL_TAB=dashboard-root-departments\\n'
   exit 0
 fi
-printf '%s\\n' "$FAKE_STATUS"
+if [[ -n "\${FAKE_WAIT_ERROR:-}" ]]; then
+  printf '%s\\n' "$FAKE_WAIT_ERROR" >&2
+  exit 1
+fi
+printf 'OK:%s\\n' "$FAKE_STATUS"
 `,
   );
   chmodSync(fakeOsascript, 0o755);
@@ -76,23 +76,25 @@ test('reload-codex-plus reports the SmartShadow reload failure', t => {
     encoding: 'utf8',
     env: {
       ...fixture.env,
-      FAKE_STATUS: '发现 3 个 Codex 主页面，拒绝猜测',
+      FAKE_WAIT_ERROR: '发现 3 个 Codex 主页面，拒绝猜测',
     },
   });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /发现 3 个 Codex 主页面，拒绝猜测/);
 });
 
-test('reload-codex-plus finds the nested SwiftUI toolbar AX button', () => {
+test('reload-codex-plus uses the stable menu entry and settings status', () => {
   const source = readFileSync(reloadScript, 'utf8');
 
-  assert.match(source, /on collectReloadButtons/u);
-  assert.match(
-    source,
-    /value of attribute "AXIdentifier" of candidateElement/u,
-  );
-  assert.match(source, /identifierValue is "reload-codex-plus"/u);
-  assert.match(source, /发现多个“重载 Codex Plus”按钮，拒绝猜测/u);
+  assert.match(source, /reloadCodexPlus:/u);
+  assert.match(source, /menu bar item "操作" of menu bar 1/u);
+  assert.match(source, /ORIGINAL_TAB=/u);
+  assert.match(source, /dashboard-root-settings/u);
+  assert.match(source, /findStatusButton/u);
+  assert.match(source, /发现多个“重载 Codex Plus”菜单项，拒绝猜测/u);
+  assert.match(source, /发现多个 Codex Plus 状态按钮，拒绝猜测/u);
+  assert.doesNotMatch(source, /collectReloadButtons/u);
+  assert.doesNotMatch(source, /identifierValue is "reload-codex-plus"/u);
 });
 
 test('reload-codex-plus AppleScript blocks compile', t => {

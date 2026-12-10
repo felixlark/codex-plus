@@ -20,179 +20,313 @@ if [[ -z "$EXPECTED_VERSION" || "$EXPECTED_VERSION" == "null" ]]; then
   exit 2
 fi
 
-click_result="$(osascript 2>&1 <<'APPLESCRIPT'
-on matchingButton(candidateElement)
+trigger_result="$(osascript 2>&1 <<'APPLESCRIPT'
+on toolbarElements(mainWindow)
   tell application "System Events"
     try
-      set elementRole to role of candidateElement as text
-      if elementRole is not equal to "AXButton" then return false
+      return entire contents of toolbar 1 of mainWindow
     on error
-      return false
-    end try
-    try
-      set identifierValue to value of attribute "AXIdentifier" of candidateElement as text
-      if identifierValue is "reload-codex-plus" then return true
-    end try
-    try
-      set buttonDescription to description of candidateElement as text
-      if buttonDescription is "重载 Codex Plus" then return true
-      if buttonDescription starts with "重载 Codex Plus (" then return true
+      return {}
     end try
   end tell
-  return false
-end matchingButton
+end toolbarElements
 
-on collectReloadButtons(rootElement, depth, matches)
-  if depth > 8 then return matches
+on toolbarButton(mainWindow, wanted)
   tell application "System Events"
-    set childElements to {}
-    try
-      set childElements to UI elements of rootElement
-    end try
-    repeat with candidateElement in childElements
-      if my matchingButton(candidateElement) then
-        set end of matches to candidateElement
-      end if
-      set matches to my collectReloadButtons(candidateElement, depth + 1, matches)
+    set candidateElements to my toolbarElements(mainWindow)
+    repeat with candidateElement in candidateElements
+      try
+        set identifierValue to value of attribute "AXIdentifier" of candidateElement as text
+        if identifierValue is wanted then return candidateElement
+      end try
     end repeat
   end tell
-  return matches
-end collectReloadButtons
+  return missing value
+end toolbarButton
+
+on findMainWindow()
+  tell application "System Events"
+    tell process "SmartShadow"
+      set matches to {}
+      repeat with candidateWindow in windows
+        try
+          if value of attribute "AXIdentifier" of candidateWindow is "smartshadow.main-window" then
+            set end of matches to candidateWindow
+          end if
+        end try
+      end repeat
+      if (count of matches) is 0 then error "未找到 SmartShadow 主窗口"
+      if (count of matches) is greater than 1 then error "发现多个 SmartShadow 主窗口，拒绝猜测"
+      return item 1 of matches
+    end tell
+  end tell
+end findMainWindow
+
+on selectedRootTab(mainWindow)
+  tell application "System Events"
+    set selectedIdentifiers to {}
+    set candidateElements to my toolbarElements(mainWindow)
+    repeat with candidateElement in candidateElements
+      try
+        set candidateIdentifier to value of attribute "AXIdentifier" of candidateElement as text
+        if candidateIdentifier starts with "dashboard-root-" then
+          set selectedValue to false
+          try
+            set selectedValue to value of attribute "AXSelected" of candidateElement
+          end try
+          if selectedValue is true then
+            set end of selectedIdentifiers to candidateIdentifier
+          end if
+        end if
+      end try
+    end repeat
+    if (count of selectedIdentifiers) is 0 then error "无法确认当前 SmartShadow Tab"
+    if (count of selectedIdentifiers) is greater than 1 then error "发现多个选中的 SmartShadow Tab，拒绝猜测"
+    return item 1 of selectedIdentifiers
+  end tell
+end selectedRootTab
+
+on reloadMenuItems()
+  tell application "System Events"
+    tell process "SmartShadow"
+      set matches to {}
+      set operationMenuBarItem to missing value
+      try
+        set operationMenuBarItem to menu bar item "操作" of menu bar 1
+      end try
+      if operationMenuBarItem is not missing value then
+        set operationMenuItems to menu items of menu 1 of operationMenuBarItem
+        repeat with candidateItem in operationMenuItems
+          set candidateIdentifier to ""
+          set candidateTitle to ""
+          try
+            set candidateIdentifier to value of attribute "AXIdentifier" of candidateItem as text
+          end try
+          try
+            set candidateTitle to name of candidateItem as text
+          end try
+          if candidateIdentifier is "reloadCodexPlus:" or candidateTitle starts with "重载 Codex Plus" then
+            set end of matches to candidateItem
+          end if
+        end repeat
+      end if
+      return matches
+    end tell
+  end tell
+end reloadMenuItems
 
 tell application "System Events"
-  if not (exists process "SmartShadow") then
-    error "SmartShadow 未运行"
-  end if
+  if not (exists process "SmartShadow") then error "SmartShadow 未运行"
   tell process "SmartShadow"
-    set allMatches to {}
-    repeat with candidateWindow in windows
-      try
-        set allMatches to allMatches & my collectReloadButtons(toolbar 1 of candidateWindow, 0, {})
-      end try
-    end repeat
-    if (count of allMatches) is 0 then
-      error "未找到 SmartShadow 主窗口中的“重载 Codex Plus”按钮"
-    end if
-    if (count of allMatches) is greater than 1 then
-      error "发现多个“重载 Codex Plus”按钮，拒绝猜测"
-    end if
-    set reloadButton to item 1 of allMatches
-    set buttonStatus to missing value
+    set mainWindow to my findMainWindow()
+    set originalTab to my selectedRootTab(mainWindow)
+    set menuMatches to my reloadMenuItems()
+    if (count of menuMatches) is 0 then error "未找到 SmartShadow 的“重载 Codex Plus”菜单项"
+    if (count of menuMatches) is greater than 1 then error "发现多个“重载 Codex Plus”菜单项，拒绝猜测"
+    set reloadMenuItem to item 1 of menuMatches
+    if not (enabled of reloadMenuItem) then error "“重载 Codex Plus”菜单项当前不可用"
     try
-      set buttonStatus to value of attribute "AXValue" of reloadButton as text
+      perform action "AXPress" of reloadMenuItem
+    on error
+      click reloadMenuItem
     end try
-    if buttonStatus is missing value then
-      try
-        set buttonStatus to help of reloadButton as text
-      end try
-    end if
-    if not (enabled of reloadButton) then
-      error "“重载 Codex Plus”当前不可用：" & buttonStatus
-    end if
-    click reloadButton
-    return "clicked"
+    return "ORIGINAL_TAB=" & originalTab
   end tell
 end tell
 APPLESCRIPT
 )" || {
-  printf 'reload-codex-plus: %s\n' "$click_result" >&2
+  printf 'reload-codex-plus: %s\n' "$trigger_result" >&2
   exit 1
 }
 
-EXPECTED_STATUS="Codex Plus $EXPECTED_VERSION 已重载"
-STARTED_AT=$SECONDS
-LAST_STATUS="$click_result"
+ORIGINAL_TAB="$(printf '%s\n' "$trigger_result" | sed -n 's/^ORIGINAL_TAB=//p' | tail -1)"
+if [[ "$ORIGINAL_TAB" != "dashboard-root-departments" &&
+      "$ORIGINAL_TAB" != "dashboard-root-projects" &&
+      "$ORIGINAL_TAB" != "dashboard-root-settings" ]]; then
+  printf 'reload-codex-plus: 无法确认启动前的 SmartShadow Tab：%s\n' "$trigger_result" >&2
+  exit 1
+fi
 
-while (( SECONDS - STARTED_AT < TIMEOUT )); do
-  sleep 0.5
-  CURRENT_STATUS="$(osascript 2>&1 <<'APPLESCRIPT'
-on matchingButton(candidateElement)
+wait_result="$(osascript - "$ORIGINAL_TAB" "$EXPECTED_VERSION" "$TIMEOUT" 2>&1 <<'APPLESCRIPT'
+on toolbarElements(mainWindow)
   tell application "System Events"
     try
-      set elementRole to role of candidateElement as text
-      if elementRole is not equal to "AXButton" then return false
+      return entire contents of toolbar 1 of mainWindow
     on error
-      return false
-    end try
-    try
-      set identifierValue to value of attribute "AXIdentifier" of candidateElement as text
-      if identifierValue is "reload-codex-plus" then return true
-    end try
-    try
-      set buttonDescription to description of candidateElement as text
-      if buttonDescription is "重载 Codex Plus" then return true
-      if buttonDescription starts with "重载 Codex Plus (" then return true
+      return {}
     end try
   end tell
-  return false
-end matchingButton
+end toolbarElements
 
-on collectReloadButtons(rootElement, depth, matches)
-  if depth > 8 then return matches
+on toolbarButton(mainWindow, wanted)
   tell application "System Events"
-    set childElements to {}
+    set candidateElements to my toolbarElements(mainWindow)
+    repeat with candidateElement in candidateElements
+      try
+        set identifierValue to value of attribute "AXIdentifier" of candidateElement as text
+        if identifierValue is wanted then return candidateElement
+      end try
+    end repeat
+  end tell
+  return missing value
+end toolbarButton
+
+on findMainWindow()
+  tell application "System Events"
+    tell process "SmartShadow"
+      set matches to {}
+      repeat with candidateWindow in windows
+        try
+          if value of attribute "AXIdentifier" of candidateWindow is "smartshadow.main-window" then
+            set end of matches to candidateWindow
+          end if
+        end try
+      end repeat
+      if (count of matches) is 0 then error "未找到 SmartShadow 主窗口"
+      if (count of matches) is greater than 1 then error "发现多个 SmartShadow 主窗口，拒绝猜测"
+      return item 1 of matches
+    end tell
+  end tell
+end findMainWindow
+
+on selectedRootTab(mainWindow)
+  tell application "System Events"
+    set selectedIdentifiers to {}
+    set candidateElements to my toolbarElements(mainWindow)
+    repeat with candidateElement in candidateElements
+      try
+        set candidateIdentifier to value of attribute "AXIdentifier" of candidateElement as text
+        if candidateIdentifier starts with "dashboard-root-" then
+          set selectedValue to false
+          try
+            set selectedValue to value of attribute "AXSelected" of candidateElement
+          end try
+          if selectedValue is true then
+            set end of selectedIdentifiers to candidateIdentifier
+          end if
+        end if
+      end try
+    end repeat
+    if (count of selectedIdentifiers) is 0 then error "无法确认当前 SmartShadow Tab"
+    if (count of selectedIdentifiers) is greater than 1 then error "发现多个选中的 SmartShadow Tab，拒绝猜测"
+    return item 1 of selectedIdentifiers
+  end tell
+end selectedRootTab
+
+on statusButtons(rootElement, depth, matches)
+  if depth > 12 then return matches
+  tell application "System Events"
+    try
+      if (role of rootElement as text) is "AXButton" then
+        set helpText to missing value
+        try
+          set helpText to help of rootElement as text
+        end try
+        if helpText is not missing value then
+          if helpText starts with "Codex Plus " or helpText is "正在重载 Codex Plus…" then
+            set end of matches to rootElement
+          end if
+        end if
+      end if
+    end try
     try
       set childElements to UI elements of rootElement
+    on error
+      return matches
     end try
     repeat with candidateElement in childElements
-      if my matchingButton(candidateElement) then
-        set end of matches to candidateElement
-      end if
-      set matches to my collectReloadButtons(candidateElement, depth + 1, matches)
+      set matches to my statusButtons(candidateElement, depth + 1, matches)
     end repeat
   end tell
   return matches
-end collectReloadButtons
+end statusButtons
 
-tell application "System Events"
-  if not (exists process "SmartShadow") then
-    error "SmartShadow 未运行"
-  end if
-  tell process "SmartShadow"
-    set allMatches to {}
-    repeat with candidateWindow in windows
-      try
-        set allMatches to allMatches & my collectReloadButtons(toolbar 1 of candidateWindow, 0, {})
-      end try
-    end repeat
-    if (count of allMatches) is 0 then
-      error "未找到 SmartShadow 主窗口中的“重载 Codex Plus”按钮"
-    end if
-    if (count of allMatches) is greater than 1 then
-      error "发现多个“重载 Codex Plus”按钮，拒绝猜测"
-    end if
-    set reloadButton to item 1 of allMatches
-    set buttonStatus to missing value
+on findStatusButton(mainWindow)
+  set matches to my statusButtons(mainWindow, 0, {})
+  if (count of matches) is 0 then return missing value
+  if (count of matches) is greater than 1 then error "发现多个 Codex Plus 状态按钮，拒绝猜测"
+  return item 1 of matches
+end findStatusButton
+
+on statusTextOf(statusButton)
+  tell application "System Events"
+    set statusText to missing value
     try
-      set buttonStatus to value of attribute "AXValue" of reloadButton as text
+      set statusText to help of statusButton as text
     end try
-    if buttonStatus is missing value then
+    if statusText is missing value then
       try
-        set buttonStatus to help of reloadButton as text
+        set statusText to value of attribute "AXValue" of statusButton as text
       end try
     end if
-    return buttonStatus
+    if statusText is missing value then return ""
+    return statusText
   end tell
-end tell
+end statusTextOf
+
+on run argv
+  set originalTab to item 1 of argv
+  set expectedVersion to item 2 of argv
+  set timeoutSeconds to (item 3 of argv) as integer
+  set expectedStatus to "Codex Plus " & expectedVersion & " 已重载"
+  tell application "System Events"
+    if not (exists process "SmartShadow") then error "SmartShadow 未运行"
+    tell process "SmartShadow"
+      set mainWindow to my findMainWindow()
+      set selectedTab to my selectedRootTab(mainWindow)
+      if selectedTab is not "dashboard-root-settings" then
+        set settingsButton to my toolbarButton(mainWindow, "dashboard-root-settings")
+        if settingsButton is missing value then error "未找到 SmartShadow 设置 Tab"
+        click settingsButton
+        delay 0.3
+        set mainWindow to my findMainWindow()
+      end if
+
+      set finalStatus to ""
+      set failureText to ""
+      set deadline to (current date) + timeoutSeconds
+      repeat
+        set statusButton to my findStatusButton(mainWindow)
+        if statusButton is not missing value then
+          set statusText to my statusTextOf(statusButton)
+          if statusText is expectedStatus then
+            set finalStatus to statusText
+            exit repeat
+          end if
+          if statusText is not "正在重载 Codex Plus…" and statusText is not ("Codex Plus " & expectedVersion & " 可用") then
+            set failureText to statusText
+            exit repeat
+          end if
+        end if
+        if (current date) > deadline then
+          set failureText to "等待 " & timeoutSeconds & " 秒后仍未返回 " & expectedStatus
+          exit repeat
+        end if
+        delay 0.2
+      end repeat
+
+      if selectedTab is not "dashboard-root-settings" then
+        set mainWindow to my findMainWindow()
+        set originalTabButton to my toolbarButton(mainWindow, originalTab)
+        if originalTabButton is not missing value then click originalTabButton
+      end if
+
+      if finalStatus is not "" then return "OK:" & finalStatus
+      error failureText
+    end tell
+  end tell
+end run
 APPLESCRIPT
 )" || {
-    printf 'reload-codex-plus: %s\n' "$CURRENT_STATUS" >&2
-    exit 1
-  }
-  LAST_STATUS="$CURRENT_STATUS"
+  printf 'reload-codex-plus: %s\n' "$wait_result" >&2
+  exit 1
+}
 
-  if [[ "$CURRENT_STATUS" == "$EXPECTED_STATUS" ]]; then
-    printf 'RELOADED_CODEX_PLUS=%s\n' "$EXPECTED_VERSION"
-    printf 'RELOAD_STATUS=%s\n' "$CURRENT_STATUS"
-    exit 0
-  fi
-  if [[ "$CURRENT_STATUS" != "正在重载 Codex Plus…" &&
-        "$CURRENT_STATUS" != "Codex Plus $EXPECTED_VERSION 可用" ]]; then
-    printf 'reload-codex-plus: %s\n' "$CURRENT_STATUS" >&2
-    exit 1
-  fi
-done
+if [[ "$wait_result" != OK:* ]]; then
+  printf 'reload-codex-plus: %s\n' "$wait_result" >&2
+  exit 1
+fi
 
-printf 'reload-codex-plus: 等待 %s 秒后仍未重载，最后状态：%s\n' \
-  "$TIMEOUT" "$LAST_STATUS" >&2
-exit 1
+RELOAD_STATUS="${wait_result#OK:}"
+printf 'RELOADED_CODEX_PLUS=%s\n' "$EXPECTED_VERSION"
+printf 'RELOAD_STATUS=%s\n' "$RELOAD_STATUS"

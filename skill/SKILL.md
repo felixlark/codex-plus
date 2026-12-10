@@ -7,7 +7,7 @@ description: "Codex Plus 是 Smart Shadow 受管 Codex 的页面增强源码与�
 
 Codex Plus 现在是 Smart Shadow 受管 Codex 页面增强的唯一源码入口，不是独立 App。
 
-Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载器和标题栏“重载 Codex Plus”。页面内的窗口设置、时间格式、`Command+T`、分屏和 Codex Plus 入口都在本仓维护。
+Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载器，以及「操作 → 重载 Codex Plus」菜单项和设置页同名手动入口。页面内的窗口设置、时间格式、`Command+T`、分屏和 Codex Plus 入口都在本仓维护。
 
 ## 安装
 
@@ -23,7 +23,7 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 
 安装脚本会先运行 `./scripts/build-skill`，把基础窗口运行时和 Codex Plus 功能运行时合成清单指向的 bundle。
 
-安装完成后，脚本会自动点击 Smart Shadow 主窗口的“重载 Codex Plus”，并等待当前版本返回 `已重载`。只有这一步成功，更新才算生效。
+安装完成后，脚本会自动调用 Smart Shadow 的「操作 → 重载 Codex Plus」菜单项，并等待当前版本返回 `已重载`。只有这一步成功，更新才算生效。
 
 ## 结构
 
@@ -38,11 +38,11 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 
 1. 在本仓修改源码或清单。
 2. 运行 `./scripts/test`。
-3. 运行 `./scripts/install-skill`；脚本会安装 Skill、自动点击“重载 Codex Plus”，并等待 `Codex Plus <版本> 已重载`。
+3. 运行 `./scripts/install-skill`；脚本会安装 Skill、自动调用「操作 → 重载 Codex Plus」，并等待 `Codex Plus <版本> 已重载`。
 
 不需要重新构建或安装 Smart Shadow。受管 Codex 重新接入时，Smart Shadow 会自动读取已安装的 Skill。
 
-如果 Smart Shadow 未运行、受管 Codex 页面未就绪，或 App 返回清单读取、运行时健康检查错误，发布停在未生效状态并显示实际错误。恢复条件后重跑安装脚本，不把手工点击当作发布完成证据。
+如果 Smart Shadow 未运行、受管 Codex 页面未就绪、菜单项不可用，或 App 返回清单读取、运行时健康检查错误，发布停在未生效状态并显示实际错误。恢复条件后重跑安装脚本，不把手工点击当作发布完成证据。
 
 ## 当前功能
 

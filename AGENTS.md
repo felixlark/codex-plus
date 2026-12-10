@@ -30,8 +30,8 @@ Skill 源码、安装目录和受管页面保持单一 writer。源码、测试�
 
 ## 发布合约
 
-- Skill 发布统一执行 `./scripts/test` 和 `./scripts/install-skill`。`install-skill` 安装完成后必须自动点击 Smart Shadow 主窗口的“重载 Codex Plus”，不能把“已安装”当作“已生效”。
-- 只有按钮返回 `Codex Plus <清单版本> 已重载`，本次发布才算进入运行态。Smart Shadow 未运行、受管 Codex 页面未就绪或按钮返回错误时，发布保持未完成，并保留实际错误。
+- Skill 发布统一执行 `./scripts/test` 和 `./scripts/install-skill`。`install-skill` 安装完成后必须通过 Smart Shadow 保留的「操作 → 重载 Codex Plus」菜单项或后续稳定等效入口触发重载，不能依赖已移除的顶栏按钮，不能把“已安装”当作“已生效”。
+- 只有入口返回 `Codex Plus <清单版本> 已重载`，本次发布才算进入运行态。Smart Shadow 未运行、受管 Codex 页面未就绪、菜单项不可用、找不到入口或等待超时时，发布保持未完成，并保留实际错误。
 - 自动重载失败时，由当前结果负责人恢复 Smart Shadow 和受管 Codex 后重试，不要求用户代点。纯 Skill 发布不重建或重新安装 Smart Shadow App。
 
 [Skill 源码回归迁移](docs/skill-migration-20261201.md)
