@@ -306,6 +306,7 @@ async function installFixture(cdp, {
   originalAttachmentID = '',
   targetAttachmentID = '',
   loseOriginalAttachmentsOnReturn = false,
+  originalAttachmentReturnLabel = '',
   duplicateReadbackOnSend = false,
   bridgeAvailable = true,
 } = {}) {
@@ -329,6 +330,7 @@ async function installFixture(cdp, {
         [${JSON.stringify(TARGET_ID)}]: ${JSON.stringify(targetDraft)},
       },
       currentThreadID: ${JSON.stringify(ORIGINAL_ID)},
+      originalReturnCount: 0,
       attachments: {
         [${JSON.stringify(ORIGINAL_ID)}]: ${JSON.stringify(
           originalAttachmentID ? [originalAttachmentID] : []
@@ -345,6 +347,7 @@ async function installFixture(cdp, {
         failRestore,
         remountAfterInject,
         loseOriginalAttachmentsOnReturn,
+        originalAttachmentReturnLabel,
         duplicateReadbackOnSend,
       })},
     };
@@ -380,9 +383,16 @@ async function installFixture(cdp, {
       }
       attachments.textContent = '';
       for (const attachmentID of state.attachments[id] ?? []) {
-        const attachment = document.createElement('span');
-        attachment.setAttribute('data-file-attachment', 'true');
+        const attachment = document.createElement('button');
+        attachment.setAttribute('type', 'button');
+        attachment.setAttribute('data-composer-attachment-pill', 'true');
         attachment.setAttribute('data-testid', attachmentID);
+        attachment.textContent =
+          id === ${JSON.stringify(ORIGINAL_ID)} &&
+          state.originalReturnCount > 0 &&
+          state.config.originalAttachmentReturnLabel
+            ? state.config.originalAttachmentReturnLabel
+            : attachmentID;
         attachments.append(attachment);
       }
     };
@@ -457,8 +467,8 @@ async function installFixture(cdp, {
         );
         state.drafts[state.currentThreadID] = currentEditor?.innerText ?? '';
         state.attachments[state.currentThreadID] = [...currentRoot
-          ?.querySelectorAll('[data-file-attachment]') ?? []].map(node =>
-            node.getAttribute('data-testid')
+          ?.querySelectorAll('[data-composer-attachment-pill]') ?? []].map(
+            node => node.getAttribute('data-testid')
           );
         if (
           state.config.loseOriginalAttachmentsOnReturn &&
@@ -467,6 +477,9 @@ async function installFixture(cdp, {
           state.attachments[${JSON.stringify(ORIGINAL_ID)}] = [];
         }
         state.currentThreadID = id;
+        if (id === ${JSON.stringify(ORIGINAL_ID)}) {
+          state.originalReturnCount += 1;
+        }
         renderDraft(currentEditor, id);
         updateSelection(id);
         updateSend();
@@ -714,8 +727,11 @@ async function fixtureState(cdp) {
       ),
       editorText: editor?.innerText ?? '',
       attachments: [...root?.querySelectorAll(
-        '[data-file-attachment]'
+        '[data-composer-attachment-pill]'
       ) ?? []].map(node => node.getAttribute('data-testid')),
+      attachmentLabels: [...root?.querySelectorAll(
+        '[data-composer-attachment-pill]'
+      ) ?? []].map(node => (node.innerText ?? '').trim()),
       bubbles: [...main.querySelectorAll(
         '[data-user-message-bubble]'
       )].map(node => node.innerText),
@@ -886,22 +902,39 @@ test('an unavailable main focus area fails closed', async t => {
   );
 });
 
-test('losing the original attachment blocks a successful restore', async t => {
+test('attachment loss or a changed pill label fails restore', async t => {
   const cdp = await launchPage(t);
-  await installFixture(cdp, {
-    originalAttachmentID: 'attachment-original-1',
-    loseOriginalAttachmentsOnReturn: true,
-  });
-  const result = await deliver(cdp, payload({
-    idempotencyKey: 'cp-relay-test:attachment-loss',
-  }));
-  assert.equal(result.status, 'unknown');
-  assert.equal(result.error, 'original_attachments_restore_failed');
-  assert.equal(result.receipt.messageReadback, true);
-  assert.equal(result.restore.attachmentsRestored, false);
-  const state = await fixtureState(cdp);
-  assert.equal(state.sendClicks, 1);
-  assert.deepEqual(state.attachments, []);
+  const cases = [
+    {
+      key: 'cp-relay-test:attachment-loss',
+      fixture: {loseOriginalAttachmentsOnReturn: true},
+      attachments: [],
+      labels: [],
+    },
+    {
+      key: 'cp-relay-test:attachment-label-change',
+      fixture: {originalAttachmentReturnLabel: 'attachment-renamed-1'},
+      attachments: ['attachment-original-1'],
+      labels: ['attachment-renamed-1'],
+    },
+  ];
+  for (const testCase of cases) {
+    await installFixture(cdp, {
+      originalAttachmentID: 'attachment-original-1',
+      ...testCase.fixture,
+    });
+    const result = await deliver(cdp, payload({
+      idempotencyKey: testCase.key,
+    }));
+    assert.equal(result.status, 'unknown');
+    assert.equal(result.error, 'original_attachments_restore_failed');
+    assert.equal(result.receipt.messageReadback, true);
+    assert.equal(result.restore.attachmentsRestored, false);
+    const state = await fixtureState(cdp);
+    assert.equal(state.sendClicks, 1);
+    assert.deepEqual(state.attachments, testCase.attachments);
+    assert.deepEqual(state.attachmentLabels, testCase.labels);
+  }
 });
 
 test('the native composer submit path works when no visible Send button exists', async t => {

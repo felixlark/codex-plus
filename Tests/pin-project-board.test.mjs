@@ -1242,3 +1242,67 @@ test('dispatch ledger write failures block, then stay unknown until retry', asyn
     request.params.clientUserMessageId === key
   ));
 });
+
+test('legacy queue and turn receipts never fall through to CDP relay', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp);
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  const starts = dispatchRequests(await requests(cdp));
+  assert.equal(starts.length, 1);
+  const key = starts[0].params.clientUserMessageId;
+  const storageKey = `codex-plus.pin-board.v1.dispatch.${PROJECT_ID}`;
+  const cases = [
+    {
+      phase: 'queued',
+      kind: 'queue',
+      id: '01a25bba-42f0-74a1-bbdc-dccbf0af71e6',
+    },
+    {
+      phase: 'sent',
+      kind: 'turn',
+      id: '01a25bba-42f0-74a1-bbdc-dccbf0af71e7',
+    },
+  ];
+  for (const legacy of cases) {
+    await cdp.evaluate(`(() => {
+      localStorage.setItem(
+        ${JSON.stringify(storageKey)},
+        JSON.stringify({
+          key: ${JSON.stringify(key)},
+          action: 'pin',
+          phase: ${JSON.stringify(legacy.phase)},
+          at: 0,
+          receipt: {
+            kind: ${JSON.stringify(legacy.kind)},
+            id: ${JSON.stringify(legacy.id)},
+          },
+          error: '',
+        })
+      );
+      globalThis.__pinTest.requests = [];
+      globalThis.__pinTest.dispatchWrites = 0;
+    })()`);
+    await cdp.evaluate(
+      'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+    );
+    await waitFor(async () =>
+      (await state(cdp)).projects?.[0]?.dispatch?.error ===
+        'legacy_delivery_unverified',
+    );
+    const result = await state(cdp);
+    assert.equal(dispatchRequests(await requests(cdp)).length, 0);
+    assert.equal(result.projects[0].dispatch.phase, 'unknown');
+    assert.equal(result.projects[0].dispatch.receipt.kind, legacy.kind);
+    assert.equal(result.projects[0].dispatch.receipt.id, legacy.id);
+    assert.equal(await cdp.evaluate('globalThis.__pinTest.dispatchWrites'), 0);
+    const stored = await cdp.evaluate(`JSON.parse(localStorage.getItem(
+      ${JSON.stringify(storageKey)}
+    ))`);
+    assert.equal(stored.key, key);
+    assert.equal(stored.phase, legacy.phase);
+    assert.equal(stored.receipt.kind, legacy.kind);
+    assert.equal(stored.receipt.id, legacy.id);
+  }
+});

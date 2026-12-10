@@ -1186,6 +1186,17 @@
     const now = Date.now();
     const same = previous?.key === task.idempotencyKey &&
       previous?.action === action;
+    const legacyReceipt = same &&
+      ["queue", "turn"].includes(previous?.receipt?.kind);
+    if (legacyReceipt) {
+      return {
+        phase: "unknown",
+        error: "legacy_delivery_unverified",
+        task,
+        receipt: previous.receipt,
+        skipped: true,
+      };
+    }
     const confirmed =
       previous?.phase === "sent" &&
       previous?.receipt?.messageReadback === true;

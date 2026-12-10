@@ -40,7 +40,7 @@ globalThis.__codexPlusSupervisorRelay.deliver({
 
 ## 页面动作
 
-1. 记录当前 composer 线程、所有侧栏 section 的展开状态、sidebar 内外层 scroll，以及原 composer root 内附件节点的稳定身份（不是只看 textbox 内部）。
+1. 记录当前 composer 线程、所有侧栏 section 的展开状态、sidebar 内外层 scroll，以及原 composer root 内附件节点的稳定身份（不是只看 textbox 内部）。真实受管 DOM 的附件在 composer root 的 `data-composer-attachments` 区域，以 `data-composer-attachment-pill` 呈现；快照包含该 pill 的稳定属性和可见标签文本。
 2. 身份、composer 和 marker 读回只接受唯一、可见且包含 composer 的 `[data-app-shell-focus-area="main"]`；没有可信主区或主区不唯一时失败关闭，右栏会话、composer 和 bubble 不参与判断。
 3. 若目标行在折叠 section 中，使用原生 section toggle 展开；记录变化以便恢复。
 4. 只按精确 thread ID 点击原生侧栏行按钮。
@@ -79,6 +79,8 @@ ledger key 为 `codex-plus.supervisor-relay.v1.ledger.<digest>`。在注入前�
 
 `pin-project-board.js` 继续负责 Pinned 多窗口并集、事实版本、`manual_hold`、Unpin 只暂停 heartbeat 和 Project 零写边界。它不再自己维护 Queue/turn 发送分支，只把结构化 Pin/Unpin 任务交给本入口。
 
+同一项目组、同一 idempotencyKey 的旧 `queue`／`turn` dispatch receipt 视为旧传输已收到过任务：新 Pin runtime 返回 `unknown(legacy_delivery_unverified)`，保留原 receipt、ID 和 ledger，不写新 transport，也不在 `RETRY_MS` 后自动改走 CDP relay。只有人工对账并明确清理旧记录后才继续。
+
 页面不写 automation。目标主管收到任务后，使用自己的正式 automation 入口处理 heartbeat。`project/update` 最多保存项目组 metadata，不执行投递或 heartbeat。
 
 ## 验收
@@ -92,6 +94,7 @@ ledger key 为 `codex-plus.supervisor-relay.v1.ledger.<digest>`。在注入前�
 - composer 重挂载竞态不会向旧 editor 提交；
 - 已有 marker 的恢复、重复 marker 拒绝，以及发送后重复 marker 保持 `unknown`；
 - 同 key 去重与 payload 冲突；
+- 旧 `queue`／`turn` receipt 保持 `unknown(legacy_delivery_unverified)`，不再调用 CDP relay；
 - 页面重载后的 delivered replay 和 interrupted `unknown`；
 - bridge 不可用、发送后读回失败、原现场恢复失败；
 - 源码不含新进程、worker 或三类退役传输调用。

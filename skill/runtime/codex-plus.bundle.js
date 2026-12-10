@@ -6461,6 +6461,24 @@
     };
   }
 
+  const ATTACHMENT_SELECTOR =
+    "img:not(.ProseMirror-separator), " +
+    "[data-file-attachment], [data-attachment-id], " +
+    "[data-composer-attachment-pill]";
+  const ATTACHMENT_IDENTITY_ATTRIBUTES = [
+    "alt",
+    "aria-label",
+    "data-attachment-id",
+    "data-testid",
+    "title",
+  ];
+
+  function attachmentText(node) {
+    return String(node.innerText ?? node.textContent ?? "")
+      .replace(/\s+/gu, " ")
+      .trim();
+  }
+
   function hasDraft(editor, root = editor) {
     const text = editorText(editor);
     const bridge = composerBridge(editor);
@@ -6472,10 +6490,7 @@
         !paragraph.hasAttribute("data-empty-paragraph") &&
         String(paragraph.innerText ?? paragraph.textContent ?? "").trim()
     );
-    const attachments = root.querySelectorAll(
-      "img:not(.ProseMirror-separator), " +
-      "[data-file-attachment], [data-attachment-id]"
-    ).length;
+    const attachments = root.querySelectorAll(ATTACHMENT_SELECTOR).length;
     return {
       draft: Boolean(
         text.trim() ||
@@ -6487,37 +6502,18 @@
     };
   }
 
-  const ATTACHMENT_SELECTOR =
-    "img:not(.ProseMirror-separator), " +
-    "[data-file-attachment], [data-attachment-id]";
-  const ATTACHMENT_IDENTITY_ATTRIBUTES = new Set([
-    "alt",
-    "aria-label",
-    "data-attachment-id",
-    "data-filename",
-    "data-file-name",
-    "data-file-attachment",
-    "data-kind",
-    "data-mime-type",
-    "data-name",
-    "data-size",
-    "data-test-id",
-    "data-testid",
-    "title",
-  ]);
-
   function attachmentSnapshot(root) {
     return [...root.querySelectorAll(ATTACHMENT_SELECTOR)].map(
-      (node, index) => {
+      node => {
         const attributes = [...node.attributes]
           .filter(attribute =>
-            ATTACHMENT_IDENTITY_ATTRIBUTES.has(attribute.name)
+            ATTACHMENT_IDENTITY_ATTRIBUTES.includes(attribute.name)
           )
           .sort((left, right) =>
             left.name.localeCompare(right.name)
           )
           .map(attribute => `${attribute.name}=${attribute.value}`);
-        return [node.tagName, String(index), ...attributes].join("|");
+        return [node.tagName, ...attributes, attachmentText(node)].join("|");
       }
     );
   }
@@ -8482,6 +8478,17 @@
     const now = Date.now();
     const same = previous?.key === task.idempotencyKey &&
       previous?.action === action;
+    const legacyReceipt = same &&
+      ["queue", "turn"].includes(previous?.receipt?.kind);
+    if (legacyReceipt) {
+      return {
+        phase: "unknown",
+        error: "legacy_delivery_unverified",
+        task,
+        receipt: previous.receipt,
+        skipped: true,
+      };
+    }
     const confirmed =
       previous?.phase === "sent" &&
       previous?.receipt?.messageReadback === true;
