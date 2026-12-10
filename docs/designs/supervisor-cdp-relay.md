@@ -40,15 +40,17 @@ globalThis.__codexPlusSupervisorRelay.deliver({
 
 ## 页面动作
 
-1. 记录当前 composer 线程、所有侧栏 section 的展开状态和 sidebar scroll。
-2. 若目标行在折叠 section 中，使用原生 section toggle 展开；记录变化以便恢复。
-3. 只按精确 thread ID 点击原生侧栏行按钮。
-4. 只接受真实尺寸大于零的 `data-codex-composer-root`，忽略切换动画中残留的 0×0 旧 composer；等待该 thread 的唯一可见 `data-above-composer-conversation-id` 和 `[data-codex-composer]` 就绪。
-5. 用 composer 的可编辑文本、非空段落和附件节点判断真实草稿。只要存在草稿就失败关闭，不覆盖。
-6. 通过同一 composer 的现有编辑器控制器写入稳定 marker；没有控制器时只用当前空 composer 的原生插入回退。等待文本在浏览器换行归一化后与注入内容一致。
-7. 优先在同一 composer root 内寻找唯一、可见、可用的原生 `Send` 或 `发送` 按钮并点击一次。宿主没有可见发送按钮、但同一 composer 暴露原生 `onSubmit` 且 `submitReady` 不为 false 时，调用该 `onSubmit`；不点击 0×0 隐藏按钮。
-8. 在 `[data-user-message-bubble]` 读回同一 marker。
-9. 切回原线程，核对原草稿仍在；恢复原 section 状态和 scroll。
+1. 记录当前 composer 线程、所有侧栏 section 的展开状态、sidebar 内外层 scroll，以及原 composer root 内附件节点的稳定身份（不是只看 textbox 内部）。
+2. 身份、composer 和 marker 读回只接受唯一、可见且包含 composer 的 `[data-app-shell-focus-area="main"]`；没有可信主区或主区不唯一时失败关闭，右栏会话、composer 和 bubble 不参与判断。
+3. 若目标行在折叠 section 中，使用原生 section toggle 展开；记录变化以便恢复。
+4. 只按精确 thread ID 点击原生侧栏行按钮。
+5. 只接受真实尺寸大于零的 `data-codex-composer-root`，忽略切换动画中残留的 0×0 旧 composer；等待该 thread 的唯一可见 `data-above-composer-conversation-id` 和 `[data-codex-composer]` 就绪。
+6. 用 composer root 内的可编辑文本、非空段落和附件节点判断真实草稿。附件在 textbox 之外、但仍位于 composer root 时同样算草稿。只要存在草稿就失败关闭，不覆盖。
+7. 通过同一 composer 的现有编辑器控制器写入稳定 marker；没有控制器时只用当前空 composer 的原生插入回退。等待文本在浏览器换行归一化后与注入内容一致。
+8. 发送前重新取得目标 composer，核对 editor/root 仍连接、仍属于本轮注入，并且页面 thread ID 与文本未变化。React 重挂载或旧 editor 失联时返回 `target_composer_replaced`，不对旧 fiber 调 `onSubmit`。
+9. 优先在同一 composer root 内寻找唯一、可见、可用的原生 `Send` 或 `发送` 按钮并点击一次。宿主没有可见发送按钮、但同一 composer 暴露原生 `onSubmit` 且 `submitReady` 不为 false 时，调用该 `onSubmit`；不点击 0×0 隐藏按钮。
+10. 在主区内统计所有 `[data-user-message-bubble]` 对本次 marker 的精确包含次数。只有恰好一处匹配才返回 `delivered`；0 处是 `unknown(message_readback_unconfirmed)`，多于一处是 `unknown(marker_duplicate)`。
+11. 切回原线程，核对原草稿文本和 composer root 内附件身份仍在；恢复原 section 状态和 sidebar 内外层 scroll。任一恢复失败都返回 `unknown`，不能只因文本一致就算恢复成功。
 
 marker：
 
@@ -65,8 +67,9 @@ ledger key 为 `codex-plus.supervisor-relay.v1.ledger.<digest>`。在注入前�
 - 相同 key、相同 payload：返回已存结果，不重复导航或注入。
 - 相同 key、不同 payload：`blocked(idempotency_conflict)`。
 - 上一页留下 `sending`：下次读取返回 `unknown(interrupted_delivery)`，不重发。
-- 已读到正文 marker：`delivered`。
+- 主区内已读到唯一正文 marker：`delivered` 并补写 ledger；同一 marker 出现多处时不补 ledger，返回 `blocked(marker_duplicate)`。
 - 点击原生发送后没有 marker：`unknown(message_readback_unconfirmed)`，同 key 不再重发。
+- 点击原生发送后 marker 出现多处：`unknown(marker_duplicate)`，同 key 不再重发。
 - 发送或 marker 成功但原现场恢复失败：`unknown`，receipt 保留 `messageReadback=true`。
 - composer 有草稿、身份不符、DOM 不唯一、bridge 不可用或 section 恢复失败：失败关闭。
 
@@ -82,9 +85,12 @@ ledger key 为 `codex-plus.supervisor-relay.v1.ledger.<digest>`。在注入前�
 
 `Tests/supervisor-relay.test.mjs` 覆盖：
 
-- 正常投递、marker 读回和原任务／草稿／侧栏恢复；
+- 正常投递、唯一 marker 读回和原任务／草稿／附件／侧栏／scroll 恢复；
 - 精确 cwd、repository、registry 和线程准入；
-- 目标 composer 草稿保护；
+- 目标 composer 草稿保护，包含 textbox 外但 composer root 内的附件；
+- 主区与右栏隔离，缺失或歧义主区失败关闭；
+- composer 重挂载竞态不会向旧 editor 提交；
+- 已有 marker 的恢复、重复 marker 拒绝，以及发送后重复 marker 保持 `unknown`；
 - 同 key 去重与 payload 冲突；
 - 页面重载后的 delivered replay 和 interrupted `unknown`；
 - bridge 不可用、发送后读回失败、原现场恢复失败；

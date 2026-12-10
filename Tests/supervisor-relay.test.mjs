@@ -224,6 +224,7 @@ function fixtureHTML({
       .sidebar-pad { height: 180px; }
       [data-app-action-sidebar-thread-row] { min-height: 28px; }
       [data-codex-composer-root] { width: 700px; padding: 16px; }
+      [data-app-shell-focus-area="main"] { display: block; width: 760px; }
       [data-codex-composer] {
         min-height: 60px;
         white-space: pre-wrap;
@@ -261,25 +262,30 @@ function fixtureHTML({
       <div class="sidebar-pad"></div>
       <div class="sidebar-pad"></div>
     </aside>
-    <main id="messages"></main>
-    <div data-codex-composer-root data-composer-placement="thread">
-      <div data-above-composer-portal
-        data-above-composer-conversation-id="${ORIGINAL_ID}"></div>
-      <div data-composer-layout>
-        <div contenteditable="true" role="textbox"
-          data-codex-composer>${originalDraft}</div>
-        <button type="button" aria-label="Send" data-composer-send>Send</button>
-      </div>
-    </div>
-    ${staleComposerID ? `
-      <div data-codex-composer-root
-        style="position:absolute;width:0;height:0;padding:0;overflow:hidden">
+    <section data-app-shell-focus-area="main" id="main-focus">
+      <div id="messages"></div>
+      <div data-codex-composer-root data-composer-placement="thread">
         <div data-above-composer-portal
-          data-above-composer-conversation-id="${staleComposerID}"></div>
-        <div contenteditable="true" role="textbox"
-          data-codex-composer></div>
+          data-above-composer-conversation-id="${ORIGINAL_ID}"></div>
+        <div data-composer-layout>
+          <div contenteditable="true" role="textbox"
+            data-codex-composer>${originalDraft}</div>
+          <button type="button" aria-label="Send" data-composer-send>Send</button>
+        </div>
       </div>
-    ` : ''}
+      ${staleComposerID ? `
+        <div data-codex-composer-root
+          style="position:absolute;width:0;height:0;padding:0;overflow:hidden">
+          <div data-above-composer-portal
+            data-above-composer-conversation-id="${staleComposerID}"></div>
+          <div contenteditable="true" role="textbox"
+            data-codex-composer></div>
+        </div>
+      ` : ''}
+    </section>
+    <aside data-app-shell-focus-area="right-panel" id="right-panel">
+      <div id="right-messages"></div>
+    </aside>
   `;
 }
 
@@ -296,6 +302,11 @@ async function installFixture(cdp, {
   failRestore = false,
   failRelayLedgerWrite = false,
   useComposerBridge = false,
+  remountAfterInject = false,
+  originalAttachmentID = '',
+  targetAttachmentID = '',
+  loseOriginalAttachmentsOnReturn = false,
+  duplicateReadbackOnSend = false,
   bridgeAvailable = true,
 } = {}) {
   await cdp.evaluate(`(() => {
@@ -312,25 +323,76 @@ async function installFixture(cdp, {
     globalThis.__relayTest = {
       requests: [],
       sendClicks: 0,
+      remounted: false,
       drafts: {
         [${JSON.stringify(ORIGINAL_ID)}]: ${JSON.stringify(originalDraft)},
         [${JSON.stringify(TARGET_ID)}]: ${JSON.stringify(targetDraft)},
       },
       currentThreadID: ${JSON.stringify(ORIGINAL_ID)},
+      attachments: {
+        [${JSON.stringify(ORIGINAL_ID)}]: ${JSON.stringify(
+          originalAttachmentID ? [originalAttachmentID] : []
+        )},
+        [${JSON.stringify(TARGET_ID)}]: ${JSON.stringify(
+          targetAttachmentID ? [targetAttachmentID] : []
+        )},
+      },
       config: ${JSON.stringify({
         projects,
         thread,
         suppressReadback,
         suppressSendButton,
         failRestore,
+        remountAfterInject,
+        loseOriginalAttachmentsOnReturn,
+        duplicateReadbackOnSend,
       })},
     };
     const state = globalThis.__relayTest;
-    const editor = document.querySelector('[data-codex-composer]');
-    const send = document.querySelector('[data-composer-send]');
+    const mainArea = () => document.querySelector(
+      '[data-app-shell-focus-area="main"]'
+    );
+    const activeRoot = () => [...mainArea().querySelectorAll(
+      '[data-above-composer-conversation-id]'
+    )].map(marker => marker.closest('[data-codex-composer-root]'))
+      .find(root => {
+        const rect = root?.getBoundingClientRect();
+        return rect && rect.width > 0 && rect.height > 0;
+      }) ?? null;
+    const activeEditor = () => activeRoot()?.querySelector(
+      '[data-codex-composer][role="textbox"]'
+    ) ?? null;
+    const activeSend = () => activeRoot()?.querySelector(
+      '[data-composer-send]'
+    ) ?? null;
+    let editor = activeEditor();
+    let send = activeSend();
+    const renderDraft = (targetEditor, id) => {
+      const root = targetEditor.closest('[data-codex-composer-root]');
+      targetEditor.textContent = state.drafts[id] ?? '';
+      let attachments = root.querySelector(
+        '[data-attachment-container]'
+      );
+      if (!attachments) {
+        attachments = document.createElement('span');
+        attachments.setAttribute('data-attachment-container', 'true');
+        root.append(attachments);
+      }
+      attachments.textContent = '';
+      for (const attachmentID of state.attachments[id] ?? []) {
+        const attachment = document.createElement('span');
+        attachment.setAttribute('data-file-attachment', 'true');
+        attachment.setAttribute('data-testid', attachmentID);
+        attachments.append(attachment);
+      }
+    };
+    renderDraft(editor, state.currentThreadID);
     const updateSend = () => {
-      const hasText = editor.innerText.trim().length > 0;
-      send.hidden = !hasText ||
+      const currentEditor = activeEditor();
+      const currentSend = activeSend();
+      if (!currentEditor || !currentSend) return;
+      const hasText = currentEditor.innerText.trim().length > 0;
+      currentSend.hidden = !hasText ||
         state.config.suppressSendButton;
     };
     if (${JSON.stringify(failRelayLedgerWrite)}) {
@@ -364,8 +426,16 @@ async function installFixture(cdp, {
         if (selected) row.setAttribute('aria-current', 'page');
         else row.removeAttribute('aria-current');
       }
-      document.querySelector('[data-above-composer-portal]')
-        .setAttribute('data-above-composer-conversation-id', id);
+      const marker = [...mainArea().querySelectorAll(
+        '[data-above-composer-conversation-id]'
+      )].map(candidate => ({
+        candidate,
+        root: candidate.closest('[data-codex-composer-root]'),
+      })).find(item => {
+        const rect = item.root?.getBoundingClientRect();
+        return rect && rect.width > 0 && rect.height > 0;
+      })?.candidate;
+      marker?.setAttribute('data-above-composer-conversation-id', id);
       document.title = id === ${JSON.stringify(TARGET_ID)}
         ? '主管｜codex-plus'
         : '主管｜smart-shadow';
@@ -381,9 +451,23 @@ async function installFixture(cdp, {
         if (state.config.failRestore && id === ${JSON.stringify(ORIGINAL_ID)}) {
           return;
         }
-        state.drafts[state.currentThreadID] = editor.innerText;
+        const currentEditor = activeEditor();
+        const currentRoot = currentEditor?.closest(
+          '[data-codex-composer-root]'
+        );
+        state.drafts[state.currentThreadID] = currentEditor?.innerText ?? '';
+        state.attachments[state.currentThreadID] = [...currentRoot
+          ?.querySelectorAll('[data-file-attachment]') ?? []].map(node =>
+            node.getAttribute('data-testid')
+          );
+        if (
+          state.config.loseOriginalAttachmentsOnReturn &&
+          id === ${JSON.stringify(ORIGINAL_ID)}
+        ) {
+          state.attachments[${JSON.stringify(ORIGINAL_ID)}] = [];
+        }
         state.currentThreadID = id;
-        editor.textContent = state.drafts[id] ?? '';
+        renderDraft(currentEditor, id);
         updateSelection(id);
         updateSend();
         document.querySelector('.app-shell-left-panel').scrollTop = 64;
@@ -413,16 +497,20 @@ async function installFixture(cdp, {
       signal: controller.signal,
     });
     send.addEventListener('click', () => {
+      const currentEditor = activeEditor();
       state.sendClicks += 1;
-      const text = editor.innerText;
+      const text = currentEditor.innerText;
       if (!state.config.suppressReadback) {
-        const bubble = document.createElement('div');
-        bubble.setAttribute('data-user-message-bubble', 'true');
-        bubble.textContent = text;
-        document.querySelector('#messages').append(bubble);
+        const copies = state.config.duplicateReadbackOnSend ? 2 : 1;
+        for (let index = 0; index < copies; index += 1) {
+          const bubble = document.createElement('div');
+          bubble.setAttribute('data-user-message-bubble', 'true');
+          bubble.textContent = text;
+          document.querySelector('#messages').append(bubble);
+        }
       }
       state.drafts[state.currentThreadID] = '';
-      editor.textContent = '';
+      renderDraft(currentEditor, state.currentThreadID);
       updateSend();
     }, {signal: controller.signal});
     if (${JSON.stringify(useComposerBridge)}) {
@@ -445,6 +533,20 @@ async function installFixture(cdp, {
         setText(text) {
           editor.textContent = text;
           updateSend();
+          if (state.config.remountAfterInject && !state.remounted) {
+            state.remounted = true;
+            const oldRoot = activeRoot();
+            const clone = oldRoot.cloneNode(true);
+            const cloneEditor = clone.querySelector(
+              '[data-codex-composer][role="textbox"]'
+            );
+            cloneEditor.textContent = text;
+            const cloneSend = clone.querySelector('[data-composer-send]');
+            cloneSend.hidden = false;
+            oldRoot.style.cssText =
+              'position:absolute;width:0;height:0;padding:0;overflow:hidden';
+            oldRoot.after(clone);
+          }
         },
         getText() {
           return editor.innerText;
@@ -532,42 +634,113 @@ async function deliver(cdp, value = payload()) {
   )`);
 }
 
+async function relayDigests(cdp, value = payload()) {
+  return cdp.evaluate(`(async () => {
+    const value = ${JSON.stringify(value)};
+    const enc = new TextEncoder();
+    const hash = async text => [...new Uint8Array(
+      await crypto.subtle.digest('SHA-256', enc.encode(text))
+    )].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    const digest = await hash([
+      'codex-plus.supervisor-relay/v1',
+      value.targetThreadID,
+      value.expectedRepository,
+      value.idempotencyKey,
+    ].join('\\n'));
+    const payloadHash = await hash(JSON.stringify({
+      targetThreadID: value.targetThreadID,
+      expectedCWD: value.expectedCWD,
+      expectedRepository: value.expectedRepository,
+      idempotencyKey: value.idempotencyKey,
+      title: value.title,
+      message: value.message,
+      issueURL: value.issueURL,
+    }));
+    return {
+      digest,
+      payloadHash,
+      marker: '[[codex-plus-supervisor-relay/v1:' + digest + ']]',
+    };
+  })()`);
+}
+
+async function seedLedger(cdp, value, status, {
+  digest,
+  payloadHash,
+  receipt = null,
+  error = '',
+} = {}) {
+  const computed = digest
+    ? {digest, payloadHash}
+    : await relayDigests(cdp, value);
+  await cdp.evaluate(`(() => {
+    const value = ${JSON.stringify(value)};
+    localStorage.setItem(
+      'codex-plus.supervisor-relay.v1.ledger.' +
+        ${JSON.stringify(computed.digest)},
+      JSON.stringify({
+        schema: 'codex-plus.supervisor-relay/v1',
+        digest: ${JSON.stringify(computed.digest)},
+        idempotencyKey: value.idempotencyKey,
+        targetThreadID: value.targetThreadID,
+        payloadHash: ${JSON.stringify(computed.payloadHash)},
+        status: ${JSON.stringify(status)},
+        error: ${JSON.stringify(error)},
+        receipt: ${JSON.stringify(receipt)},
+      })
+    );
+  })()`);
+  return computed;
+}
+
 async function fixtureState(cdp) {
-  return cdp.evaluate(`(() => ({
-    currentThreadID: [...document.querySelectorAll(
+  return cdp.evaluate(`(() => {
+    const main = document.querySelector(
+      '[data-app-shell-focus-area="main"]'
+    );
+    const marker = [...main.querySelectorAll(
       '[data-above-composer-conversation-id]'
-    )].find(marker => {
-      const root = marker.closest('[data-codex-composer-root]');
+    )].find(candidate => {
+      const root = candidate.closest('[data-codex-composer-root]');
       const rect = root?.getBoundingClientRect();
       return rect && rect.width > 0 && rect.height > 0;
-    })?.getAttribute('data-above-composer-conversation-id'),
-    editorText: [...document.querySelectorAll(
-      '[data-codex-composer]'
-    )].find(editor => {
-      const rect = editor.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0;
-    })?.innerText ?? '',
-    bubbles: [...document.querySelectorAll(
-      '[data-user-message-bubble]'
-    )].map(node => node.innerText),
-    sendClicks: globalThis.__relayTest.sendClicks,
-    requests: globalThis.__relayTest.requests,
-    originalDraft: globalThis.__relayTest.drafts[${JSON.stringify(ORIGINAL_ID)}],
-    targetDraft: globalThis.__relayTest.drafts[${JSON.stringify(TARGET_ID)}],
-    sectionStates: [...document.querySelectorAll(
-      '[data-app-action-sidebar-section]'
-    )].map(section => ({
-      heading: section.getAttribute(
-        'data-app-action-sidebar-section-heading'
+    });
+    const root = marker?.closest('[data-codex-composer-root]');
+    const editor = root
+      ?.querySelector('[data-codex-composer][role="textbox"]');
+    return {
+      currentThreadID: marker?.getAttribute(
+        'data-above-composer-conversation-id'
       ),
-      collapsed: section.getAttribute(
-        'data-app-action-sidebar-section-collapsed'
-      ),
-    })),
-    sidebarScrollTop: document.querySelector(
-      '.app-shell-left-panel'
-    ).scrollTop,
-  }))()`);
+      editorText: editor?.innerText ?? '',
+      attachments: [...root?.querySelectorAll(
+        '[data-file-attachment]'
+      ) ?? []].map(node => node.getAttribute('data-testid')),
+      bubbles: [...main.querySelectorAll(
+        '[data-user-message-bubble]'
+      )].map(node => node.innerText),
+      rightPanelText: document.querySelector(
+        '[data-app-shell-focus-area="right-panel"]'
+      )?.innerText ?? '',
+      sendClicks: globalThis.__relayTest.sendClicks,
+      requests: globalThis.__relayTest.requests,
+      originalDraft: globalThis.__relayTest.drafts[${JSON.stringify(ORIGINAL_ID)}],
+      targetDraft: globalThis.__relayTest.drafts[${JSON.stringify(TARGET_ID)}],
+      sectionStates: [...document.querySelectorAll(
+        '[data-app-action-sidebar-section]'
+      )].map(section => ({
+        heading: section.getAttribute(
+          'data-app-action-sidebar-section-heading'
+        ),
+        collapsed: section.getAttribute(
+          'data-app-action-sidebar-section-collapsed'
+        ),
+      })),
+      sidebarScrollTop: document.querySelector(
+        '.app-shell-left-panel'
+      ).scrollTop,
+    };
+  })()`);
 }
 
 test('relay source has no process, worker or retired transport path', () => {
@@ -593,17 +766,23 @@ test('delivers once through the native UI and restores the selected task', async
   await installFixture(cdp, {
     targetCollapsed: true,
     staleComposerID: '01a23a76-0000-4000-8000-000000000000',
+    originalAttachmentID: 'attachment-original-1',
   });
+  const before = await fixtureState(cdp);
   const result = await deliver(cdp);
   assert.equal(result.status, 'delivered', JSON.stringify(result));
   assert.equal(result.receipt.kind, 'managed-page-cdp-ui');
   assert.equal(result.receipt.messageReadback, true);
   assert.equal(result.restore.ok, true);
+  assert.equal(result.restore.attachmentsRestored, true);
+  assert.equal(result.restore.scrollRestored, true);
 
   const state = await fixtureState(cdp);
   assert.equal(state.currentThreadID, ORIGINAL_ID);
   assert.equal(state.editorText, '保留这段未发送内容');
   assert.equal(state.sendClicks, 1);
+  assert.deepEqual(state.attachments, ['attachment-original-1']);
+  assert.equal(state.sidebarScrollTop, before.sidebarScrollTop);
   assert.equal(state.bubbles.length, 1);
   assert.match(state.bubbles[0], /Codex Plus #95 验收/u);
   assert.match(state.bubbles[0], new RegExp(result.marker.replace(
@@ -638,6 +817,93 @@ test('target draft blocks injection and preserves both drafts', async t => {
   assert.equal(state.targetDraft, '目标主管已有真实草稿');
 });
 
+test('an attachment outside the textbox still blocks the target draft', async t => {
+  const cdp = await launchPage(t);
+  await installFixture(cdp, {
+    targetAttachmentID: 'attachment-target-1',
+  });
+  const result = await deliver(cdp, payload({
+    idempotencyKey: 'cp-relay-test:target-root-attachment',
+  }));
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.error, 'target_composer_draft');
+  const state = await fixtureState(cdp);
+  assert.equal(state.sendClicks, 0);
+  assert.deepEqual(state.bubbles, []);
+});
+
+test('a right-panel conversation and marker cannot stand in for main', async t => {
+  const cdp = await launchPage(t);
+  const value = payload({
+    idempotencyKey: 'cp-relay-test:right-panel-noise',
+  });
+  await installFixture(cdp);
+  const {marker} = await relayDigests(cdp, value);
+  const before = await cdp.evaluate(`(() => {
+    const right = document.querySelector(
+      '[data-app-shell-focus-area="right-panel"]'
+    );
+    right.innerHTML = \`
+      <div data-codex-composer-root>
+        <div data-above-composer-conversation-id="right-thread"></div>
+        <div contenteditable="true" role="textbox"
+          data-codex-composer>右栏会话草稿</div>
+      </div>
+      <div id="right-messages"></div>
+    \`;
+    const bubble = document.createElement('div');
+    bubble.setAttribute('data-user-message-bubble', 'true');
+    bubble.textContent = ${JSON.stringify(marker)};
+    right.querySelector('#right-messages').append(bubble);
+    return right.innerText;
+  })()`);
+  const result = await deliver(cdp, value);
+  assert.equal(result.status, 'delivered', JSON.stringify(result));
+  const state = await fixtureState(cdp);
+  assert.equal(state.sendClicks, 1);
+  assert.equal(state.bubbles.length, 1);
+  assert.match(state.bubbles[0], /codex-plus-supervisor-relay/u);
+  assert.equal(state.rightPanelText, before);
+  assert.match(state.rightPanelText, /右栏会话草稿/u);
+});
+
+test('an unavailable main focus area fails closed', async t => {
+  const cdp = await launchPage(t);
+  await installFixture(cdp);
+  await cdp.evaluate(`(() => {
+    document.querySelector(
+      '[data-app-shell-focus-area="main"]'
+    ).setAttribute('data-app-shell-focus-area', 'not-main');
+  })()`);
+  const result = await deliver(cdp, payload({
+    idempotencyKey: 'cp-relay-test:main-missing',
+  }));
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.error, 'main_focus_area_unavailable');
+  assert.equal(
+    await cdp.evaluate('globalThis.__relayTest.sendClicks'),
+    0,
+  );
+});
+
+test('losing the original attachment blocks a successful restore', async t => {
+  const cdp = await launchPage(t);
+  await installFixture(cdp, {
+    originalAttachmentID: 'attachment-original-1',
+    loseOriginalAttachmentsOnReturn: true,
+  });
+  const result = await deliver(cdp, payload({
+    idempotencyKey: 'cp-relay-test:attachment-loss',
+  }));
+  assert.equal(result.status, 'unknown');
+  assert.equal(result.error, 'original_attachments_restore_failed');
+  assert.equal(result.receipt.messageReadback, true);
+  assert.equal(result.restore.attachmentsRestored, false);
+  const state = await fixtureState(cdp);
+  assert.equal(state.sendClicks, 1);
+  assert.deepEqual(state.attachments, []);
+});
+
 test('the native composer submit path works when no visible Send button exists', async t => {
   const cdp = await launchPage(t);
   await installFixture(cdp, {
@@ -654,6 +920,31 @@ test('the native composer submit path works when no visible Send button exists',
   assert.equal(state.currentThreadID, ORIGINAL_ID);
   assert.equal(state.editorText, '保留这段未发送内容');
   assert.equal(state.bubbles.length, 1);
+});
+
+test('a replaced target composer is never submitted through the old editor', async t => {
+  const cdp = await launchPage(t);
+  await installFixture(cdp, {
+    useComposerBridge: true,
+    remountAfterInject: true,
+  });
+  const result = await deliver(cdp, payload({
+    idempotencyKey: 'cp-relay-test:composer-replaced',
+  }));
+  assert.equal(result.status, 'unknown');
+  assert.equal(result.error, 'target_composer_replaced');
+  assert.equal(result.receipt.messageReadback, false);
+  const state = await fixtureState(cdp);
+  assert.equal(state.sendClicks, 0);
+  assert.equal(state.currentThreadID, ORIGINAL_ID);
+  assert.equal(state.editorText, '保留这段未发送内容');
+  const targetDrafts = await cdp.evaluate(`(() => [
+    ...document.querySelectorAll(
+      '[data-above-composer-conversation-id="${TARGET_ID}"]'
+    )
+  ].map(marker => marker.closest('[data-codex-composer-root]')
+    ?.querySelector('[data-codex-composer]')?.innerText ?? ''))()`);
+  assert.ok(targetDrafts.every(text => text.trim() === ''));
 });
 
 test('exact cwd, repository and registry identity are required', async t => {
@@ -728,40 +1019,48 @@ test('an interrupted sending ledger becomes unknown without reinjection', async 
   await installFixture(cdp, {
     bridgeAvailable: false,
   });
-  await cdp.evaluate(`(async () => {
-    const value = ${JSON.stringify(value)};
-    const enc = new TextEncoder();
-    const hash = async text => [...new Uint8Array(
-      await crypto.subtle.digest('SHA-256', enc.encode(text))
-    )].map(byte => byte.toString(16).padStart(2, '0')).join('');
-    const digest = await hash([
-      'codex-plus.supervisor-relay/v1',
-      value.targetThreadID,
-      value.expectedRepository,
-      value.idempotencyKey,
-    ].join('\\n'));
-    const payloadHash = await hash(JSON.stringify({
-      targetThreadID: value.targetThreadID,
-      expectedCWD: value.expectedCWD,
-      expectedRepository: value.expectedRepository,
-      idempotencyKey: value.idempotencyKey,
-      title: value.title,
-      message: value.message,
-      issueURL: value.issueURL,
-    }));
-    localStorage.setItem(
-      'codex-plus.supervisor-relay.v1.ledger.' + digest,
-      JSON.stringify({
-        schema: 'codex-plus.supervisor-relay/v1',
-        digest,
-        idempotencyKey: value.idempotencyKey,
-        targetThreadID: value.targetThreadID,
-        payloadHash,
-        status: 'sending',
-        error: '',
-        receipt: null,
-      })
-    );
+  await seedLedger(cdp, value, 'sending');
+  const result = await deliver(cdp, value);
+  assert.equal(result.status, 'unknown');
+  assert.equal(result.error, 'interrupted_delivery');
+  assert.equal(result.replayed, true);
+  const state = await fixtureState(cdp);
+  assert.equal(state.sendClicks, 0);
+  assert.deepEqual(state.requests, []);
+});
+
+test('a sending ledger written before the lock becomes unknown without TDZ', async t => {
+  const cdp = await launchPage(t);
+  const value = payload({
+    idempotencyKey: 'cp-relay-test:sending-before-lock',
+  });
+  const digests = await relayDigests(cdp, value);
+  await installFixture(cdp);
+  await cdp.evaluate(`(() => {
+    const original = navigator.locks.request.bind(navigator.locks);
+    Object.defineProperty(navigator.locks, 'request', {
+      configurable: true,
+      value(...args) {
+        if (!globalThis.__seededBeforeLock) {
+          globalThis.__seededBeforeLock = true;
+          localStorage.setItem(
+            'codex-plus.supervisor-relay.v1.ledger.' +
+              ${JSON.stringify(digests.digest)},
+            JSON.stringify({
+              schema: 'codex-plus.supervisor-relay/v1',
+              digest: ${JSON.stringify(digests.digest)},
+              idempotencyKey: ${JSON.stringify(value.idempotencyKey)},
+              targetThreadID: ${JSON.stringify(value.targetThreadID)},
+              payloadHash: ${JSON.stringify(digests.payloadHash)},
+              status: 'sending',
+              error: '',
+              receipt: null,
+            })
+          );
+        }
+        return original(...args);
+      },
+    });
   })()`);
   const result = await deliver(cdp, value);
   assert.equal(result.status, 'unknown');
@@ -770,6 +1069,78 @@ test('an interrupted sending ledger becomes unknown without reinjection', async 
   const state = await fixtureState(cdp);
   assert.equal(state.sendClicks, 0);
   assert.deepEqual(state.requests, []);
+});
+
+test('an existing page marker restores delivered and persists its ledger', async t => {
+  const cdp = await launchPage(t);
+  const value = payload({
+    idempotencyKey: 'cp-relay-test:marker-recovery',
+  });
+  await installFixture(cdp);
+  const {digest, marker} = await relayDigests(cdp, value);
+  await cdp.evaluate(`(() => {
+    const bubble = document.createElement('div');
+    bubble.setAttribute('data-user-message-bubble', 'true');
+    bubble.textContent = ${JSON.stringify(marker)};
+    document.querySelector('#messages').append(bubble);
+  })()`);
+  const result = await deliver(cdp, value);
+  assert.equal(result.status, 'delivered', JSON.stringify(result));
+  assert.equal(result.receipt.recoveredFromMessage, true);
+  assert.equal(result.restore.ok, true);
+  const entry = await cdp.evaluate(`JSON.parse(localStorage.getItem(
+    'codex-plus.supervisor-relay.v1.ledger.' +
+      ${JSON.stringify(digest)}
+  ))`);
+  assert.equal(entry.status, 'delivered');
+  const replay = await deliver(cdp, value);
+  assert.equal(replay.status, 'delivered');
+  assert.equal(replay.replayed, true);
+  assert.equal((await fixtureState(cdp)).sendClicks, 0);
+});
+
+test('duplicate page markers never recover as delivered', async t => {
+  const cdp = await launchPage(t);
+  const value = payload({
+    idempotencyKey: 'cp-relay-test:marker-duplicate-recovery',
+  });
+  await installFixture(cdp);
+  const {marker} = await relayDigests(cdp, value);
+  await cdp.evaluate(`(() => {
+    for (let index = 0; index < 2; index += 1) {
+      const bubble = document.createElement('div');
+      bubble.setAttribute('data-user-message-bubble', 'true');
+      bubble.textContent = ${JSON.stringify(marker)};
+      document.querySelector('#messages').append(bubble);
+    }
+  })()`);
+  const result = await deliver(cdp, value);
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.error, 'marker_duplicate');
+  assert.equal(result.detail.markerMatches, 2);
+  const state = await fixtureState(cdp);
+  assert.equal(state.sendClicks, 0);
+  assert.equal(state.bubbles.length, 2);
+});
+
+test('a duplicate marker after send stays unknown without reinjection', async t => {
+  const cdp = await launchPage(t);
+  await installFixture(cdp, {
+    duplicateReadbackOnSend: true,
+  });
+  const value = payload({
+    idempotencyKey: 'cp-relay-test:marker-duplicate-send',
+  });
+  const first = await deliver(cdp, value);
+  assert.equal(first.status, 'unknown', JSON.stringify(first));
+  assert.equal(first.error, 'marker_duplicate');
+  assert.equal(first.detail.markerMatches, 2);
+  const second = await deliver(cdp, value);
+  assert.equal(second.status, 'unknown');
+  assert.equal(second.replayed, true);
+  const state = await fixtureState(cdp);
+  assert.equal(state.sendClicks, 1);
+  assert.equal(state.bubbles.length, 2);
 });
 
 test('missing CDP bridge fails before navigation and injection', async t => {

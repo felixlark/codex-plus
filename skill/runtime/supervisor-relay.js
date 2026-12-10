@@ -334,6 +334,22 @@
       rect.height > 0;
   }
 
+  function mainFocusArea() {
+    const areas = [...document.querySelectorAll(
+      '[data-app-shell-focus-area="main"]'
+    )].filter(area =>
+      visible(area) &&
+      area.querySelector("[data-above-composer-conversation-id]")
+    );
+    if (areas.length === 0) {
+      return {area: null, error: "main_focus_area_unavailable"};
+    }
+    if (areas.length !== 1) {
+      return {area: null, error: "main_focus_area_ambiguous"};
+    }
+    return {area: areas[0], error: ""};
+  }
+
   function threadRows(threadID) {
     return [...document.querySelectorAll(
       "[data-app-action-sidebar-thread-row]"
@@ -432,7 +448,9 @@
   }
 
   function currentConversationID() {
-    const ids = [...new Set([...document.querySelectorAll(
+    const main = mainFocusArea();
+    if (main.error) return {threadID: "", error: main.error};
+    const ids = [...new Set([...main.area.querySelectorAll(
       "[data-above-composer-conversation-id]"
     )]
       .filter(marker => visible(
@@ -451,7 +469,9 @@
   }
 
   function composerRoot(threadID) {
-    const markers = [...document.querySelectorAll(
+    const main = mainFocusArea();
+    if (main.error) return {root: null, marker: null};
+    const markers = [...main.area.querySelectorAll(
       "[data-above-composer-conversation-id]"
     )].filter(marker =>
       visible(marker.closest("[data-codex-composer-root]")) &&
@@ -537,7 +557,7 @@
     };
   }
 
-  function hasDraft(editor) {
+  function hasDraft(editor, root = editor) {
     const text = editorText(editor);
     const bridge = composerBridge(editor);
     const controllerText = bridge?.controller?.getPlainText?.() ??
@@ -548,7 +568,7 @@
         !paragraph.hasAttribute("data-empty-paragraph") &&
         String(paragraph.innerText ?? paragraph.textContent ?? "").trim()
     );
-    const attachments = editor.querySelectorAll(
+    const attachments = root.querySelectorAll(
       "img:not(.ProseMirror-separator), " +
       "[data-file-attachment], [data-attachment-id]"
     ).length;
@@ -561,6 +581,41 @@
       ),
       text,
     };
+  }
+
+  const ATTACHMENT_SELECTOR =
+    "img:not(.ProseMirror-separator), " +
+    "[data-file-attachment], [data-attachment-id]";
+  const ATTACHMENT_IDENTITY_ATTRIBUTES = new Set([
+    "alt",
+    "aria-label",
+    "data-attachment-id",
+    "data-filename",
+    "data-file-name",
+    "data-file-attachment",
+    "data-kind",
+    "data-mime-type",
+    "data-name",
+    "data-size",
+    "data-test-id",
+    "data-testid",
+    "title",
+  ]);
+
+  function attachmentSnapshot(root) {
+    return [...root.querySelectorAll(ATTACHMENT_SELECTOR)].map(
+      (node, index) => {
+        const attributes = [...node.attributes]
+          .filter(attribute =>
+            ATTACHMENT_IDENTITY_ATTRIBUTES.has(attribute.name)
+          )
+          .sort((left, right) =>
+            left.name.localeCompare(right.name)
+          )
+          .map(attribute => `${attribute.name}=${attribute.value}`);
+        return [node.tagName, String(index), ...attributes].join("|");
+      }
+    );
   }
 
   async function navigateToThread(threadID, sectionName) {
@@ -593,8 +648,15 @@
       .sort((left, right) =>
         right.scrollHeight - left.scrollHeight
       );
-    const target = candidates[0];
-    return target ? {scrollTop: target.scrollTop} : null;
+    return {
+      panelScrollTop: root.scrollTop,
+      inner: candidates[0]
+        ? {
+          index: 0,
+          scrollTop: candidates[0].scrollTop,
+        }
+        : null,
+    };
   }
 
   function restoreSidebarScroll(snapshot) {
@@ -609,20 +671,28 @@
       .sort((left, right) =>
         right.scrollHeight - left.scrollHeight
       );
-    if (!candidates[0]) return false;
-    candidates[0].scrollTop = snapshot.scrollTop;
-    return candidates[0].scrollTop === snapshot.scrollTop;
+    root.scrollTop = snapshot.panelScrollTop;
+    let restored = root.scrollTop === snapshot.panelScrollTop;
+    if (snapshot.inner) {
+      const inner = candidates[snapshot.inner.index];
+      if (!inner) return false;
+      inner.scrollTop = snapshot.inner.scrollTop;
+      restored = restored &&
+        inner.scrollTop === snapshot.inner.scrollTop;
+    }
+    return restored;
   }
 
   async function captureUIState() {
     const current = currentConversationID();
     if (current.error) return {error: current.error};
-    const {editor} = editorFor(current.threadID);
-    if (!editor) return {error: "original_composer_missing"};
+    const {editor, root} = editorFor(current.threadID);
+    if (!editor || !root) return {error: "original_composer_missing"};
     return {
       error: "",
       originalThreadID: current.threadID,
       originalText: editorText(editor),
+      originalAttachments: attachmentSnapshot(root),
       sections: sections().map(section => ({
         heading: sectionHeading(section),
         collapsed: sectionCollapsed(section),
@@ -640,9 +710,12 @@
       );
     }
     let draftRestored = false;
+    let attachmentsRestored = false;
     if (!originalNavigation.error) {
-      const {editor} = editorFor(snapshot.originalThreadID);
-      if (editor) {
+      const {editor, root} = editorFor(snapshot.originalThreadID);
+      if (editor && root) {
+        attachmentsRestored = JSON.stringify(attachmentSnapshot(root)) ===
+          JSON.stringify(snapshot.originalAttachments ?? []);
         let currentText = editorText(editor);
         if (sameEditorText(currentText, snapshot.originalText)) {
           draftRestored = true;
@@ -681,16 +754,21 @@
     const scrollRestored = restoreSidebarScroll(snapshot?.scroll ?? null);
     const ok = !originalNavigation.error &&
       draftRestored &&
-      sectionsRestored;
+      attachmentsRestored &&
+      sectionsRestored &&
+      scrollRestored;
     return {
       ok,
       draftRestored,
+      attachmentsRestored,
       sectionsRestored,
       scrollRestored,
       originalThreadID: snapshot?.originalThreadID ?? "",
       error: originalNavigation.error ||
         (!draftRestored ? "original_draft_restore_failed" :
-          !sectionsRestored ? "sidebar_state_restore_failed" : ""),
+          !attachmentsRestored ? "original_attachments_restore_failed" :
+            !sectionsRestored ? "sidebar_state_restore_failed" :
+              !scrollRestored ? "sidebar_scroll_restore_failed" : ""),
     };
   }
 
@@ -712,12 +790,19 @@
   }
 
   function messageReadback(marker) {
-    return [...document.querySelectorAll(
+    const main = mainFocusArea();
+    if (main.error) {
+      return {state: "unconfirmed", count: 0, error: main.error};
+    }
+    const count = [...main.area.querySelectorAll(
       "[data-user-message-bubble]"
-    )].some(bubble =>
+    )].filter(bubble =>
       String(bubble.innerText ?? bubble.textContent ?? "")
         .includes(marker)
-    );
+    ).length;
+    if (count === 1) return {state: "delivered", count, error: ""};
+    if (count === 0) return {state: "unconfirmed", count, error: ""};
+    return {state: "duplicate", count, error: "marker_duplicate"};
   }
 
   function findSendButton(root) {
@@ -784,7 +869,33 @@
     return normalizedEditorText(editorText(editor)).trim() === "";
   }
 
-  async function submitComposer(editor, root) {
+  function clearInjectedCopies(threadID, expectedEditor, text) {
+    const current = editorFor(threadID).editor;
+    for (const candidate of [expectedEditor, current]) {
+      if (
+        candidate &&
+        sameEditorText(editorText(candidate), text)
+      ) {
+        clearInjectedText(candidate, text);
+      }
+    }
+  }
+
+  function composerIsCurrent(threadID, root, editor) {
+    const current = editorFor(threadID);
+    return Boolean(
+      editor?.isConnected &&
+      root?.isConnected &&
+      current.root === root &&
+      current.editor === editor
+    );
+  }
+
+  async function submitComposer(threadID, expectedRoot, expectedEditor) {
+    if (!composerIsCurrent(threadID, expectedRoot, expectedEditor)) {
+      return {error: "target_composer_replaced", kind: ""};
+    }
+    const {editor, root} = editorFor(threadID);
     const button = findSendButton(root);
     if (button) {
       button.click();
@@ -829,6 +940,8 @@
   }
 
   async function deliverLocked(payload, digest, payloadHash) {
+    let ledgerWritten = false;
+    let messageDelivered = false;
     const currentLedger = readLedger(digest);
     if (currentLedger.error) {
       return makeResult("blocked", payload, digest, {
@@ -867,8 +980,6 @@
       return makeResult("blocked", payload, digest, {error: ui.error});
     }
     const marker = markerFor(digest);
-    let ledgerWritten = false;
-    let messageDelivered = false;
 
     async function attempt() {
       const navigation = await navigateToThread(
@@ -891,13 +1002,20 @@
           error: "target_composer_not_editable",
         });
       }
-      const draft = hasDraft(editor);
+      const draft = hasDraft(editor, root);
       if (draft.draft) {
         return makeResult("blocked", payload, digest, {
           error: "target_composer_draft",
         });
       }
-      if (messageReadback(marker)) {
+      const existing = messageReadback(marker);
+      if (existing.state === "duplicate") {
+        return makeResult("blocked", payload, digest, {
+          error: existing.error,
+          detail: {markerMatches: existing.count},
+        });
+      }
+      if (existing.state === "delivered") {
         const recovered = makeResult("delivered", payload, digest, {
           receipt: {
             kind: "managed-page-cdp-ui",
@@ -907,7 +1025,7 @@
             recoveredFromMessage: true,
           },
         });
-        writeLedger(digest, {
+        ledgerWritten = writeLedger(digest, {
           idempotencyKey: payload.idempotencyKey,
           targetThreadID: payload.targetThreadID,
           payloadHash,
@@ -977,6 +1095,9 @@
         });
       }
       const send = await waitFor(() => {
+        if (!composerIsCurrent(payload.targetThreadID, root, editor)) {
+          return {replaced: true};
+        }
         const button = findSendButton(root);
         if (button) return {button, kind: "button"};
         const bridge = composerBridge(editor);
@@ -997,13 +1118,41 @@
           },
         });
       }
+      if (send.replaced) {
+        clearInjectedCopies(
+          payload.targetThreadID,
+          editor,
+          text
+        );
+        return makeResult("unknown", payload, digest, {
+          error: "target_composer_replaced",
+          receipt: {
+            kind: "managed-page-cdp-ui",
+            targetThreadID: payload.targetThreadID,
+            marker,
+            messageReadback: false,
+          },
+        });
+      }
       if (
+        !composerIsCurrent(payload.targetThreadID, root, editor) ||
         currentConversationID().threadID !== payload.targetThreadID ||
         !sameEditorText(editorText(editor), text)
       ) {
-        clearInjectedText(editor, text);
+        const replaced = !composerIsCurrent(
+          payload.targetThreadID,
+          root,
+          editor
+        );
+        clearInjectedCopies(
+          payload.targetThreadID,
+          editor,
+          text
+        );
         return makeResult("unknown", payload, digest, {
-          error: "page_changed_before_send",
+          error: replaced
+            ? "target_composer_replaced"
+            : "page_changed_before_send",
           receipt: {
             kind: "managed-page-cdp-ui",
             targetThreadID: payload.targetThreadID,
@@ -1013,9 +1162,17 @@
         });
       }
 
-      const submit = await submitComposer(editor, root);
+      const submit = await submitComposer(
+        payload.targetThreadID,
+        root,
+        editor
+      );
       if (submit.error) {
-        clearInjectedText(editor, text);
+        clearInjectedCopies(
+          payload.targetThreadID,
+          editor,
+          text
+        );
         return makeResult("unknown", payload, digest, {
           error: submit.error,
           receipt: {
@@ -1026,8 +1183,12 @@
           },
         });
       }
-      const readback = Boolean(await waitFor(() => messageReadback(marker)));
-      messageDelivered = readback;
+      const readback = await waitFor(() => {
+        const current = messageReadback(marker);
+        return current.state === "delivered" ? current : null;
+      });
+      const finalReadback = readback ?? messageReadback(marker);
+      messageDelivered = finalReadback.state === "delivered";
       return readback
         ? makeResult("delivered", payload, digest, {
           receipt: {
@@ -1039,7 +1200,10 @@
           },
         })
         : makeResult("unknown", payload, digest, {
-          error: "message_readback_unconfirmed",
+          error: finalReadback.state === "duplicate"
+            ? "marker_duplicate"
+            : "message_readback_unconfirmed",
+          detail: {markerMatches: finalReadback.count},
           receipt: {
             kind: "managed-page-cdp-ui",
             targetThreadID: payload.targetThreadID,
@@ -1071,6 +1235,7 @@
       restored = {
         ok: false,
         draftRestored: false,
+        attachmentsRestored: false,
         sectionsRestored: false,
         scrollRestored: false,
         originalThreadID: ui.originalThreadID,

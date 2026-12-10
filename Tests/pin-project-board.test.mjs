@@ -254,6 +254,7 @@ async function installFixture(cdp, {
   threadReadDelayMs = 0,
   suppressReadback = false,
   failDispatchWriteAt = [],
+  failDispatchPhase = '',
   windowId = 'current-window',
   preloadWindows = null,
   resetStorage = true,
@@ -278,6 +279,7 @@ async function installFixture(cdp, {
         threadReadDelayMs,
         suppressReadback,
         failDispatchWriteAt,
+        failDispatchPhase,
       })},
     };
     globalThis.__codexPlusSupervisorRelay = {
@@ -367,6 +369,16 @@ async function installFixture(cdp, {
       if (String(key).startsWith('codex-plus.pin-board.v1.dispatch.')) {
         const next = state.dispatchWrites + 1;
         state.dispatchWrites = next;
+        let phase = '';
+        try {
+          phase = JSON.parse(value).phase ?? '';
+        } catch {}
+        if (
+          state.config.failDispatchPhase &&
+          phase === state.config.failDispatchPhase
+        ) {
+          throw new DOMException('dispatch ledger write failed', 'QuotaExceededError');
+        }
         if (state.config.failDispatchWriteAt.includes(next)) {
           throw new DOMException('dispatch ledger write failed', 'QuotaExceededError');
         }
@@ -1191,7 +1203,7 @@ test('a project Issue from another repository is rejected', async t => {
 
 test('dispatch ledger write failures block, then stay unknown until retry', async t => {
   const cdp = await launchRuntime(t);
-  await installFixture(cdp, {failDispatchWriteAt: [1]});
+  await installFixture(cdp, {failDispatchPhase: 'sending'});
   await waitFor(async () =>
     (await state(cdp)).projects?.[0]?.dispatch?.error ===
       'dispatch-ledger-unavailable',
@@ -1199,7 +1211,8 @@ test('dispatch ledger write failures block, then stay unknown until retry', asyn
   assert.equal(dispatchRequests(await requests(cdp)).length, 0);
 
   await cdp.evaluate(`(() => {
-    globalThis.__pinTest.config.failDispatchWriteAt = [2];
+    globalThis.__pinTest.config.failDispatchPhase = 'sent';
+    globalThis.__pinTest.config.failDispatchWriteAt = [];
     globalThis.__pinTest.dispatchWrites = 0;
   })()`);
   await cdp.evaluate(
@@ -1216,7 +1229,7 @@ test('dispatch ledger write failures block, then stay unknown until retry', asyn
   );
   const key = starts[0].params.clientUserMessageId;
 
-  await cdp.evaluate('globalThis.__pinTest.config.failDispatchWriteAt = []');
+  await cdp.evaluate('globalThis.__pinTest.config.failDispatchPhase = ""');
   await cdp.evaluate(
     'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
   );
