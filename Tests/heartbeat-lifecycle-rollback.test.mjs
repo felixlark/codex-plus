@@ -196,7 +196,7 @@ async function launchPage(t) {
 }
 
 test('rollback removes only the project bootstrap lifecycle', () => {
-  assert.equal(manifest.version, '1.7.2');
+  assert.equal(manifest.version, '1.7.3');
   for (const removed of [
     'skill/runtime/supervisor-bootstrap.js',
     'Tests/supervisor-bootstrap.test.mjs',

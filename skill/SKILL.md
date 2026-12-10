@@ -78,6 +78,8 @@ Pin/Unpin 幂等键按生命周期代次生成。当前转移保存在 `codex-pl
 
 投递统一调用 `globalThis.__codexPlusSupervisorRelay.deliver(payload)`；正式路径不调用 `thread/queue/add`、`thread/resume` 或 `turn/start`。Pin 传 `targetProjectGroupID`，让 relay 再核对准确项目组、主管、仓库和 cwd。只有 marker 与现场恢复都读回才写 `sent`；发送或读回不确定保留 `unknown`，重试复用同一正文。`globalThis.__codexPlusPinProjectBoard.status()` 可读回观察、coverage、generation 和 receipt。
 
+当目标主管行因 Unpin 从侧栏消失时，relay 回退到 Codex 原生 UI Search：只接受唯一按线程 ID 匹配的结果，打开后必须用 composer 的 `data-above-composer-conversation-id` 再次核验准确主管；无结果、多结果或身份不符失败关闭。恢复原任务、标签、草稿、附件、侧栏展开和滚动后，才完成投递回执。
+
 ## 主管 CDP 投递入口
 
 `deliver(payload)` 的最小参数是：

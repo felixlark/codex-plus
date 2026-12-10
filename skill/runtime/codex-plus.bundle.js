@@ -1775,7 +1775,7 @@
 })()
 ;
 (() => {
-  const VERSION = "1.7.2";
+  const VERSION = "1.7.3";
   const old = globalThis.__codexPlusSkill;
   old?.dispose?.();
   try {
@@ -5941,6 +5941,7 @@
   const STORAGE_PREFIX = "codex-plus.supervisor-relay.v1.";
   const LOCK_NAME = "codex-plus.supervisor-relay.delivery.v1";
   const WAIT_TIMEOUT_MS = 8_000;
+  const SEARCH_TIMEOUT_MS = 8_000;
   const POLL_MS = 100;
   const APP_SERVER_TIMEOUT_MS = 8_000;
   const FIXED_REPLY_LINE = "回复时请使用说人话技能，重新格式化。";
@@ -6495,6 +6496,63 @@
     return {root, marker};
   }
 
+  function searchDialog() {
+    const dialogs = [...document.querySelectorAll(
+      '[role="dialog"].unified-search-dialog, [role="dialog"][aria-describedby]'
+    )].filter(dialog =>
+      dialog.querySelector('input[aria-label="Search"], [cmdk-input]')
+    );
+    if (dialogs.length !== 1) return null;
+    return dialogs[0];
+  }
+
+  function searchResultCandidates(dialog, threadID) {
+    const items = [...dialog.querySelectorAll(
+      '[data-search-result-key], [cmdk-item][role="option"]'
+    )].filter(item => {
+      const rect = item.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 &&
+        item.getAttribute("aria-disabled") !== "true";
+    });
+    const exact = items.filter(item =>
+      normalizeThreadID(
+        item.getAttribute("data-search-result-key") ?? ""
+      ) === threadID
+    );
+    if (exact.length) return exact;
+    const dataValues = items.filter(item =>
+      normalizeThreadID(item.getAttribute("data-value") ?? "") === threadID
+    );
+    if (dataValues.length) return dataValues;
+    return [];
+  }
+
+  function setControlledSearchValue(input, value) {
+    const prototype = input instanceof HTMLInputElement
+      ? HTMLInputElement.prototype
+      : Object.getPrototypeOf(input);
+    const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
+    if (typeof setter !== "function") return false;
+    setter.call(input, value);
+    input.dispatchEvent(new Event("input", {bubbles: true}));
+    return input.value === value;
+  }
+
+  function openSearchResult(item) {
+    const button = item.querySelector("button, [role='button']");
+    (button ?? item).click();
+  }
+
+  function closeSearchDialog(dialog) {
+    const input = dialog.querySelector('input[aria-label="Search"], [cmdk-input]');
+    if (input) {
+      input.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+      }));
+    }
+  }
+
   function editorFor(threadID) {
     const {root} = composerRoot(threadID);
     if (!root) return {editor: null, root: null};
@@ -6628,16 +6686,56 @@
     );
   }
 
-  async function navigateToThread(threadID, sectionName) {
+  async function navigateToThread(threadID, sectionName, searchTitle = "") {
     const current = currentConversationID();
     if (!current.error && current.threadID === threadID) {
       return {error: ""};
     }
     const row = await expandSectionsForTarget(threadID, sectionName);
-    if (!row) return {error: "target_sidebar_row_missing"};
-    const button = rowButton(row);
-    if (!button) return {error: "target_sidebar_button_missing"};
-    button.click();
+    if (row) {
+      const button = rowButton(row);
+      if (!button) return {error: "target_sidebar_button_missing"};
+      button.click();
+    } else {
+      const searchButton = [...document.querySelectorAll("button")].find(
+        button => button.getAttribute("aria-label") === "Search" &&
+          visible(button) && button.disabled !== true
+      );
+      if (!searchButton) return {error: "target_sidebar_row_missing"};
+      searchButton.click();
+      const dialog = await waitFor(searchDialog, SEARCH_TIMEOUT_MS);
+      if (!dialog) return {error: "search_dialog_unavailable"};
+      let results = searchResultCandidates(dialog, threadID);
+      if (!results.length) {
+        const input = dialog.querySelector(
+          'input[aria-label="Search"], [cmdk-input]'
+        );
+        if (!input) {
+          closeSearchDialog(dialog);
+          return {error: "search_input_unavailable"};
+        }
+        input.focus({preventScroll: true});
+        if (!setControlledSearchValue(input, searchTitle)) {
+          closeSearchDialog(dialog);
+          return {error: "search_input_unavailable"};
+        }
+        results = await waitFor(
+          () => searchResultCandidates(dialog, threadID).length
+            ? searchResultCandidates(dialog, threadID)
+            : null,
+          SEARCH_TIMEOUT_MS,
+        );
+        if (!results) {
+          closeSearchDialog(dialog);
+          return {error: "search_result_missing"};
+        }
+      }
+      if (results.length !== 1) {
+        closeSearchDialog(dialog);
+        return {error: "search_result_ambiguous"};
+      }
+      openSearchResult(results[0]);
+    }
     const ready = await waitFor(() => {
       const next = currentConversationID();
       if (next.error || next.threadID !== threadID) return false;
@@ -6995,7 +7093,8 @@
     async function attempt() {
       const navigation = await navigateToThread(
         payload.targetThreadID,
-        identity.thread?.section?.name ?? ""
+        identity.thread?.section?.name ?? "",
+        identity.thread?.name ?? ""
       );
       if (navigation.error) {
         return makeResult("blocked", payload, digest, {

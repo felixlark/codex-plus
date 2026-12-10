@@ -209,6 +209,10 @@ function fixtureHTML({
   targetDraft,
   targetCollapsed,
   staleComposerID,
+  targetRowMissing = false,
+  searchResults = [],
+  searchQuery = '',
+  searchFilter = false,
 }) {
   return `
     <style>
@@ -224,6 +228,7 @@ function fixtureHTML({
         border: 1px solid #888;
       }
       [data-user-message-bubble] { white-space: pre-wrap; margin: 8px 0; }
+      .unified-search-dialog { position: fixed; inset: 80px 20px auto; min-height: 120px; background: white; }
     </style>
     <aside class="app-shell-left-panel">
       <section data-app-action-sidebar-section
@@ -248,7 +253,7 @@ function fixtureHTML({
           data-app-action-sidebar-thread-id="local:${TARGET_ID}"
           data-app-action-sidebar-thread-title="主管｜codex-plus"
           data-app-action-sidebar-thread-selected="false"
-          ${targetCollapsed ? 'hidden' : ''}>
+          ${targetCollapsed || targetRowMissing ? 'hidden' : ''}>
           <button data-interactive-row-button>主管｜codex-plus</button>
         </div>
       </section>
@@ -279,6 +284,17 @@ function fixtureHTML({
     <aside data-app-shell-focus-area="right-panel" id="right-panel">
       <div id="right-messages"></div>
     </aside>
+    <button type="button" aria-label="Search" data-search-open>Search</button>
+    <div role="dialog" class="unified-search-dialog" ${searchResults.length ? '' : 'hidden'}>
+      <input aria-label="Search" placeholder="Search ChatGPT" cmdk-input="" value="${searchQuery}">
+      <div data-search-results>
+        ${searchResults.map(result => `
+          <div role="option" cmdk-item="" data-search-result-key="local:${result.threadID}" data-value="command-menu-async-result:chats:local:${result.threadID}">
+            ${result.title}
+          </div>
+        `).join('')}
+      </div>
+    </div>
   `;
 }
 
@@ -307,6 +323,10 @@ async function installFixture(cdp, {
   queuedReadback = false,
   readbackDelayMs = 0,
   bridgeAvailable = true,
+  targetRowMissing = false,
+  searchResults = [],
+  searchQuery = '',
+  searchFilter = false,
 } = {}) {
   await cdp.evaluate(`(() => {
     globalThis.__relayFixtureCleanup?.();
@@ -316,6 +336,10 @@ async function installFixture(cdp, {
       targetDraft,
       targetCollapsed,
       staleComposerID,
+      targetRowMissing,
+      searchResults,
+      searchQuery,
+      searchFilter,
     }))};
     const controller = new AbortController();
     globalThis.__relayFixtureCleanup = () => controller.abort();
@@ -356,6 +380,7 @@ async function installFixture(cdp, {
       })},
     };
     const state = globalThis.__relayTest;
+    globalThis.__relaySearchResults = ${JSON.stringify(searchResults)};
     const mainArea = () => document.querySelector(
       '[data-app-shell-focus-area="main"]'
     );
@@ -366,6 +391,119 @@ async function installFixture(cdp, {
         const rect = root?.getBoundingClientRect();
         return rect && rect.width > 0 && rect.height > 0;
       }) ?? null;
+    const searchOpen = document.querySelector('[data-search-open]');
+    const searchDialog = document.querySelector('.unified-search-dialog');
+    searchOpen.addEventListener('click', () => {
+      searchDialog.hidden = false;
+    });
+    searchDialog.querySelector('input').addEventListener('keydown', event => {
+      if (event.key === 'Escape') searchDialog.hidden = true;
+    });
+    for (const result of searchDialog.querySelectorAll('[role="option"]')) {
+      result.addEventListener('click', () => {
+        const currentEditor = activeEditor();
+        const currentRoot = currentEditor?.closest('[data-codex-composer-root]');
+        state.drafts[state.currentThreadID] = currentEditor?.innerText ?? '';
+        state.attachments[state.currentThreadID] = [...currentRoot
+          ?.querySelectorAll('[data-composer-attachment-pill]') ?? []].map(
+            node => node.getAttribute('data-testid')
+          );
+        searchDialog.hidden = true;
+        state.currentThreadID = result.getAttribute('data-search-result-key')
+          .replace(/^local:/u, '');
+        const oldRoot = activeRoot();
+        const clone = oldRoot.cloneNode(true);
+        clone.querySelector('[data-above-composer-portal]')
+          .setAttribute('data-above-composer-conversation-id', state.currentThreadID);
+        const cloneEditor = clone.querySelector('[data-codex-composer]');
+        cloneEditor.textContent = state.drafts[state.currentThreadID] ?? '';
+        const cloneSend = clone.querySelector('[data-composer-send]');
+        cloneSend.hidden = false;
+        oldRoot.style.cssText =
+          'position:absolute;width:0;height:0;padding:0;overflow:hidden';
+        oldRoot.after(clone);
+        const searchRoot = clone;
+        const searchEditor = cloneEditor;
+        state.drafts[state.currentThreadID] = '';
+        const attachments = searchRoot.querySelector('[data-attachment-container]');
+        attachments.textContent = '';
+        const send = searchRoot.querySelector('[data-composer-send]');
+        send.hidden = false;
+        send.addEventListener('click', () => {
+          document.querySelector('[data-stale-transition]')?.remove();
+          state.sendClicks += 1;
+          const text = searchEditor.innerText;
+          const bubble = document.createElement('div');
+          bubble.setAttribute('data-user-message-bubble', 'true');
+          bubble.textContent = text;
+          document.querySelector('#messages').append(bubble);
+          state.drafts[state.currentThreadID] = '';
+          searchEditor.textContent = '';
+          send.hidden = true;
+        });
+        updateSelection(state.currentThreadID);
+      });
+    }
+    if (${JSON.stringify(searchFilter)}) {
+      const input = searchDialog.querySelector('input');
+      input.addEventListener('input', () => {
+        const query = input.value.trim();
+        const container = searchDialog.querySelector('[data-search-results]');
+        container.replaceChildren();
+        if (!query) return;
+        for (const result of globalThis.__relaySearchResults ?? []) {
+          if (!result.title.includes(query)) continue;
+          const item = document.createElement('div');
+          item.setAttribute('role', 'option');
+          item.setAttribute('cmdk-item', '');
+          item.setAttribute('data-search-result-key', 'local:' + result.threadID);
+          item.setAttribute('data-value', 'command-menu-async-result:chats:local:' + result.threadID);
+          item.textContent = result.title;
+          item.addEventListener('click', () => {
+            const clickEvent = new MouseEvent('click', {bubbles: true});
+            item.dispatchEvent(clickEvent);
+          });
+          container.append(item);
+        }
+        for (const item of container.querySelectorAll('[role="option"]')) {
+          item.addEventListener('click', () => {
+            const currentEditor = activeEditor();
+            const currentRoot = currentEditor?.closest('[data-codex-composer-root]');
+            state.drafts[state.currentThreadID] = currentEditor?.innerText ?? '';
+            searchDialog.hidden = true;
+            state.currentThreadID = item.getAttribute('data-search-result-key')
+              .replace(/^local:/u, '');
+            const oldRoot = activeRoot();
+            const clone = oldRoot.cloneNode(true);
+            clone.querySelector('[data-above-composer-portal]')
+              .setAttribute('data-above-composer-conversation-id', state.currentThreadID);
+            const cloneEditor = clone.querySelector('[data-codex-composer]');
+            cloneEditor.textContent = state.drafts[state.currentThreadID] ?? '';
+            const cloneSend = clone.querySelector('[data-composer-send]');
+            cloneSend.hidden = false;
+            oldRoot.style.cssText =
+              'position:absolute;width:0;height:0;padding:0;overflow:hidden';
+            oldRoot.after(clone);
+            const searchRoot = clone;
+            const searchEditor = cloneEditor;
+            state.drafts[state.currentThreadID] = '';
+            searchRoot.querySelector('[data-attachment-container]').textContent = '';
+            const send = cloneSend;
+            send.addEventListener('click', () => {
+              state.sendClicks += 1;
+              const bubble = document.createElement('div');
+              bubble.setAttribute('data-user-message-bubble', 'true');
+              bubble.textContent = searchEditor.innerText;
+              document.querySelector('#messages').append(bubble);
+              state.drafts[state.currentThreadID] = '';
+              searchEditor.textContent = '';
+              send.hidden = true;
+            });
+            updateSelection(state.currentThreadID);
+          });
+        }
+      });
+    }
     const activeEditor = () => activeRoot()?.querySelector(
       '[data-codex-composer][role="textbox"]'
     ) ?? null;
@@ -878,6 +1016,60 @@ test('delivers once through the native UI and restores the selected task', async
     state.sectionStates.find(item => item.heading === 'Projects').collapsed,
     'true',
   );
+});
+
+test('default search results are replaced by the unique typed target', async t => {
+  const cdp = await launchPage(t);
+  await installFixture(cdp, {
+    targetRowMissing: true,
+    searchFilter: true,
+    searchResults: [
+      {threadID: ORIGINAL_ID, title: '主管｜smart-shadow'},
+      {threadID: TARGET_ID, title: '主管｜codex-plus'},
+    ],
+  });
+  const result = await deliver(cdp);
+  assert.equal(result.status, 'delivered', JSON.stringify(result));
+  assert.equal(result.restore.ok, true);
+  const state = await fixtureState(cdp);
+  assert.equal(state.currentThreadID, ORIGINAL_ID);
+  assert.equal(state.sendClicks, 1);
+  assert.equal(state.bubbles.length, 1);
+});
+
+test('typed search with no exact thread id fails closed', async t => {
+  const cdp = await launchPage(t);
+  await installFixture(cdp, {
+    targetRowMissing: true,
+    searchFilter: true,
+    searchResults: [
+      {threadID: ORIGINAL_ID, title: '主管｜smart-shadow'},
+    ],
+  });
+  const result = await deliver(cdp);
+  assert.equal(result.status, 'blocked', JSON.stringify(result));
+  assert.equal(result.error, 'search_result_missing');
+  const state = await fixtureState(cdp);
+  assert.equal(state.currentThreadID, ORIGINAL_ID);
+  assert.equal(state.sendClicks, 0);
+  assert.equal(state.bubbles.length, 0);
+});
+
+test('default unrelated results never open the target thread', async t => {
+  const cdp = await launchPage(t);
+  await installFixture(cdp, {
+    targetRowMissing: true,
+    searchResults: [
+      {threadID: ORIGINAL_ID, title: '主管｜smart-shadow'},
+    ],
+  });
+  const result = await deliver(cdp);
+  assert.equal(result.status, 'blocked', JSON.stringify(result));
+  assert.equal(result.error, 'search_result_missing');
+  const state = await fixtureState(cdp);
+  assert.equal(state.currentThreadID, ORIGINAL_ID);
+  assert.equal(state.sendClicks, 0);
+  assert.equal(state.bubbles.length, 0);
 });
 
 test('a transient second visible composer does not block the target send', async t => {
