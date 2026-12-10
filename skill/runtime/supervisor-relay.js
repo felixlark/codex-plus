@@ -45,6 +45,10 @@
       : "";
   }
 
+  function projectNameKey(value) {
+    return normalizePath(value).split("/").pop().toLowerCase();
+  }
+
   function projectRoots(project) {
     return (project?.roots ?? [])
       .map(root => typeof root === "string" ? root : root?.path)
@@ -78,6 +82,12 @@
     const expectedRepository = normalizeRepository(
       payload.expectedRepository
     );
+    const targetProjectGroupID = normalizeThreadID(
+      payload.targetProjectGroupID
+    );
+    const batchID = typeof payload.batchID === "string"
+      ? payload.batchID.trim()
+      : "";
     const idempotencyKey = typeof payload.idempotencyKey === "string"
       ? payload.idempotencyKey.trim()
       : "";
@@ -99,15 +109,26 @@
     ) {
       return {error: "payload_invalid"};
     }
-    if (issue.repository !== expectedRepository) {
+    if (
+      payload.targetProjectGroupID !== undefined &&
+      !targetProjectGroupID
+    ) {
+      return {error: "target_project_group_invalid"};
+    }
+    if (batchID && !/^[A-Za-z0-9._:-]{1,160}$/u.test(batchID)) {
+      return {error: "batch_id_invalid"};
+    }
+    if (!batchID && issue.repository !== expectedRepository) {
       return {error: "issue_repository_mismatch"};
     }
     return {
       error: "",
       value: {
         targetThreadID,
+        targetProjectGroupID,
         expectedCWD,
         expectedRepository,
+        batchID,
         idempotencyKey,
         title,
         message,
@@ -127,8 +148,10 @@
   function payloadFingerprint(payload) {
     return JSON.stringify({
       targetThreadID: payload.targetThreadID,
+      targetProjectGroupID: payload.targetProjectGroupID ?? "",
       expectedCWD: payload.expectedCWD,
       expectedRepository: payload.expectedRepository,
+      batchID: payload.batchID ?? "",
       idempotencyKey: payload.idempotencyKey,
       title: payload.title,
       message: payload.message,
@@ -266,32 +289,83 @@
         detail: error instanceof Error ? error.message : String(error),
       };
     }
-    const matches = projects.filter(project =>
-      normalizeThreadID(metadataValue(
-        project?.metadata,
+    let project;
+    if (payload.targetProjectGroupID) {
+      const matches = projects.filter(candidate =>
+        normalizeThreadID(candidate?.id) === payload.targetProjectGroupID
+      );
+      if (matches.length === 0) {
+        return {error: "target_project_group_missing"};
+      }
+      if (matches.length !== 1) {
+        return {error: "target_project_group_ambiguous"};
+      }
+      project = matches[0];
+      const metadata = project?.metadata ?? {};
+      const registeredThreadID = normalizeThreadID(metadataValue(
+        metadata,
         "codex_plus_supervisor_thread_id"
-      )) === payload.targetThreadID
-    );
-    if (matches.length === 0) {
-      return {error: "target_registry_missing"};
-    }
-    if (matches.length !== 1) {
-      return {error: "target_registry_ambiguous"};
-    }
-    const project = matches[0];
-    const metadata = project?.metadata ?? {};
-    const registeredRepository = normalizeRepository(metadataValue(
-      metadata,
-      "codex_plus_repository"
-    ));
-    if (registeredRepository !== payload.expectedRepository) {
-      return {error: "target_repository_mismatch"};
-    }
-    if (!projectRoots(project).includes(payload.expectedCWD)) {
-      return {error: "target_cwd_mismatch"};
-    }
-    if (!metadataValue(metadata, "codex_plus_registry_source")) {
-      return {error: "target_registry_incomplete"};
+      ));
+      if (registeredThreadID &&
+        registeredThreadID !== payload.targetThreadID) {
+        return {error: "target_registry_mismatch"};
+      }
+      const registeredRepository = normalizeRepository(metadataValue(
+        metadata,
+        "codex_plus_repository"
+      ));
+      if (registeredRepository &&
+        registeredRepository !== payload.expectedRepository) {
+        return {error: "target_repository_mismatch"};
+      }
+      if (!projectRoots(project).includes(payload.expectedCWD)) {
+        return {error: "target_cwd_mismatch"};
+      }
+      const exact = projects.filter(candidate =>
+        projectRoots(candidate).includes(payload.expectedCWD)
+      );
+      const nameMatches = exact.filter(candidate =>
+        projectNameKey(candidate?.name) ===
+          projectNameKey(payload.expectedCWD)
+      );
+      const nameMatch = nameMatches.length === 1 &&
+        normalizeThreadID(nameMatches[0]?.id) ===
+          normalizeThreadID(project.id);
+      if (
+        exact.length !== 1 &&
+        registeredThreadID !== payload.targetThreadID &&
+        !nameMatch
+      ) {
+        return {error: "target_project_group_ambiguous"};
+      }
+    } else {
+      const matches = projects.filter(candidate =>
+        normalizeThreadID(metadataValue(
+          candidate?.metadata,
+          "codex_plus_supervisor_thread_id"
+        )) === payload.targetThreadID
+      );
+      if (matches.length === 0) {
+        return {error: "target_registry_missing"};
+      }
+      if (matches.length !== 1) {
+        return {error: "target_registry_ambiguous"};
+      }
+      project = matches[0];
+      const metadata = project?.metadata ?? {};
+      const registeredRepository = normalizeRepository(metadataValue(
+        metadata,
+        "codex_plus_repository"
+      ));
+      if (registeredRepository !== payload.expectedRepository) {
+        return {error: "target_repository_mismatch"};
+      }
+      if (!projectRoots(project).includes(payload.expectedCWD)) {
+        return {error: "target_cwd_mismatch"};
+      }
+      if (!metadataValue(metadata, "codex_plus_registry_source")) {
+        return {error: "target_registry_incomplete"};
+      }
     }
 
     let thread;

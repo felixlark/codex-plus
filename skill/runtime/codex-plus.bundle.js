@@ -1775,7 +1775,7 @@
 })()
 ;
 (() => {
-  const VERSION = "1.5.0";
+  const VERSION = "1.6.0";
   const old = globalThis.__codexPlusSkill;
   old?.dispose?.();
   try {
@@ -5949,6 +5949,10 @@
       : "";
   }
 
+  function projectNameKey(value) {
+    return normalizePath(value).split("/").pop().toLowerCase();
+  }
+
   function projectRoots(project) {
     return (project?.roots ?? [])
       .map(root => typeof root === "string" ? root : root?.path)
@@ -5982,6 +5986,12 @@
     const expectedRepository = normalizeRepository(
       payload.expectedRepository
     );
+    const targetProjectGroupID = normalizeThreadID(
+      payload.targetProjectGroupID
+    );
+    const batchID = typeof payload.batchID === "string"
+      ? payload.batchID.trim()
+      : "";
     const idempotencyKey = typeof payload.idempotencyKey === "string"
       ? payload.idempotencyKey.trim()
       : "";
@@ -6003,15 +6013,26 @@
     ) {
       return {error: "payload_invalid"};
     }
-    if (issue.repository !== expectedRepository) {
+    if (
+      payload.targetProjectGroupID !== undefined &&
+      !targetProjectGroupID
+    ) {
+      return {error: "target_project_group_invalid"};
+    }
+    if (batchID && !/^[A-Za-z0-9._:-]{1,160}$/u.test(batchID)) {
+      return {error: "batch_id_invalid"};
+    }
+    if (!batchID && issue.repository !== expectedRepository) {
       return {error: "issue_repository_mismatch"};
     }
     return {
       error: "",
       value: {
         targetThreadID,
+        targetProjectGroupID,
         expectedCWD,
         expectedRepository,
+        batchID,
         idempotencyKey,
         title,
         message,
@@ -6031,8 +6052,10 @@
   function payloadFingerprint(payload) {
     return JSON.stringify({
       targetThreadID: payload.targetThreadID,
+      targetProjectGroupID: payload.targetProjectGroupID ?? "",
       expectedCWD: payload.expectedCWD,
       expectedRepository: payload.expectedRepository,
+      batchID: payload.batchID ?? "",
       idempotencyKey: payload.idempotencyKey,
       title: payload.title,
       message: payload.message,
@@ -6170,32 +6193,83 @@
         detail: error instanceof Error ? error.message : String(error),
       };
     }
-    const matches = projects.filter(project =>
-      normalizeThreadID(metadataValue(
-        project?.metadata,
+    let project;
+    if (payload.targetProjectGroupID) {
+      const matches = projects.filter(candidate =>
+        normalizeThreadID(candidate?.id) === payload.targetProjectGroupID
+      );
+      if (matches.length === 0) {
+        return {error: "target_project_group_missing"};
+      }
+      if (matches.length !== 1) {
+        return {error: "target_project_group_ambiguous"};
+      }
+      project = matches[0];
+      const metadata = project?.metadata ?? {};
+      const registeredThreadID = normalizeThreadID(metadataValue(
+        metadata,
         "codex_plus_supervisor_thread_id"
-      )) === payload.targetThreadID
-    );
-    if (matches.length === 0) {
-      return {error: "target_registry_missing"};
-    }
-    if (matches.length !== 1) {
-      return {error: "target_registry_ambiguous"};
-    }
-    const project = matches[0];
-    const metadata = project?.metadata ?? {};
-    const registeredRepository = normalizeRepository(metadataValue(
-      metadata,
-      "codex_plus_repository"
-    ));
-    if (registeredRepository !== payload.expectedRepository) {
-      return {error: "target_repository_mismatch"};
-    }
-    if (!projectRoots(project).includes(payload.expectedCWD)) {
-      return {error: "target_cwd_mismatch"};
-    }
-    if (!metadataValue(metadata, "codex_plus_registry_source")) {
-      return {error: "target_registry_incomplete"};
+      ));
+      if (registeredThreadID &&
+        registeredThreadID !== payload.targetThreadID) {
+        return {error: "target_registry_mismatch"};
+      }
+      const registeredRepository = normalizeRepository(metadataValue(
+        metadata,
+        "codex_plus_repository"
+      ));
+      if (registeredRepository &&
+        registeredRepository !== payload.expectedRepository) {
+        return {error: "target_repository_mismatch"};
+      }
+      if (!projectRoots(project).includes(payload.expectedCWD)) {
+        return {error: "target_cwd_mismatch"};
+      }
+      const exact = projects.filter(candidate =>
+        projectRoots(candidate).includes(payload.expectedCWD)
+      );
+      const nameMatches = exact.filter(candidate =>
+        projectNameKey(candidate?.name) ===
+          projectNameKey(payload.expectedCWD)
+      );
+      const nameMatch = nameMatches.length === 1 &&
+        normalizeThreadID(nameMatches[0]?.id) ===
+          normalizeThreadID(project.id);
+      if (
+        exact.length !== 1 &&
+        registeredThreadID !== payload.targetThreadID &&
+        !nameMatch
+      ) {
+        return {error: "target_project_group_ambiguous"};
+      }
+    } else {
+      const matches = projects.filter(candidate =>
+        normalizeThreadID(metadataValue(
+          candidate?.metadata,
+          "codex_plus_supervisor_thread_id"
+        )) === payload.targetThreadID
+      );
+      if (matches.length === 0) {
+        return {error: "target_registry_missing"};
+      }
+      if (matches.length !== 1) {
+        return {error: "target_registry_ambiguous"};
+      }
+      project = matches[0];
+      const metadata = project?.metadata ?? {};
+      const registeredRepository = normalizeRepository(metadataValue(
+        metadata,
+        "codex_plus_repository"
+      ));
+      if (registeredRepository !== payload.expectedRepository) {
+        return {error: "target_repository_mismatch"};
+      }
+      if (!projectRoots(project).includes(payload.expectedCWD)) {
+        return {error: "target_cwd_mismatch"};
+      }
+      if (!metadataValue(metadata, "codex_plus_registry_source")) {
+        return {error: "target_registry_incomplete"};
+      }
     }
 
     let thread;
@@ -7282,6 +7356,14 @@
   const LIFECYCLE_PREFIX = "codex-plus.pin-board.v2.state.";
   const LIFECYCLE_SCHEMA = "codex-plus.pin-board.v2";
   const LIFECYCLE_HISTORY_LIMIT = 20;
+  const BATCH_SCHEMA = "codex-plus.pin-board.batch/v1";
+  const BATCH_PREFIX = "codex-plus.pin-board.batch.v1.";
+  const BATCH_CURRENT_KEY = `${BATCH_PREFIX}current`;
+  const BATCH_TARGET_PREFIX = "cp-pin-batch-v1:";
+  const BATCH_RETRY_MS = 15_000;
+  const BATCH_MAX_ATTEMPTS = 5;
+  const BATCH_CONSUMPTION_TIMEOUT_MS = 10 * 60_000;
+  const MANAGER_TITLE = /^主管｜[^\r\n]+$/u;
   const WINDOW_STORAGE_KEY = "codex-plus.pin-board.window-id.v1";
   const WINDOW_TTL_MS = 15_000;
   const TICK_MS = 5_000;
@@ -7322,7 +7404,9 @@
   let windowStoreError = "";
   let peerChannelError = "";
   let lastError = "";
+  let lastBatchError = "";
   let lastRefreshAt = 0;
+  let batchRunPromise = null;
   let peerChannel = null;
   let peerInstanceID = "";
   let snapshotSequence = 0;
@@ -7354,6 +7438,10 @@
     return plain && !["." , ".."].includes(plain[2])
       ? `${plain[1]}/${plain[2]}`
       : "";
+  }
+
+  function projectNameKey(value) {
+    return normalizePath(value).split("/").pop().toLowerCase();
   }
 
   function metadataValue(metadata, name) {
@@ -7545,6 +7633,8 @@
       manualHoldAt,
       manualHoldActor,
       registrySource,
+      registryStatus: "registered",
+      registryMissing: [],
       roots: projectRoots(project),
       error: "",
     };
@@ -8208,6 +8298,1029 @@
     return {pinned: null, evidence: "pinned-row-missing"};
   }
 
+  function normalizeBatchID(value) {
+    const text = typeof value === "string" ? value.trim() : "";
+    return /^[A-Za-z0-9._:-]{1,160}$/u.test(text) ? text : "";
+  }
+
+  function batchStorageKey(batchID) {
+    return `${BATCH_PREFIX}${batchID}`;
+  }
+
+  function isBatchState(value, batchID) {
+    return Boolean(
+      value &&
+      typeof value === "object" &&
+      value.schema === BATCH_SCHEMA &&
+      value.batchID === batchID &&
+      ["running", "complete", "blocked"].includes(value.status) &&
+      typeof value.issueURL === "string" &&
+      Number.isFinite(value.startedAt) &&
+      Number.isFinite(value.updatedAt) &&
+      Array.isArray(value.targets) &&
+      value.targets.every(target =>
+        target &&
+        typeof target === "object" &&
+        typeof target.threadID === "string" &&
+        target.threadID &&
+        typeof target.phase === "string" &&
+        target.phase
+      )
+    );
+  }
+
+  function readBatch(batchID) {
+    let raw;
+    try {
+      raw = globalThis.localStorage?.getItem(batchStorageKey(batchID));
+    } catch {
+      return {value: null, error: "batch-state-unavailable"};
+    }
+    if (!raw) return {value: null, error: ""};
+    let value;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return {value: null, error: "batch-state-invalid"};
+    }
+    return isBatchState(value, batchID)
+      ? {value, error: ""}
+      : {value: null, error: "batch-state-invalid"};
+  }
+
+  function writeBatch(value) {
+    try {
+      globalThis.localStorage?.setItem(
+        batchStorageKey(value.batchID),
+        JSON.stringify(value)
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function readCurrentBatchID() {
+    try {
+      const value = globalThis.localStorage?.getItem(BATCH_CURRENT_KEY);
+      return normalizeBatchID(value);
+    } catch {
+      return "";
+    }
+  }
+
+  function writeCurrentBatchID(batchID) {
+    try {
+      globalThis.localStorage?.setItem(BATCH_CURRENT_KEY, batchID);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function batchCounter(value) {
+    return {
+      denominator: value?.targets?.length ?? 0,
+      verified: value?.targets?.filter(
+        target => target.identityPhase === "verified"
+      ).length ?? 0,
+      blocked: value?.targets?.filter(
+        target => target.phase === "blocked"
+      ).length ?? 0,
+      delivered: value?.targets?.filter(
+        target => target.phase === "delivered"
+      ).length ?? 0,
+      unknown: value?.targets?.filter(
+        target => target.phase === "unknown"
+      ).length ?? 0,
+      failed: value?.targets?.filter(
+        target => target.phase === "failed"
+      ).length ?? 0,
+      pending: value?.targets?.filter(
+        target => target.phase === "pending" || target.phase === "sending"
+      ).length ?? 0,
+      consumed: value?.targets?.filter(
+        target => target.consumption === "completed"
+      ).length ?? 0,
+      started: value?.targets?.filter(
+        target => target.consumption === "started"
+      ).length ?? 0,
+    };
+  }
+
+  function batchSummary(value) {
+    if (!value) return null;
+    return {
+      schema: value.schema,
+      batchID: value.batchID,
+      issueURL: value.issueURL,
+      label: value.label ?? "",
+      status: value.status,
+      error: value.error ?? "",
+      startedAt: value.startedAt,
+      updatedAt: value.updatedAt,
+      consumptionTimeoutMs: value.consumptionTimeoutMs,
+      ...batchCounter(value),
+      targets: (value.targets ?? []).map(target => ({
+        threadID: target.threadID,
+        title: target.title ?? "",
+        projectGroupID: target.projectGroupID ?? "",
+        projectName: target.projectName ?? "",
+        projectResolution: target.projectResolution ?? "",
+        repository: target.repository ?? "",
+        cwd: target.cwd ?? "",
+        role: target.role ?? "",
+        identityPhase: target.identityPhase ?? "",
+        error: target.error ?? "",
+        phase: target.phase,
+        attempts: target.attempts ?? 0,
+        key: target.key ?? "",
+        marker: target.receipt?.marker ?? "",
+        messageReadback: target.receipt?.messageReadback === true,
+        receiptKind: target.receipt?.kind ?? "",
+        consumption: target.consumption ?? "unknown",
+        consumptionError: target.consumptionError ?? "",
+        consumedAt: target.consumedAt ?? null,
+        turnID: target.consumptionEvidence?.turnID ?? "",
+        turnStatus: target.consumptionEvidence?.turnStatus ?? "",
+      })),
+    };
+  }
+
+  function pinnedBatchRows() {
+    const section = pinnedSection();
+    if (!section.section) return {error: section.reason, rows: []};
+    const rows = [...section.section.querySelectorAll(
+      "[data-app-action-sidebar-thread-row]"
+    )];
+    const seen = new Set();
+    const result = [];
+    for (const row of rows) {
+      const threadID = normalizeThreadID(
+        row.getAttribute("data-app-action-sidebar-thread-id")
+      );
+      if (!threadID) return {error: "pinned-row-id-invalid", rows: []};
+      if (seen.has(threadID)) {
+        return {error: "pinned-row-duplicate", rows: []};
+      }
+      if (
+        row.getAttribute("data-app-action-sidebar-thread-pinned") !== "true"
+      ) {
+        return {error: "pinned-row-not-marked", rows: []};
+      }
+      seen.add(threadID);
+      result.push({
+        threadID,
+        title: row.getAttribute(
+          "data-app-action-sidebar-thread-title"
+        ) ?? "",
+      });
+    }
+    if (result.length === 0) {
+      return {error: "pinned-section-empty", rows: []};
+    }
+    return {error: "", rows: result};
+  }
+
+  function batchRecordFromProject(project, thread, cwd, exactRootMatches) {
+    const metadata = project?.metadata ?? {};
+    const metadataKeys = Object.keys(metadata).filter(
+      key => key.startsWith(METADATA_PREFIX)
+    );
+    const supervisorThreadID = normalizeThreadID(
+      metadataValue(metadata, "codex_plus_supervisor_thread_id")
+    );
+    const repository = normalizeRepository(
+      metadataValue(metadata, "codex_plus_repository")
+    );
+    const githubProjectRaw = metadataValue(
+      metadata,
+      "codex_plus_github_project"
+    );
+    const hasGithubProject = Object.prototype.hasOwnProperty.call(
+      metadata,
+      "codex_plus_github_project"
+    );
+    const githubProject = hasGithubProject
+      ? parseGitHubProject(githubProjectRaw)
+      : {reference: null, absenceConfirmed: false, error: ""};
+    const githubProjectOwner = metadataValue(
+      metadata,
+      "codex_plus_github_project_owner"
+    );
+    const heartbeatAutomationID = metadataValue(
+      metadata,
+      "codex_plus_heartbeat_automation_id"
+    );
+    const heartbeatRrule = metadataValue(
+      metadata,
+      "codex_plus_heartbeat_rrule"
+    );
+    const projectIssueRaw = metadataValue(
+      metadata,
+      "codex_plus_project_issue"
+    );
+    const projectIssue = parseIssueURL(projectIssueRaw);
+    const registrySource = metadataValue(
+      metadata,
+      "codex_plus_registry_source"
+    );
+    const manualHold = normalizeManualHold(
+      metadataValue(metadata, "codex_plus_manual_hold")
+    );
+    const manualHoldReason = metadataValue(
+      metadata,
+      "codex_plus_manual_hold_reason"
+    );
+    const manualHoldAt = metadataValue(
+      metadata,
+      "codex_plus_manual_hold_at"
+    );
+    const manualHoldActor = metadataValue(
+      metadata,
+      "codex_plus_manual_hold_actor"
+    );
+    const missing = [];
+    if (!supervisorThreadID) {
+      missing.push("codex_plus_supervisor_thread_id");
+    }
+    if (!repository) missing.push("codex_plus_repository");
+    if (!hasGithubProject || githubProject.error) {
+      missing.push("codex_plus_github_project");
+    }
+    if (
+      !githubProject.reference &&
+      !/^[A-Za-z0-9-]+$/u.test(githubProjectOwner)
+    ) {
+      missing.push("codex_plus_github_project_owner");
+    }
+    if (!heartbeatAutomationID && !heartbeatRrule) {
+      missing.push("codex_plus_heartbeat_automation_id_or_rrule");
+    }
+    if (heartbeatAutomationID &&
+      !/^[A-Za-z0-9._-]+$/u.test(heartbeatAutomationID)) {
+      missing.push("codex_plus_heartbeat_automation_id");
+    }
+    if (heartbeatRrule && !/^FREQ=/u.test(heartbeatRrule)) {
+      missing.push("codex_plus_heartbeat_rrule");
+    }
+    if (projectIssue.error) missing.push("codex_plus_project_issue");
+    if (!registrySource) missing.push("codex_plus_registry_source");
+    if (manualHold === "true" &&
+      (!manualHoldReason ||
+        !manualHoldAt ||
+        Number.isNaN(Date.parse(manualHoldAt)) ||
+        !manualHoldActor)) {
+      missing.push("codex_plus_manual_hold_metadata");
+    }
+    const registryMissing = [...new Set(missing)];
+    const registryStatus = metadataKeys.length === 0
+      ? "unregistered"
+      : registryMissing.length === 0
+        ? "registered"
+        : "partial";
+    return {
+      projectGroupID: project.id,
+      projectName: project.name ?? "",
+      supervisorThreadID: thread.id,
+      repository: normalizeRepository(thread?.gitInfo?.originUrl),
+      roots: [normalizePath(cwd)],
+      cwd: normalizePath(cwd),
+      githubProject,
+      githubProjectOwner: githubProject.reference?.owner ??
+        githubProjectOwner,
+      heartbeatAutomationID,
+      heartbeatRrule,
+      projectIssue,
+      manualHold,
+      manualHoldReason,
+      manualHoldAt,
+      manualHoldActor,
+      registrySource,
+      registryStatus,
+      registryMissing,
+      registryExactRootMatches: exactRootMatches,
+      title: thread.name ?? "",
+      writer: {
+        threadID: thread.id,
+        threadSource: thread.threadSource ?? "",
+        source: thread.source ?? "",
+        parentThreadID: thread.parentThreadId ?? null,
+        agentPath: thread.agentPath ?? null,
+        status: thread.status?.type ?? "",
+        canAcceptDirectInput: thread.canAcceptDirectInput === true,
+      },
+      batch: true,
+    };
+  }
+
+  async function batchTargetKey(batchID, target) {
+    return `${BATCH_TARGET_PREFIX}${await sha256([
+      batchID,
+      target.threadID,
+      target.projectGroupID,
+      target.repository,
+    ].join("\n"))}`;
+  }
+
+  function batchTargetFailure(row, error, transient = false) {
+    return {
+      threadID: row.threadID,
+      title: row.title,
+      role: "",
+      identityPhase: "failed",
+      projectGroupID: "",
+      projectName: "",
+      repository: "",
+      cwd: "",
+      record: null,
+      key: "",
+      phase: transient ? "pending" : "blocked",
+      error,
+      attempts: transient ? 0 : 1,
+      nextAttemptAt: transient ? Date.now() + BATCH_RETRY_MS : 0,
+      receipt: null,
+      task: null,
+      message: "",
+      consumption: "unknown",
+      consumptionError: "",
+      consumptionEvidence: null,
+      consumedAt: null,
+    };
+  }
+
+  async function verifyBatchTarget(row, projects) {
+    let thread;
+    try {
+      thread = await threadRead(row.threadID);
+    } catch (error) {
+      return {
+        error: error instanceof Error
+          ? error.message
+          : "thread-read-failed",
+        transient: true,
+      };
+    }
+    if (normalizeThreadID(thread?.id) !== row.threadID) {
+      return {error: "thread-id-mismatch", transient: false};
+    }
+    if (thread?.section?.name !== SECTION_HEADING) {
+      return {error: "thread-section-not-pinned", transient: false};
+    }
+    if (typeof thread?.name !== "string" || !MANAGER_TITLE.test(thread.name)) {
+      return {error: "thread-not-manager", transient: false};
+    }
+    if (thread?.canAcceptDirectInput !== true) {
+      return {error: "thread-not-ready", transient: false};
+    }
+    if (thread?.status?.type === "systemError") {
+      return {error: "thread-system-error", transient: false};
+    }
+    const sourceText =
+      `${thread?.threadSource ?? ""} ${thread?.source ?? ""}`
+        .toLowerCase();
+    if (
+      thread?.parentThreadId ||
+      thread?.agentPath ||
+      /subagent|guardian_review|child_agent|thread_spawn|spawn_agent/u
+        .test(sourceText)
+    ) {
+      return {error: "thread-not-top-level", transient: false};
+    }
+    const cwd = normalizePath(thread?.cwd);
+    if (!cwd) return {error: "thread-cwd-missing", transient: false};
+    const repository = normalizeRepository(thread?.gitInfo?.originUrl);
+    if (!repository) {
+      return {error: "thread-repository-missing", transient: false};
+    }
+    const exact = projects.filter(project =>
+      projectRoots(project).includes(cwd)
+    );
+    if (exact.length === 0) {
+      return {error: "project-group-missing", transient: false};
+    }
+    const threadProjectID = normalizeThreadID(thread?.projectId);
+    let project = null;
+    let resolution = "";
+    if (threadProjectID) {
+      const byID = projects.filter(candidate =>
+        normalizeThreadID(candidate?.id) === threadProjectID
+      );
+      if (byID.length !== 1 || !projectRoots(byID[0]).includes(cwd)) {
+        return {error: "thread-project-mismatch", transient: false};
+      }
+      project = byID[0];
+      resolution = "thread-project-id";
+    } else if (exact.length === 1) {
+      project = exact[0];
+      resolution = "exact-root";
+    } else {
+      const metadataMatches = exact.filter(candidate =>
+        normalizeThreadID(metadataValue(
+          candidate?.metadata,
+          "codex_plus_supervisor_thread_id"
+        )) === row.threadID
+      );
+      if (metadataMatches.length === 1) {
+        project = metadataMatches[0];
+        resolution = "metadata-supervisor";
+      } else {
+        const nameMatches = exact.filter(candidate =>
+          projectNameKey(candidate?.name) === projectNameKey(cwd)
+        );
+        if (nameMatches.length !== 1) {
+          return {error: "project-group-ambiguous", transient: false};
+        }
+        project = nameMatches[0];
+        resolution = "exact-root-project-name";
+      }
+    }
+    const registeredThreadID = normalizeThreadID(metadataValue(
+      project?.metadata,
+      "codex_plus_supervisor_thread_id"
+    ));
+    if (registeredThreadID && registeredThreadID !== row.threadID) {
+      return {error: "project-registry-mismatch", transient: false};
+    }
+    const registeredRepository = normalizeRepository(metadataValue(
+      project?.metadata,
+      "codex_plus_repository"
+    ));
+    if (registeredRepository && registeredRepository !== repository) {
+      return {error: "project-repository-mismatch", transient: false};
+    }
+    return {
+      error: "",
+      transient: false,
+      target: {
+        threadID: row.threadID,
+        title: thread.name,
+        role: "manager",
+        roleEvidence: "official-manager-title",
+        identityPhase: "verified",
+        projectGroupID: project.id,
+        projectName: project.name ?? "",
+        projectResolution: resolution,
+        repository,
+        cwd,
+        record: batchRecordFromProject(
+          project,
+          thread,
+          cwd,
+          exact.length
+        ),
+        key: "",
+        phase: "pending",
+        error: "",
+        attempts: 0,
+        nextAttemptAt: 0,
+        receipt: null,
+        task: null,
+        message: "",
+        consumption: "unknown",
+        consumptionError: "",
+        consumptionEvidence: null,
+        consumedAt: null,
+      },
+    };
+  }
+
+  async function buildBatchTargets() {
+    const pinned = pinnedBatchRows();
+    if (pinned.error) {
+      return {error: pinned.error, targets: []};
+    }
+    let projects;
+    try {
+      projects = await projectList();
+    } catch (error) {
+      return {
+        error: "project-list-unavailable",
+        detail: error instanceof Error ? error.message : String(error),
+        targets: [],
+      };
+    }
+    const targets = [];
+    for (const row of pinned.rows) {
+      const verified = await verifyBatchTarget(row, projects);
+      if (verified.error) {
+        targets.push(batchTargetFailure(
+          row,
+          verified.error,
+          verified.transient
+        ));
+      } else {
+        targets.push(verified.target);
+      }
+    }
+    const byProject = new Map();
+    for (const target of targets) {
+      if (target.identityPhase !== "verified") continue;
+      const values = byProject.get(target.projectGroupID) ?? [];
+      values.push(target);
+      byProject.set(target.projectGroupID, values);
+    }
+    for (const values of byProject.values()) {
+      if (values.length < 2) continue;
+      for (const target of values) {
+        target.phase = "blocked";
+        target.error = "duplicate-supervisor";
+      }
+    }
+    return {error: "", targets};
+  }
+
+  function batchCoverage(target, batch) {
+    return {
+      scope: "installed-pinned-section",
+      complete: true,
+      anyPinned: true,
+      allUnpinned: false,
+      observations: [{
+        windowId,
+        pinned: true,
+        evidence: "pinned-row",
+        observedAt: batch.startedAt,
+        live: true,
+      }],
+      snapshot: {
+        threadID: target.threadID,
+        projectGroupID: target.projectGroupID,
+      },
+    };
+  }
+
+  async function buildBatchTask(target, batch, generation) {
+    const task = await buildTask(
+      target.record,
+      "pin",
+      batchCoverage(target, batch),
+      {
+        generation,
+        transitionID: `batch-${batch.batchID}-g${generation}`,
+      }
+    );
+    task.idempotencyKey = target.key;
+    task.observedAt = new Date(batch.startedAt).toISOString();
+    task.batch = {
+      schema: BATCH_SCHEMA,
+      batchID: batch.batchID,
+      targetKey: target.key,
+      issueURL: batch.issueURL,
+      label: batch.label ?? "",
+      startedAt: batch.startedAt,
+      index: batch.targets.findIndex(item =>
+        item.threadID === target.threadID
+      ) + 1,
+      total: batch.targets.length,
+    };
+    task.writer = target.record.writer;
+    task.registry = {
+      status: target.record.registryStatus,
+      missing: target.record.registryMissing,
+      exactRootMatches: target.record.registryExactRootMatches,
+    };
+    return task;
+  }
+
+  function batchLifecycleState(target, task, message, generation) {
+    const current = readLifecycle(target.projectGroupID);
+    const previous = current.value;
+    return {
+      schema: LIFECYCLE_SCHEMA,
+      projectGroupID: target.projectGroupID,
+      generation,
+      transitionID: `batch-${target.key.slice(-12)}-g${generation}`,
+      action: "pin",
+      factRevision: task.factRevision,
+      key: target.key,
+      message,
+      task,
+      phase: "sending",
+      at: Date.now(),
+      receipt: null,
+      error: "",
+      batchID: target.batchID ?? "",
+      history: previous
+        ? [...(previous.history ?? []), compactTransition(previous)]
+          .slice(-LIFECYCLE_HISTORY_LIMIT)
+        : [],
+    };
+  }
+
+  async function dispatchBatchTarget(batch, target, projects) {
+    if (target.phase !== "pending" && target.phase !== "sending") return;
+    const now = Date.now();
+    if (target.phase === "pending" &&
+      Number(target.nextAttemptAt ?? 0) > now) {
+      return;
+    }
+    const pinned = pinnedBatchRows();
+    if (pinned.error ||
+      !pinned.rows.some(row => row.threadID === target.threadID)) {
+      target.phase = "blocked";
+      target.error = pinned.error || "target-not-pinned";
+      return;
+    }
+    const row = pinned.rows.find(item => item.threadID === target.threadID);
+    const verified = await verifyBatchTarget(row, projects);
+    if (verified.error) {
+      target.attempts = Number(target.attempts ?? 0) + 1;
+      const retry = verified.transient &&
+        target.attempts < BATCH_MAX_ATTEMPTS;
+      if (retry) {
+        target.phase = "pending";
+        target.nextAttemptAt = Date.now() + BATCH_RETRY_MS;
+        target.error = verified.error;
+      } else {
+        target.phase = "blocked";
+        target.error = verified.error;
+      }
+      return;
+    }
+    const hadSnapshot = Boolean(target.projectGroupID);
+    if (hadSnapshot && (
+      verified.target.projectGroupID !== target.projectGroupID ||
+      verified.target.repository !== target.repository ||
+      verified.target.cwd !== target.cwd
+    )) {
+      target.phase = "blocked";
+      target.error = "identity-changed-after-snapshot";
+      return;
+    }
+    if (!hadSnapshot) {
+      target.projectGroupID = verified.target.projectGroupID;
+      target.projectName = verified.target.projectName;
+      target.projectResolution = verified.target.projectResolution;
+      target.repository = verified.target.repository;
+      target.cwd = verified.target.cwd;
+      target.role = verified.target.role;
+      target.identityPhase = "verified";
+      const duplicate = batch.targets.find(item =>
+        item !== target &&
+        item.projectGroupID === target.projectGroupID &&
+        item.identityPhase === "verified"
+      );
+      if (duplicate) {
+        target.phase = "blocked";
+        duplicate.phase = "blocked";
+        target.error = "duplicate-supervisor";
+        duplicate.error = "duplicate-supervisor";
+        return;
+      }
+    }
+    target.record = verified.target.record;
+    target.identityPhase = "verified";
+    target.title = verified.target.title;
+    if (!target.key) {
+      target.key = await batchTargetKey(batch.batchID, target);
+    }
+    if (target.phase === "pending") {
+      const current = readLifecycle(target.projectGroupID);
+      if (current.error) {
+        target.phase = "blocked";
+        target.error = current.error;
+        return;
+      }
+      const generation = current.value
+        ? current.value.generation + 1
+        : 1;
+      const task = await buildBatchTask(target, batch, generation);
+      const message = taskInstructions(task);
+      const state = batchLifecycleState(
+        target,
+        task,
+        message,
+        generation
+      );
+      state.batchID = batch.batchID;
+      target.batchID = batch.batchID;
+      if (!writeLifecycle(target.projectGroupID, state)) {
+        target.phase = "blocked";
+        target.error = "dispatch-ledger-unavailable";
+        return;
+      }
+      target.task = task;
+      target.message = message;
+      target.phase = "sending";
+      target.at = Date.now();
+    }
+    if (!target.task || !target.message) {
+      target.phase = "blocked";
+      target.error = "batch-payload-unavailable";
+      return;
+    }
+    const relay = globalThis.__codexPlusSupervisorRelay;
+    if (typeof relay?.deliver !== "function") {
+      target.phase = "blocked";
+      target.error = "supervisor-relay-unavailable";
+      return;
+    }
+    let result;
+    try {
+      result = await relay.deliver({
+        targetThreadID: target.threadID,
+        expectedCWD: target.cwd,
+        expectedRepository: target.repository,
+        targetProjectGroupID: target.projectGroupID,
+        batchID: batch.batchID,
+        idempotencyKey: target.key,
+        title: `Codex Plus Pinned 单轮任务｜${target.repository}`,
+        message: target.message,
+        issueURL: batch.issueURL,
+      });
+    } catch (error) {
+      result = {
+        status: "unknown",
+        error: error instanceof Error
+          ? error.message
+          : "batch-relay-failed",
+        receipt: null,
+      };
+    }
+    const status = result?.status ?? "blocked";
+    target.receipt = result?.receipt ?? null;
+    target.error = result?.error ?? "";
+    target.at = Date.now();
+    if (status === "delivered") {
+      target.phase = "delivered";
+      target.deliveredAt = Date.now();
+      target.consumption = target.receipt?.messageReadback === true
+        ? "pending"
+        : "unknown";
+    } else if (status === "unknown") {
+      target.phase = "unknown";
+      target.deliveredAt = target.receipt?.messageReadback === true
+        ? Date.now()
+        : 0;
+      target.consumption = target.receipt?.messageReadback === true
+        ? "pending"
+        : "unknown";
+    } else if (status === "blocked") {
+      target.phase = "blocked";
+    } else {
+      target.phase = "failed";
+    }
+    const current = readLifecycle(target.projectGroupID);
+    if (current.value) {
+      writeLifecycle(target.projectGroupID, {
+        ...current.value,
+        phase: target.phase === "delivered" ? "sent" : target.phase,
+        at: Date.now(),
+        receipt: target.receipt,
+        error: target.error,
+      });
+    }
+  }
+
+  async function turnsList(threadID, limit = 20) {
+    const result = await appServerRequest("thread/turns/list", {
+      threadId: threadID,
+      limit,
+    });
+    return Array.isArray(result?.data) ? result.data : [];
+  }
+
+  function itemContainsMarker(item, marker) {
+    if (!item || !marker) return false;
+    if (item.type !== "userMessage") return false;
+    return (item.content ?? []).some(
+      part => typeof part?.text === "string" &&
+        part.text.includes(marker)
+    );
+  }
+
+  function turnHasAgentMessage(turn) {
+    return (turn?.items ?? []).some(item => item.type === "agentMessage");
+  }
+
+  function turnMarker(turns, marker) {
+    for (const turn of turns ?? []) {
+      if ((turn?.items ?? []).some(item =>
+        itemContainsMarker(item, marker)
+      )) {
+        return turn;
+      }
+    }
+    return null;
+  }
+
+  async function checkBatchConsumption(batch, target) {
+    if (target.consumption !== "pending") return;
+    const marker = target.receipt?.marker;
+    const deliveredAt = Number(target.deliveredAt ?? 0);
+    if (!marker || !deliveredAt) {
+      target.consumption = "unknown";
+      target.consumptionError = "marker-or-delivery-time-missing";
+      return;
+    }
+    let turns;
+    try {
+      turns = await turnsList(target.threadID, 20);
+    } catch (error) {
+      target.consumptionError = error instanceof Error
+        ? error.message
+        : "turns-list-failed";
+      return;
+    }
+    const turn = turnMarker(turns, marker);
+    if (turn) {
+      const completed = turn.status === "completed" ||
+        turnHasAgentMessage(turn);
+      target.consumption = completed ? "completed" : "started";
+      target.consumptionError = "";
+      target.consumedAt = Date.now();
+      target.consumptionEvidence = {
+        turnID: turn.id ?? "",
+        turnStatus: turn.status ?? "",
+        agentMessage: turnHasAgentMessage(turn),
+      };
+      return;
+    }
+    const timeout = Number(
+      batch.consumptionTimeoutMs ?? BATCH_CONSUMPTION_TIMEOUT_MS
+    );
+    if (Date.now() - deliveredAt >= timeout) {
+      target.consumption = "unknown";
+      target.consumptionError = "consumption-timeout";
+    }
+  }
+
+  async function runBatchLocked(batch) {
+    if (batch.status !== "running") return batchSummary(batch);
+    let projects;
+    try {
+      projects = await projectList();
+    } catch (error) {
+      batch.error = "project-list-unavailable";
+      batch.updatedAt = Date.now();
+      lastBatchError = error instanceof Error
+        ? error.message
+        : String(error);
+      writeBatch(batch);
+      return batchSummary(batch);
+    }
+    for (const target of batch.targets) {
+      if (disposed) break;
+      if (target.phase === "pending" || target.phase === "sending") {
+        await dispatchBatchTarget(batch, target, projects);
+      }
+      if (
+        (target.phase === "delivered" || target.phase === "unknown") &&
+        target.consumption === "pending"
+      ) {
+        await checkBatchConsumption(batch, target);
+      }
+      batch.updatedAt = Date.now();
+      if (!writeBatch(batch)) {
+        lastBatchError = "batch-state-write-failed";
+        break;
+      }
+    }
+    const pending = batch.targets.some(target =>
+      target.phase === "pending" || target.phase === "sending"
+    );
+    const consuming = batch.targets.some(target =>
+      (target.phase === "delivered" || target.phase === "unknown") &&
+      target.consumption === "pending"
+    );
+    if (!pending && !consuming) batch.status = "complete";
+    batch.error = lastBatchError;
+    batch.updatedAt = Date.now();
+    writeBatch(batch);
+    return batchSummary(batch);
+  }
+
+  async function withBatchLock(batchID, callback) {
+    const locks = globalThis.navigator?.locks;
+    if (typeof locks?.request !== "function") {
+      return {error: "batch-lock-unavailable"};
+    }
+    try {
+      return await locks.request(
+        `${BATCH_PREFIX}lock.${batchID}`,
+        {mode: "exclusive"},
+        callback
+      );
+    } catch (error) {
+      return {
+        error: error instanceof Error ? error.message : "batch-lock-failed",
+      };
+    }
+  }
+
+  async function startBatch(options = {}) {
+    const batchID = normalizeBatchID(options?.batchID);
+    const issue = parseIssueURL(options?.issueURL);
+    if (!batchID || issue.error || !issue.reference) {
+      return {
+        schema: BATCH_SCHEMA,
+        batchID,
+        status: "blocked",
+        error: "batch-invalid",
+      };
+    }
+    if (batchRunPromise) return batchRunPromise;
+    const timeout = Number(options?.consumptionTimeoutMs);
+    const consumptionTimeoutMs = Number.isFinite(timeout)
+      ? Math.min(Math.max(timeout, 1_000), 24 * 60 * 60_000)
+      : BATCH_CONSUMPTION_TIMEOUT_MS;
+    batchRunPromise = withBatchLock(batchID, async () => {
+      const existing = readBatch(batchID);
+      if (existing.error) {
+        return {
+          schema: BATCH_SCHEMA,
+          batchID,
+          status: "blocked",
+          error: existing.error,
+        };
+      }
+      let batch = existing.value;
+      if (batch) {
+        if (batch.issueURL && batch.issueURL !== issue.reference.url) {
+          return {
+            ...batchSummary(batch),
+            status: "blocked",
+            error: "batch-idempotency-conflict",
+          };
+        }
+        if (batch.status === "running") return runBatchLocked(batch);
+        if (batch.status === "complete") return batchSummary(batch);
+      }
+      if (!batch || (batch.status === "blocked" &&
+        batch.targets.length === 0)) {
+        const built = await buildBatchTargets();
+        const now = Date.now();
+        batch = {
+          schema: BATCH_SCHEMA,
+          batchID,
+          issueURL: issue.reference.url,
+          label: typeof options?.label === "string"
+            ? options.label.trim().slice(0, 200)
+            : "",
+          status: built.error ? "blocked" : "running",
+          error: built.error || "",
+          startedAt: now,
+          updatedAt: now,
+          consumptionTimeoutMs,
+          windowId,
+          targets: built.targets,
+        };
+        if (!writeBatch(batch)) {
+          return {
+            schema: BATCH_SCHEMA,
+            batchID,
+            status: "blocked",
+            error: "batch-state-write-failed",
+          };
+        }
+        writeCurrentBatchID(batchID);
+        if (batch.status === "blocked") return batchSummary(batch);
+      }
+      return runBatchLocked(batch);
+    }).finally(() => {
+      batchRunPromise = null;
+    });
+    const result = await batchRunPromise;
+    return result?.error === "batch-lock-unavailable" ||
+      result?.error === "batch-lock-failed"
+      ? {
+        schema: BATCH_SCHEMA,
+        batchID,
+        status: "blocked",
+        error: result.error,
+      }
+      : result;
+  }
+
+  async function resumeCurrentBatch() {
+    if (batchRunPromise) return batchRunPromise;
+    const batchID = readCurrentBatchID();
+    if (!batchID) return null;
+    const current = readBatch(batchID);
+    if (current.error || !current.value) return current.error || null;
+    if (current.value.status !== "running") {
+      return batchSummary(current.value);
+    }
+    batchRunPromise = withBatchLock(batchID, () => {
+      const fresh = readBatch(batchID);
+      if (fresh.error || !fresh.value) {
+        return fresh.error || null;
+      }
+      return runBatchLocked(fresh.value);
+    }).finally(() => {
+      batchRunPromise = null;
+    });
+    return batchRunPromise;
+  }
+
+  function batchStatus() {
+    const batchID = readCurrentBatchID();
+    if (!batchID) return null;
+    const current = readBatch(batchID);
+    return batchSummary(current.value);
+  }
+
   async function sha256(value) {
     const bytes = new TextEncoder().encode(value);
     const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
@@ -8244,6 +9357,27 @@
   }
 
   function taskInstructions(task) {
+    if (task.batch) {
+      const holdLine = task.heartbeat.manualHold === "true"
+        ? "manual_hold=true：heartbeat 保持或核回 PAUSED，禁止清除人工暂停标记。"
+        : task.heartbeat.manualHold === "false"
+          ? "manual_hold=false：可按本任务期望状态处理。"
+          : "manual_hold=unknown：本批次不把它作为投递门禁，但 heartbeat 保持现状，不恢复、不创建、不暂停、不清除；先核登记并在回复中报告 unknown。";
+      return [
+        "[Codex Plus｜Pinned 主管批量单轮任务]",
+        "你是本项目组唯一主管。这是 Codex Plus 从当前安装版 Pinned 区发起的一次性单轮任务；页面只完成投递和 marker 读回，不代表你已经消费、Project 或 heartbeat 已变化、业务已验收。",
+        "先核本项目唯一原 Issue、当前 writer、暂停／unknown、共享现场和本岗位规则，再按现有规则办理一轮。部门主管按部门规则；项目组主管按 Pin 驱动规则。",
+        "本批次只把 manual_hold 从投递前置门禁移除，不删除、不改写、不伪造 manual_hold 及其 reason、time、actor。",
+        holdLine,
+        "只复用现有 Project、Issue、专员和 heartbeat；没有完整登记时 fail closed 并报告缺口，不猜、不建第二个 Project、Issue、专员或 automation。Project 和 heartbeat 的写入仍只由你通过官方入口完成。",
+        "按任务 JSON 的 batch.issueURL 回写本轮结果；不要只留在聊天。同一 targetKey 已处理过时先查当前状态，不重复创建或发送。",
+        "机器字段：requestedDesiredState 指 heartbeat，boardDesiredState 指 Project；registry.status 不是 registered 时只报告缺口，不代写 metadata。",
+        "```json",
+        JSON.stringify(task, null, 2),
+        "```",
+        "回复时请使用说人话技能，重新格式化。",
+      ].join("\n");
+    }
     if (task.action === "unpin") {
       return [
         "[Codex Plus｜项目组 Unpin 暂停任务]",
@@ -8263,7 +9397,9 @@
     }
     const holdLine = task.heartbeat.manualHold === "true"
       ? "manual_hold=true：heartbeat 只能保持或核回 PAUSED，禁止清除人工暂停标记。"
-      : "manual_hold=false：没有人工暂停，可按本任务期望状态处理。";
+      : task.heartbeat.manualHold === "false"
+        ? "manual_hold=false：没有人工暂停，可按本任务期望状态处理。"
+        : "manual_hold=unknown：heartbeat 保持原状，不恢复、不创建、不暂停、不清除；先核登记并报告 unknown。";
     return [
       "[Codex Plus｜项目组 Pin 任务]",
       "你是本项目组唯一主管。页面只完成投递，不代表 Project、Issue、heartbeat 或列已创建、已启用或已接受。",
@@ -8504,12 +9640,22 @@
       targetThreadID: record.supervisorThreadID,
       expectedCWD: normalizePath(thread?.cwd),
       expectedRepository: record.repository,
+      ...(task.batch
+        ? {
+          targetProjectGroupID: record.projectGroupID,
+          batchID: task.batch.batchID,
+        }
+        : {}),
       idempotencyKey: task.idempotencyKey,
       title: task.action === "unpin"
         ? `Codex Plus 项目组 Unpin 任务｜${record.repository}`
-        : `Codex Plus 项目组 Pin 任务｜${record.repository}`,
+        : task.batch
+          ? `Codex Plus Pinned 单轮任务｜${record.repository}`
+          : `Codex Plus 项目组 Pin 任务｜${record.repository}`,
       message,
-      issueURL: record.projectIssue?.url || record.registrySource,
+      issueURL: task.batch?.issueURL ||
+        record.projectIssue?.url ||
+        record.registrySource,
     });
     const phase = result?.status === "delivered"
       ? "sent"
@@ -8526,6 +9672,7 @@
 
   async function buildTask(record, action, coverage, lifecycle) {
     const revision = await factRevision(record);
+    const registryStatus = record.registryStatus ?? "registered";
     const idempotencyKey =
       `cp-pin-v2:${await sha256([
         record.projectGroupID,
@@ -8538,7 +9685,9 @@
       ? "PAUSED"
       : record.manualHold === "true"
         ? "PAUSED"
-        : "ACTIVE";
+        : record.manualHold === "false"
+          ? "ACTIVE"
+          : "UNCHANGED";
     const heartbeat = {
       automationID: record.heartbeatAutomationID || null,
       rrule: action === "unpin"
@@ -8602,6 +9751,8 @@
         absenceConfirmed: record.githubProject.absenceConfirmed,
         owner: record.githubProject.reference?.owner ??
           record.githubProjectOwner,
+        creationAllowed: registryStatus === "registered" &&
+          record.githubProject.absenceConfirmed === true,
       },
       heartbeat: {
         ...heartbeat,
@@ -8614,19 +9765,26 @@
       },
       projectIssue: {
         reference: record.projectIssue?.reference ?? null,
-        mode: "create-or-reuse",
+        mode: registryStatus === "registered"
+          ? "create-or-reuse"
+          : "report-gap",
       },
       registryWriteback: {
         projectKey: "codex_plus_github_project",
         projectIssueKey: "codex_plus_project_issue",
         heartbeatAutomationIDKey: "codex_plus_heartbeat_automation_id",
-        mode: action === "pin" ? "write-after-readback" : "preserve",
+        mode: action === "pin" &&
+          registryStatus === "registered"
+          ? "write-after-readback"
+          : "preserve",
       },
       execution: {
         mode: "direct-or-single-specialist",
         specialistLimit: 1,
       },
-      boardDesiredState: "CREATE_OR_REUSE",
+      boardDesiredState: registryStatus === "registered"
+        ? "CREATE_OR_REUSE"
+        : "REUSE_ONLY",
     };
   }
 
@@ -8660,14 +9818,6 @@
       return {
         phase: "blocked",
         error: "runtime-disposed",
-        task: null,
-        receipt: null,
-      };
-    }
-    if (action === "pin" && record.manualHold === "unknown") {
-      return {
-        phase: "blocked",
-        error: "manual_hold_unknown",
         task: null,
         receipt: null,
       };
@@ -9084,6 +10234,11 @@
       }
       registryCache.invalid = registry.invalid;
       lastRefreshAt = Date.now();
+      void resumeCurrentBatch().catch(error => {
+        lastBatchError = error instanceof Error
+          ? error.message
+          : String(error ?? "batch-resume-failed");
+      });
       return status();
     } catch (error) {
       if (run === generation && !disposed) {
@@ -9161,6 +10316,8 @@
       peerCount: peerWindows.size,
       lastRefreshAt,
       invalid: registryCache.invalid,
+      batchError: lastBatchError,
+      batch: batchStatus(),
       projects: projects.map(project => ({
         ...project,
         windows: project.coverage?.windows ?? [],
@@ -9244,6 +10401,9 @@
     protocol: PROTOCOL,
     status,
     refresh,
+    startBatch,
+    resumeBatch: resumeCurrentBatch,
+    batchStatus,
     dispose,
   };
   globalThis.__codexPlusPinProjectBoard = api;

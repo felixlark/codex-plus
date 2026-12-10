@@ -54,7 +54,7 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 - 打开专员任务时，优先按当前线程的已登记标题绑定打开唯一主 Issue 详情。绑定明确缺失时，十部门项目按已核实的项目名到规范仓映射选仓库，并核对规范仓确实挂在该项目；Cabinet 这类 ChatGPT-backed 项目还要核对本地项目、provider 项目和线程顺序三项绑定。普通项目只有在原生项目组真实包含当前线程且仓库解析唯一时才打开。没有可信项目组、仓库有歧义或绑定冲突时保持失败关闭。右侧已有会话时只采用主区线程身份，不替换右栏标签或内容。
 - 在 Projects 下方显示“贪吃蛇”入口。
 - 点击项目行里的“新建任务 / 新聊天”后，等 Codex 真正建立任务，再自动触发 `Command+T` 分屏。
-- 项目组主管进入 Pinned 区后，按项目组登记 metadata 的 `codex_plus_supervisor_thread_id` 找到唯一主管任务，生成 `codex-plus.project-pin-board/v1` 结构化任务并通过统一 CDP/UI 入口投递；支持 Pin / Unpin、多窗口并集、重复 Pin/重载幂等和 `manual_hold` fail closed。页面只记录注入与 marker 读回 receipt，不把投递写成 Project、Issue、heartbeat 或列已创建。
+- 项目组主管进入 Pinned 区后，按项目组登记 metadata 的 `codex_plus_supervisor_thread_id` 找到唯一主管任务，生成 `codex-plus.project-pin-board/v1` 结构化任务并通过统一 CDP/UI 入口投递；支持 Pin / Unpin、多窗口并集、重复 Pin/重载幂等，以及从真实 Pinned 区读取分母的一次性批次 `startBatch({batchID, issueURL})`。页面只记录注入与 marker 读回 receipt，不把投递写成 Project、Issue、heartbeat 或列已创建。
 
 Codex 的空白新任务落地页本身不接受 `Command+T`；因此自动分屏会等首条任务建立后再执行，不会在空白页硬发无效按键。
 等待期间，Codex 在切换新任务时产生的内部导航点击不会取消分屏；只有用户在新任务落地前明确切到其它任务才会取消。
@@ -79,7 +79,7 @@ Codex 的空白新任务落地页本身不接受 `Command+T`；因此自动分�
 
 多窗口记录按 `codex-plus.pin-board.v1.window.<projectGroupID>:<windowId>` 分键写入，避免整对象读改写互相覆盖。每个运行本 runtime 的受管页面每 5 秒写一次观察，15 秒未更新即过期；离窗、重载、`thread/read` 失败或身份不符写 `pinned=null` 和对应证据，不伪造 Unpin。正常离场记录在 15 秒内仍阻断暂停，过期后可判定为已离场；崩溃留下的非离场过期记录继续使 coverage 保持 partial。决定暂停前，页面通过 `BroadcastChannel` 向所有已知 runtime 窗口发出带 `requestId` 的新鲜观察请求；任一有项目记录的窗口不回复、身份不符或返回 unknown，就不暂停。仅当所有已登记且存活的 runtime 窗口明确 Unpin 才允许暂停。没有官方窗口枚举入口时，coverage 的 `scope=registered-runtime-windows` 只代表已加载本 runtime 的窗口，不能外推为操作系统全部窗口；注入任务同时带 `coverageScope`。项目级 Web Lock 串行化同一 action 的 ledger 读写和投递，锁不可用时 fail closed。
 
-`manual_hold` 只从上述项目 metadata 读取，页面不写这个字段。Pin 遇到 `true` 或 `unknown` 都不恢复 heartbeat；`true` 可以核回 PAUSED，`unknown` 直接 fail closed。Unpin 可以请求 PAUSED，但不得写、清或覆盖 `manual_hold`。
+`manual_hold` 只从上述项目 metadata 读取，页面不写这个字段。`manual_hold` 不再作为投递前置门禁：`true` 和 `unknown` 都会投递单轮任务，但都不恢复或创建 heartbeat；`true` 可以核回 PAUSED，`unknown` 保持原状并在任务里报告。Unpin 可以请求 PAUSED，但不得写、清或覆盖 `manual_hold`。缺字段、身份重复或 Project 归属不唯一仍按身份错误 fail closed。
 
 `heartbeat.createAllowed` 仅在 Pin、`manual_hold=false` 且没有既有 automation ID 时为 `true`。其他情况，包括 Unpin，任务都不得创建 heartbeat。Pin 的 `requestedDesiredState` 只表示 heartbeat 期望状态，`boardDesiredState` 只表示 Project 处理方式。
 
@@ -89,7 +89,9 @@ Unpin 是 heartbeat-only 任务：只允许把已登记的唯一 heartbeat 从 A
 
 Pin/Unpin 幂等键按生命周期代次生成。当前转移保存在 `codex-plus.pin-board.v2.state.<projectGroupID>`，含 `generation`、`transitionID`、`factRevision`、`key`、完整 `message`/`task` 和最近 20 条 `history`；键为 `cp-pin-v2:<sha256(projectGroupID, supervisorThreadID, action, generation, factRevision)>`。同一 action 与同一 `factRevision` 在刷新、重载、重复观察和失败重试时复用同一记录、原 key 和原正文，不重新生成 `observedAt`；只有 action 或事实版本变化才递增 generation 并生成新 key。`pin → unpin → pin → unpin` 应得到四个互不冲突的 key。旧 `codex-plus.pin-board.v1.dispatch.<projectGroupID>` 只读保留：已送达且 factRevision 匹配的 v1 记录直接采纳为 generation 1 且不重发；`queue`／`turn` 或未知旧回执继续 `unknown(legacy_delivery_unverified)`；v1 `idempotency_conflict` 原样保留为 generation 1 的失败历史，新任务从 generation 2 起使用 v2 key。v1 记录和 relay ledger 都不覆盖、不删除、不改写成成功。
 
-投递统一调用 `globalThis.__codexPlusSupervisorRelay.deliver(payload)`；Pin 不再按 active/idle 分支，也不调用 `thread/queue/add`、`thread/resume` 或 `turn/start`。投递先用本地 ledger 记 `sending`，再从目标正文的 `data-user-message-bubble` 读回同一 marker。只有 marker 与恢复原现场都成功时返回 `delivered`；发送或读回不唯一、页面重载、CDP 桥不可用和恢复失败保留 `unknown`。同一 `idempotencyKey` 重放只返回已存结果，不重复注入。结果回写 ledger 失败时不把内存成功当持久回执。`globalThis.__codexPlusPinProjectBoard.status()` 可读回版本、协议、当前窗口、项目观察、coverage、peer channel 和投递 receipt。
+批次状态保存在 `codex-plus.pin-board.batch.v1.<batchID>`，包含批次分母快照、逐目标身份证据、目标 key、relay receipt、消费检查和最近状态。批次 key 由调用方显式传入并在重载后复用；目标 key 为 `cp-pin-batch-v1:<sha256(batchID, targetThreadID, projectGroupID, repository)>`。同一批次重复刷新、重载、断线恢复、延迟投递和重入都复用原目标 key，不重发；新批次必须显式使用新 `batchID`。分母从真实安装版 Pinned section 读取，逐目标用 `thread/read` 和 `project/list` 核 supervisor thread ID、projectGroupID、repository、cwd、主管标题、顶层来源和唯一 writer；标题不参与身份识别，重复 Project 根或重复主管 fail closed。投递后通过 `thread/turns/list` 回读 marker 所在 turn，区分 `started`、`completed`、`unknown`，不把 marker 读回写成主管已消费或业务已验收。
+
+投递统一调用 `globalThis.__codexPlusSupervisorRelay.deliver(payload)`；Pin 和批次都不按 active/idle 分支，也不调用 `thread/queue/add`、`thread/resume` 或 `turn/start`。投递先用本地 ledger 记 `sending`，再从目标正文的 `data-user-message-bubble` 读回同一 marker。只有 marker 与恢复原现场都成功时返回 `delivered`；发送或读回不唯一、页面重载、CDP 桥不可用和恢复失败保留 `unknown`。同一 `idempotencyKey` 重放只返回已存结果，不重复注入。结果回写 ledger 失败时不把内存成功当持久回执。`globalThis.__codexPlusPinProjectBoard.status()` 可读回版本、协议、当前窗口、项目观察、coverage、peer channel、批次状态和投递 receipt；`startBatch()` 返回本次批次的分母、逐目标阶段和消费检查结果。
 
 ## 主管 CDP 投递入口
 
