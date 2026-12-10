@@ -9370,7 +9370,7 @@
         "本批次只把 manual_hold 从投递前置门禁移除，不删除、不改写、不伪造 manual_hold 及其 reason、time、actor。",
         holdLine,
         "只复用现有 Project、Issue、专员和 heartbeat；没有完整登记时 fail closed 并报告缺口，不猜、不建第二个 Project、Issue、专员或 automation。Project 和 heartbeat 的写入仍只由你通过官方入口完成。",
-        "按任务 JSON 的 batch.issueURL 回写本轮结果；不要只留在聊天。同一 targetKey 已处理过时先查当前状态，不重复创建或发送。",
+        "回写本项目原 Issue／PR（没有登记时写清缺口）；batch.issueURL 只作本批次溯源，不替代你的原案，也不要只留在聊天。同一 targetKey 已处理过时先查当前状态，不重复创建或发送。",
         "机器字段：requestedDesiredState 指 heartbeat，boardDesiredState 指 Project；registry.status 不是 registered 时只报告缺口，不代写 metadata。",
         "```json",
         JSON.stringify(task, null, 2),
