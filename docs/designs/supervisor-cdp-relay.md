@@ -49,7 +49,7 @@ globalThis.__codexPlusSupervisorRelay.deliver({
 7. 通过同一 composer 的现有编辑器控制器写入稳定 marker；没有控制器时只用当前空 composer 的原生插入回退。等待文本在浏览器换行归一化后与注入内容一致。
 8. 发送前重新取得目标 composer，核对 editor/root 仍连接、仍属于本轮注入，且文本未变化。React 重挂载或旧 editor 失联时返回 `target_composer_replaced`，不对旧 fiber 调 `onSubmit`；切换动画中旧 composer 短暂可见不影响已确认的目标 composer。
 9. 优先在同一 composer root 内寻找唯一、可见、可用的原生 `Send` 或 `发送` 按钮并点击一次。宿主没有可见发送按钮、但同一 composer 暴露原生 `onSubmit` 且 `submitReady` 不为 false 时，调用该 `onSubmit`；不点击 0×0 隐藏按钮。
-10. 在主区内统计所有 `[data-user-message-bubble]` 对本次 marker 的精确包含次数。只有恰好一处匹配才返回 `delivered`；0 处是 `unknown(message_readback_unconfirmed)`，多于一处是 `unknown(marker_duplicate)`。
+10. 在主区内统计普通 `[data-user-message-bubble]` 和运行中排队消息的原生 `[role="group"][aria-label^="Preview queued message"]` 对本次 marker 的精确包含次数。只有恰好一处匹配才返回 `delivered`；0 处是 `unknown(message_readback_unconfirmed)`，多于一处是 `unknown(marker_duplicate)`。
 11. 切回原线程，核对原草稿文本和 composer root 内附件身份仍在；恢复原 section 状态和 sidebar 内外层 scroll。任一恢复失败都返回 `unknown`，不能只因文本一致就算恢复成功。
 
 marker：
@@ -68,6 +68,7 @@ ledger key 为 `codex-plus.supervisor-relay.v1.ledger.<digest>`。在注入前�
 - 相同 key、不同 payload：`blocked(idempotency_conflict)`。
 - 上一页留下 `sending`：下次读取返回 `unknown(interrupted_delivery)`，不重发。
 - 主区内已读到唯一正文 marker：`delivered` 并补写 ledger；同一 marker 出现多处时不补 ledger，返回 `blocked(marker_duplicate)`。
+- 主管线程正在运行、任务显示为 queued/Steer 预览时，按同一原生预览节点读回唯一 marker。
 - 点击原生发送后没有 marker：`unknown(message_readback_unconfirmed)`，同 key 不再重发。
 - 点击原生发送后 marker 出现多处：`unknown(marker_duplicate)`，同 key 不再重发。
 - 发送或 marker 成功但原现场恢复失败：`unknown`，receipt 保留 `messageReadback=true`。

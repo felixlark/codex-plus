@@ -309,6 +309,8 @@ async function installFixture(cdp, {
   originalAttachmentReturnLabel = '',
   duplicateReadbackOnSend = false,
   exposeStaleTransition = false,
+  spaceBeforeURLAfterSetText = false,
+  queuedReadback = false,
   bridgeAvailable = true,
 } = {}) {
   await cdp.evaluate(`(() => {
@@ -352,6 +354,8 @@ async function installFixture(cdp, {
         originalAttachmentReturnLabel,
         duplicateReadbackOnSend,
         exposeStaleTransition,
+        spaceBeforeURLAfterSetText,
+        queuedReadback,
       })},
     };
     const state = globalThis.__relayTest;
@@ -540,12 +544,25 @@ async function installFixture(cdp, {
       state.sendClicks += 1;
       const text = currentEditor.innerText;
       if (!state.config.suppressReadback) {
-        const copies = state.config.duplicateReadbackOnSend ? 2 : 1;
-        for (let index = 0; index < copies; index += 1) {
-          const bubble = document.createElement('div');
-          bubble.setAttribute('data-user-message-bubble', 'true');
-          bubble.textContent = text;
-          document.querySelector('#messages').append(bubble);
+        if (state.config.queuedReadback) {
+          const preview = document.createElement('div');
+          preview.setAttribute('role', 'group');
+          preview.setAttribute(
+            'aria-label',
+            'Preview queued message 1: ' + text.slice(0, 80)
+          );
+          const body = document.createElement('div');
+          body.textContent = text;
+          preview.append(body);
+          document.querySelector('#messages').append(preview);
+        } else {
+          const copies = state.config.duplicateReadbackOnSend ? 2 : 1;
+          for (let index = 0; index < copies; index += 1) {
+            const bubble = document.createElement('div');
+            bubble.setAttribute('data-user-message-bubble', 'true');
+            bubble.textContent = text;
+            document.querySelector('#messages').append(bubble);
+          }
         }
       }
       state.drafts[state.currentThreadID] = '';
@@ -570,7 +587,10 @@ async function installFixture(cdp, {
         },
         setInputActive() {},
         setText(text) {
-          editor.textContent = text;
+          const rendered = state.config.spaceBeforeURLAfterSetText
+            ? text.replace('https://', ' https://')
+            : text;
+          editor.textContent = rendered;
           updateSend();
           if (state.config.remountAfterInject && !state.remounted) {
             state.remounted = true;
@@ -579,7 +599,7 @@ async function installFixture(cdp, {
             const cloneEditor = clone.querySelector(
               '[data-codex-composer][role="textbox"]'
             );
-            cloneEditor.textContent = text;
+            cloneEditor.textContent = rendered;
             const cloneSend = clone.querySelector('[data-composer-send]');
             cloneSend.hidden = false;
             oldRoot.style.cssText =
@@ -761,6 +781,9 @@ async function fixtureState(cdp) {
       bubbles: [...main.querySelectorAll(
         '[data-user-message-bubble]'
       )].map(node => node.innerText),
+      queuedMessages: [...main.querySelectorAll(
+        '[role="group"][aria-label^="Preview queued message"]'
+      )].map(node => node.innerText),
       rightPanelText: document.querySelector(
         '[data-app-shell-focus-area="right-panel"]'
       )?.innerText ?? '',
@@ -860,6 +883,28 @@ test('a transient second visible composer does not block the target send', async
   assert.equal(state.editorText, '保留这段未发送内容');
   assert.equal(state.bubbles.length, 1);
   assert.match(state.bubbles[0], /codex-plus-supervisor-relay/u);
+});
+
+test('controller-rendered spacing and queued preview still deliver', async t => {
+  const cdp = await launchPage(t);
+  await installFixture(cdp, {
+    useComposerBridge: true,
+    spaceBeforeURLAfterSetText: true,
+    queuedReadback: true,
+  });
+  const result = await deliver(cdp, payload({
+    idempotencyKey: 'cp-relay-test:autolink-spacing',
+  }));
+  assert.equal(result.status, 'delivered', JSON.stringify(result));
+  const state = await fixtureState(cdp);
+  assert.equal(state.sendClicks, 1);
+  assert.equal(state.currentThreadID, ORIGINAL_ID);
+  assert.equal(state.queuedMessages.length, 1);
+  assert.match(state.queuedMessages[0], / https:\/\/github\.com\/felixlark\/codex-plus\/issues\/95/u);
+  assert.match(state.queuedMessages[0], new RegExp(result.marker.replace(
+    /[.*+?^${}()|[\]\\]/gu,
+    '\\$&',
+  )));
 });
 
 test('target draft blocks injection and preserves both drafts', async t => {

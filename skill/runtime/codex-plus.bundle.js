@@ -6435,7 +6435,7 @@
   }
 
   function comparableEditorText(value) {
-    return normalizedEditorText(value).replace(/\s+/gu, " ").trim();
+    return normalizedEditorText(value).replace(/\s+/gu, "");
   }
 
   function sameEditorText(left, right) {
@@ -6695,7 +6695,8 @@
       return {state: "unconfirmed", count: 0, error: main.error};
     }
     const count = [...main.area.querySelectorAll(
-      "[data-user-message-bubble]"
+      '[data-user-message-bubble], ' +
+      '[role="group"][aria-label^="Preview queued message"]'
     )].filter(bubble =>
       String(bubble.innerText ?? bubble.textContent ?? "")
         .includes(marker)
@@ -7052,6 +7053,9 @@
           error: replaced
             ? "target_composer_replaced"
             : "page_changed_before_send",
+          detail: replaced
+            ? null
+            : textMismatch(editorText(editor), text),
           receipt: {
             kind: "managed-page-cdp-ui",
             targetThreadID: payload.targetThreadID,
