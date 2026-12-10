@@ -85,7 +85,11 @@ ledger key 为 `codex-plus.supervisor-relay.v1.ledger.<digest>`。在注入前�
 
 同一项目组、同一 idempotencyKey 的旧 `queue`／`turn` dispatch receipt 视为旧传输已收到过任务：新 Pin runtime 返回 `unknown(legacy_delivery_unverified)`，保留原 receipt、ID 和 ledger，不写新 transport，也不在 `RETRY_MS` 后自动改走 CDP relay。只有人工对账并明确清理旧记录后才继续。
 
-Pin 首次投递时把稳定任务正文写入 dispatch ledger；同 key 重试复用该正文，不让 `observedAt` 等观察字段改变 relay payloadHash。`relay.deliver` 返回 unknown 或抛异常后，重试仍使用同一正文。
+生命周期状态保存在 `codex-plus.pin-board.v2.state.<projectGroupID>`，当前转移记录 `generation`、`transitionID`、`factRevision`、`key`、完整 `message`／`task` 和最近 20 条 `history`。key 为 `cp-pin-v2:<sha256(projectGroupID, supervisorThreadID, action, generation, factRevision)>`。同一 action 与同一 factRevision 在刷新、重载、重复观察和失败重试时复用原记录、原 key 和原正文，不重新生成 `observedAt`，因此 relay payloadHash 不变；action 或事实版本变化才递增 generation 并生成新 key。`pin → unpin → pin → unpin` 得到四个互不冲突的 key。
+
+旧 `codex-plus.pin-board.v1.dispatch.<projectGroupID>` 只读保留。已送达、factRevision 匹配的 v1 记录采纳为 generation 1，沿用原 key／正文／receipt，不重发。`queue`／`turn` 或未知旧回执继续返回 `unknown(legacy_delivery_unverified)`，不转成 delivered，也不自动改走 CDP relay。v1 `idempotency_conflict` 原样保留，作为 generation 1 的失败历史；新任务从 generation 2 起用 v2 key。v1 记录和 relay ledger 都不覆盖、不删除、不改写成成功。
+
+`relay.deliver` 返回 unknown 或抛异常后，重试仍使用同一正文。
 
 没有 `codex_plus_project_issue` 时，`codex_plus_registry_source` 必须是同一 repository 下的 GitHub Issue URL；否则在项目登记阶段 fail closed，不进入 relay。已有合法 project Issue 时，registry source 只作来源记录。
 

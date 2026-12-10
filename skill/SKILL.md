@@ -87,6 +87,8 @@ Unpin 是 heartbeat-only 任务：只允许把已登记的唯一 heartbeat 从 A
 
 主管任务负责创建或复用唯一项目 Issue，并按项目规则直接执行或只创建一个专员。Project、项目 Issue 和新建 heartbeat 确认后，主管用官方项目组 metadata 入口写回 `codex_plus_github_project`、`codex_plus_project_issue` 和 `codex_plus_heartbeat_automation_id` 并读回；页面只读登记，不代替写回。
 
+Pin/Unpin 幂等键按生命周期代次生成。当前转移保存在 `codex-plus.pin-board.v2.state.<projectGroupID>`，含 `generation`、`transitionID`、`factRevision`、`key`、完整 `message`/`task` 和最近 20 条 `history`；键为 `cp-pin-v2:<sha256(projectGroupID, supervisorThreadID, action, generation, factRevision)>`。同一 action 与同一 `factRevision` 在刷新、重载、重复观察和失败重试时复用同一记录、原 key 和原正文，不重新生成 `observedAt`；只有 action 或事实版本变化才递增 generation 并生成新 key。`pin → unpin → pin → unpin` 应得到四个互不冲突的 key。旧 `codex-plus.pin-board.v1.dispatch.<projectGroupID>` 只读保留：已送达且 factRevision 匹配的 v1 记录直接采纳为 generation 1 且不重发；`queue`／`turn` 或未知旧回执继续 `unknown(legacy_delivery_unverified)`；v1 `idempotency_conflict` 原样保留为 generation 1 的失败历史，新任务从 generation 2 起使用 v2 key。v1 记录和 relay ledger 都不覆盖、不删除、不改写成成功。
+
 投递统一调用 `globalThis.__codexPlusSupervisorRelay.deliver(payload)`；Pin 不再按 active/idle 分支，也不调用 `thread/queue/add`、`thread/resume` 或 `turn/start`。投递先用本地 ledger 记 `sending`，再从目标正文的 `data-user-message-bubble` 读回同一 marker。只有 marker 与恢复原现场都成功时返回 `delivered`；发送或读回不唯一、页面重载、CDP 桥不可用和恢复失败保留 `unknown`。同一 `idempotencyKey` 重放只返回已存结果，不重复注入。结果回写 ledger 失败时不把内存成功当持久回执。`globalThis.__codexPlusPinProjectBoard.status()` 可读回版本、协议、当前窗口、项目观察、coverage、peer channel 和投递 receipt。
 
 ## 主管 CDP 投递入口

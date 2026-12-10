@@ -20,6 +20,8 @@ const PROJECT_ID = '01a1bf6d-8434-7b71-ba1d-ab9953caa5f0';
 const THREAD_ID = '01a23a76-7603-7041-90de-8e31b94dfe14';
 const ROOT = '/Users/longbiao/Projects/codex-plus';
 const REPOSITORY = 'felixlark/codex-plus';
+const LIFECYCLE_KEY = `codex-plus.pin-board.v2.state.${PROJECT_ID}`;
+const LEGACY_KEY = `codex-plus.pin-board.v1.dispatch.${PROJECT_ID}`;
 
 function metadata(overrides = {}) {
   return {
@@ -272,6 +274,7 @@ async function installFixture(cdp, {
       requests: [],
       relayPayloads: {},
       dispatchWrites: 0,
+      stateWrites: 0,
       config: ${JSON.stringify({
         projects: projects ?? [projectData],
         thread: threadData,
@@ -385,9 +388,15 @@ async function installFixture(cdp, {
     const originalSetItem = Storage.prototype.setItem;
     Storage.prototype.setItem = function(key, value) {
       const state = globalThis.__pinTest;
-      if (String(key).startsWith('codex-plus.pin-board.v1.dispatch.')) {
-        const next = state.dispatchWrites + 1;
-        state.dispatchWrites = next;
+      const keyText = String(key);
+      const legacy =
+        keyText.startsWith('codex-plus.pin-board.v1.dispatch.');
+      const lifecycle =
+        keyText.startsWith('codex-plus.pin-board.v2.state.');
+      if (legacy || lifecycle) {
+        const counter = legacy ? 'dispatchWrites' : 'stateWrites';
+        const next = state[counter] + 1;
+        state[counter] = next;
         let phase = '';
         try {
           phase = JSON.parse(value).phase ?? '';
@@ -434,6 +443,15 @@ async function state(cdp) {
 
 async function requests(cdp) {
   return cdp.evaluate('globalThis.__pinTest.requests');
+}
+
+async function setPinned(cdp, pinned) {
+  await cdp.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(pinnedDOM(pinned))};
+    globalThis.__pinTest.config.thread.section = ${
+      pinned ? JSON.stringify(thread().section) : 'null'
+    };
+  })()`);
 }
 
 function taskFromRequest(request) {
@@ -496,7 +514,9 @@ test('Pin sends one structured task and duplicate refresh does not resend', asyn
   assert.equal(task.execution.mode, 'direct-or-single-specialist');
   assert.equal(task.coverage, 'complete');
   assert.match(task.factRevision, /^sha256:[0-9a-f]{64}$/u);
-  assert.match(task.idempotencyKey, /^cp-pin-v1:[0-9a-f]{64}$/u);
+  assert.match(task.idempotencyKey, /^cp-pin-v2:[0-9a-f]{64}$/u);
+  assert.equal(task.lifecycle.generation, 1);
+  assert.equal(task.lifecycle.transitionID, 'g1');
   assert.equal(
     starts[0].params.clientUserMessageId,
     task.idempotencyKey,
@@ -540,6 +560,223 @@ test('reload keeps the same dispatch key and does not resend', async t => {
     dispatchRequests(after)[0].params.clientUserMessageId,
     dispatchRequests(before)[0].params.clientUserMessageId,
   );
+});
+
+test('Pin, Unpin, Pin and Unpin each dispatch a new lifecycle key', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp);
+  const actions = ['pin', 'unpin', 'pin', 'unpin'];
+  for (let index = 0; index < actions.length; index += 1) {
+    if (index > 0) {
+      await setPinned(cdp, actions[index] === 'pin');
+      await cdp.evaluate(
+        'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+      );
+    }
+    const wanted = index + 1;
+    await waitFor(async () =>
+      dispatchRequests(await requests(cdp)).length === wanted &&
+      (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+    );
+    const result = await state(cdp);
+    assert.equal(result.projects[0].dispatch.error, '');
+    assert.equal(result.projects[0].dispatch.generation, wanted);
+  }
+
+  const starts = dispatchRequests(await requests(cdp));
+  assert.equal(starts.length, 4);
+  const tasks = starts.map(taskFromRequest);
+  assert.deepEqual(tasks.map(task => task.action), actions);
+  assert.deepEqual(
+    tasks.map(task => task.lifecycle.generation),
+    [1, 2, 3, 4],
+  );
+  assert.deepEqual(
+    tasks.map(task => task.lifecycle.transitionID),
+    ['g1', 'g2', 'g3', 'g4'],
+  );
+  assert.equal(new Set(tasks.map(task => task.idempotencyKey)).size, 4);
+  assert.ok(tasks.every(task =>
+    /^cp-pin-v2:[0-9a-f]{64}$/u.test(task.idempotencyKey)
+  ));
+
+  const lifecycle = await cdp.evaluate(`JSON.parse(localStorage.getItem(
+    ${JSON.stringify(LIFECYCLE_KEY)}
+  ))`);
+  assert.equal(lifecycle.generation, 4);
+  assert.equal(lifecycle.action, 'unpin');
+  assert.deepEqual(lifecycle.history.map(item => item.action), [
+    'pin',
+    'unpin',
+    'pin',
+  ]);
+  assert.deepEqual(lifecycle.history.map(item => item.generation), [1, 2, 3]);
+  assert.deepEqual(
+    lifecycle.history.map(item => item.key),
+    tasks.slice(0, 3).map(task => task.idempotencyKey),
+  );
+});
+
+test('same lifecycle state reuses the exact key and payload', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp);
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  const first = dispatchRequests(await requests(cdp));
+  assert.equal(first.length, 1);
+  const key = first[0].params.clientUserMessageId;
+  const message = first[0].params.input[0].text;
+  const task = taskFromRequest(first[0]);
+
+  await wait(120);
+  for (let index = 0; index < 3; index += 1) {
+    await cdp.evaluate(
+      'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+    );
+  }
+  await cdp.evaluate('globalThis.__codexPlusPinProjectBoard.dispose()');
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => (await state(cdp)).installed === true);
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await wait(150);
+
+  const after = dispatchRequests(await requests(cdp));
+  assert.equal(after.length, 1);
+  assert.equal(after[0].params.clientUserMessageId, key);
+  assert.equal(after[0].params.input[0].text, message);
+  const lifecycle = await cdp.evaluate(`JSON.parse(localStorage.getItem(
+    ${JSON.stringify(LIFECYCLE_KEY)}
+  ))`);
+  assert.equal(lifecycle.key, key);
+  assert.equal(lifecycle.generation, 1);
+  assert.equal(lifecycle.message, message);
+  assert.equal(lifecycle.task.observedAt, task.observedAt);
+});
+
+test('a delivered v1 dispatch is adopted without a new send', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp);
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  const [first] = dispatchRequests(await requests(cdp));
+  const original = first.params.input[0].text;
+  const v1Key = `cp-pin-v1:${'1'.repeat(64)}`;
+  const adopted = {...taskFromRequest(first), idempotencyKey: v1Key};
+  const v1Message = original.replace(
+    /```json\n[\s\S]*?\n```/u,
+    `\`\`\`json\n${JSON.stringify(adopted, null, 2)}\n\`\`\``,
+  );
+
+  await cdp.evaluate(`(() => {
+    localStorage.setItem(
+      ${JSON.stringify(LEGACY_KEY)},
+      JSON.stringify({
+        key: ${JSON.stringify(v1Key)},
+        action: 'pin',
+        phase: 'sent',
+        at: Date.now(),
+        message: ${JSON.stringify(v1Message)},
+        receipt: {
+          kind: 'managed-page-cdp-ui',
+          id: ${JSON.stringify(first.params.clientUserMessageId)},
+          messageReadback: true,
+        },
+        error: '',
+      })
+    );
+    localStorage.removeItem(${JSON.stringify(LIFECYCLE_KEY)});
+    globalThis.__pinTest.requests = [];
+    globalThis.__pinTest.dispatchWrites = 0;
+    globalThis.__pinTest.stateWrites = 0;
+  })()`);
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+
+  assert.equal(dispatchRequests(await requests(cdp)).length, 0);
+  const result = await state(cdp);
+  assert.equal(result.projects[0].dispatch.idempotencyKey, v1Key);
+  assert.equal(result.projects[0].dispatch.generation, 1);
+  assert.equal(await cdp.evaluate('globalThis.__pinTest.dispatchWrites'), 0);
+  const storedLegacy = await cdp.evaluate(`JSON.parse(localStorage.getItem(
+    ${JSON.stringify(LEGACY_KEY)}
+  ))`);
+  assert.equal(storedLegacy.message, v1Message);
+  assert.equal(storedLegacy.phase, 'sent');
+  const lifecycle = await cdp.evaluate(`JSON.parse(localStorage.getItem(
+    ${JSON.stringify(LIFECYCLE_KEY)}
+  ))`);
+  assert.equal(lifecycle.key, v1Key);
+  assert.equal(lifecycle.phase, 'sent');
+  assert.equal(lifecycle.receipt.messageReadback, true);
+  assert.equal(lifecycle.migratedFromV1.key, v1Key);
+  assert.equal(lifecycle.migratedFromV1.phase, 'sent');
+});
+
+test('a conflicting v1 failure keeps its record and retries under a new key', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp);
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  const [first] = dispatchRequests(await requests(cdp));
+  const v1Key = `cp-pin-v1:${'2'.repeat(64)}`;
+  const legacy = {
+    key: v1Key,
+    action: 'pin',
+    phase: 'failed',
+    at: Date.now(),
+    message: 'stale conflicting payload',
+    receipt: null,
+    error: 'idempotency_conflict',
+  };
+  await cdp.evaluate(`(() => {
+    localStorage.setItem(
+      ${JSON.stringify(LEGACY_KEY)},
+      ${JSON.stringify(JSON.stringify(legacy))}
+    );
+    localStorage.removeItem(${JSON.stringify(LIFECYCLE_KEY)});
+    globalThis.__pinTest.requests = [];
+    globalThis.__pinTest.dispatchWrites = 0;
+    globalThis.__pinTest.stateWrites = 0;
+  })()`);
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await waitFor(async () =>
+    dispatchRequests(await requests(cdp)).length === 1 &&
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+
+  const [retry] = dispatchRequests(await requests(cdp));
+  const retryTask = taskFromRequest(retry);
+  assert.notEqual(retryTask.idempotencyKey, v1Key);
+  assert.match(retryTask.idempotencyKey, /^cp-pin-v2:[0-9a-f]{64}$/u);
+  assert.equal(retryTask.lifecycle.generation, 2);
+  assert.equal(first.params.clientUserMessageId === retryTask.idempotencyKey,
+    false);
+  const storedLegacy = await cdp.evaluate(`JSON.parse(localStorage.getItem(
+    ${JSON.stringify(LEGACY_KEY)}
+  ))`);
+  assert.deepEqual(storedLegacy, legacy);
+  const lifecycle = await cdp.evaluate(`JSON.parse(localStorage.getItem(
+    ${JSON.stringify(LIFECYCLE_KEY)}
+  ))`);
+  assert.equal(lifecycle.generation, 2);
+  assert.equal(lifecycle.key, retryTask.idempotencyKey);
+  assert.equal(lifecycle.migratedFromV1.key, v1Key);
+  assert.equal(lifecycle.migratedFromV1.error, 'idempotency_conflict');
+  assert.deepEqual(lifecycle.history.map(item => item.generation), [1]);
+  assert.equal(lifecycle.history[0].key, v1Key);
+  assert.equal(lifecycle.history[0].phase, 'failed');
+  assert.equal(lifecycle.history[0].error, 'idempotency_conflict');
 });
 
 test('a fresh peer snapshot overrides a stale false and pause runs once', async t => {
@@ -822,12 +1059,17 @@ test('a thrown relay retry reuses the original task body', async t => {
   const body = starts[0].params.input[0].text;
   const beforeRetry = starts.length;
   const stored = await cdp.evaluate(`JSON.parse(localStorage.getItem(
-    ${JSON.stringify(`codex-plus.pin-board.v1.dispatch.${PROJECT_ID}`)}
+    ${JSON.stringify(`codex-plus.pin-board.v2.state.${PROJECT_ID}`)}
   ))`);
   assert.equal(stored.message, body);
+  assert.equal(stored.key, key);
+  assert.equal(stored.generation, 1);
   assert.notEqual(stored.message, 'relay transport failed');
 
   await cdp.evaluate('globalThis.__pinTest.config.throwRelay = false');
+  await cdp.evaluate('globalThis.__codexPlusPinProjectBoard.dispose()');
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => (await state(cdp)).installed === true);
   await cdp.evaluate(
     'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
   );
@@ -1402,8 +1644,12 @@ test('legacy queue and turn receipts never fall through to CDP relay', async t =
           error: '',
         })
       );
+      localStorage.removeItem(
+        ${JSON.stringify(`codex-plus.pin-board.v2.state.${PROJECT_ID}`)}
+      );
       globalThis.__pinTest.requests = [];
       globalThis.__pinTest.dispatchWrites = 0;
+      globalThis.__pinTest.stateWrites = 0;
     })()`);
     await cdp.evaluate(
       'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
@@ -1418,6 +1664,7 @@ test('legacy queue and turn receipts never fall through to CDP relay', async t =
     assert.equal(result.projects[0].dispatch.receipt.kind, legacy.kind);
     assert.equal(result.projects[0].dispatch.receipt.id, legacy.id);
     assert.equal(await cdp.evaluate('globalThis.__pinTest.dispatchWrites'), 0);
+    assert.equal(await cdp.evaluate('globalThis.__pinTest.stateWrites'), 1);
     const stored = await cdp.evaluate(`JSON.parse(localStorage.getItem(
       ${JSON.stringify(storageKey)}
     ))`);
@@ -1425,5 +1672,13 @@ test('legacy queue and turn receipts never fall through to CDP relay', async t =
     assert.equal(stored.phase, legacy.phase);
     assert.equal(stored.receipt.kind, legacy.kind);
     assert.equal(stored.receipt.id, legacy.id);
+    const lifecycle = await cdp.evaluate(`JSON.parse(localStorage.getItem(
+      ${JSON.stringify(`codex-plus.pin-board.v2.state.${PROJECT_ID}`)}
+    ))`);
+    assert.equal(lifecycle.generation, 1);
+    assert.equal(lifecycle.key, key);
+    assert.equal(lifecycle.legacyUnverified, true);
+    assert.equal(lifecycle.migratedFromV1.key, key);
+    assert.equal(lifecycle.migratedFromV1.receiptKind, legacy.kind);
   }
 });

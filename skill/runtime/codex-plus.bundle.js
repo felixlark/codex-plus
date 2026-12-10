@@ -7279,6 +7279,9 @@
   const SECTION_HEADING = "Pinned";
   const STORAGE_PREFIX = "codex-plus.pin-board.v1.";
   const WINDOW_PREFIX = `${STORAGE_PREFIX}window.`;
+  const LIFECYCLE_PREFIX = "codex-plus.pin-board.v2.state.";
+  const LIFECYCLE_SCHEMA = "codex-plus.pin-board.v2";
+  const LIFECYCLE_HISTORY_LIMIT = 20;
   const WINDOW_STORAGE_KEY = "codex-plus.pin-board.window-id.v1";
   const WINDOW_TTL_MS = 15_000;
   const TICK_MS = 5_000;
@@ -8284,14 +8287,14 @@
     ].join("\n");
   }
 
-  function dispatchStorageKey(projectGroupID) {
+  function legacyDispatchStorageKey(projectGroupID) {
     return `${STORAGE_PREFIX}dispatch.${projectGroupID}`;
   }
 
-  function readDispatch(projectGroupID) {
+  function readLegacyDispatch(projectGroupID) {
     try {
       const raw = globalThis.localStorage?.getItem(
-        dispatchStorageKey(projectGroupID)
+        legacyDispatchStorageKey(projectGroupID)
       );
       if (!raw) return null;
       const value = JSON.parse(raw);
@@ -8301,16 +8304,191 @@
     }
   }
 
-  function writeDispatch(projectGroupID, value) {
+  function lifecycleStorageKey(projectGroupID) {
+    return `${LIFECYCLE_PREFIX}${projectGroupID}`;
+  }
+
+  function isLifecycleState(value, projectGroupID) {
+    if (!value || typeof value !== "object") return false;
+    if (
+      value.schema !== LIFECYCLE_SCHEMA ||
+      value.projectGroupID !== projectGroupID ||
+      !Number.isInteger(value.generation) ||
+      value.generation < 1 ||
+      (value.action !== "pin" && value.action !== "unpin") ||
+      typeof value.factRevision !== "string" ||
+      typeof value.key !== "string" ||
+      !value.key ||
+      typeof value.message !== "string" ||
+      typeof value.phase !== "string" ||
+      !Array.isArray(value.history)
+    ) {
+      return false;
+    }
+    if (
+      !value.message &&
+      value.legacyUnverified !== true
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function readLifecycle(projectGroupID) {
+    let raw;
+    try {
+      raw = globalThis.localStorage?.getItem(
+        lifecycleStorageKey(projectGroupID)
+      );
+    } catch {
+      return {value: null, error: "dispatch-state-unavailable"};
+    }
+    if (!raw) return {value: null, error: ""};
+    let value;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return {value: null, error: "dispatch-state-invalid"};
+    }
+    if (!isLifecycleState(value, projectGroupID)) {
+      return {value: null, error: "dispatch-state-invalid"};
+    }
+    return {value, error: ""};
+  }
+
+  function writeLifecycle(projectGroupID, value) {
     try {
       globalThis.localStorage?.setItem(
-        dispatchStorageKey(projectGroupID),
+        lifecycleStorageKey(projectGroupID),
         JSON.stringify(value)
       );
       return true;
     } catch {
       return false;
     }
+  }
+
+  function extractTask(message) {
+    if (typeof message !== "string") return null;
+    const match = /```json\n([\s\S]*?)\n```/u.exec(message);
+    if (!match) return null;
+    try {
+      const value = JSON.parse(match[1]);
+      return value && typeof value === "object" ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function compactTransition(state) {
+    return {
+      transitionID: state.transitionID,
+      generation: state.generation,
+      action: state.action,
+      factRevision: state.factRevision,
+      key: state.key,
+      phase: state.phase,
+      at: state.at,
+      receipt: state.receipt ?? null,
+      error: state.error ?? "",
+      ...(state.migratedFromV1
+        ? {migratedFromV1: state.migratedFromV1}
+        : {}),
+    };
+  }
+
+  function legacyAdoption(record, action, revision, legacy) {
+    if (
+      !legacy ||
+      typeof legacy.key !== "string" ||
+      !legacy.key ||
+      legacy.action !== action
+    ) {
+      return {state: null, migration: null};
+    }
+    const legacyTask = extractTask(legacy.message);
+    const migration = {
+      key: legacy.key,
+      phase: typeof legacy.phase === "string" ? legacy.phase : "",
+      error: typeof legacy.error === "string" ? legacy.error : "",
+      receiptKind: legacy.receipt?.kind ?? "",
+      at: Number.isFinite(legacy.at) ? legacy.at : null,
+    };
+    if (["queue", "turn"].includes(legacy.receipt?.kind)) {
+      return {
+        state: {
+          schema: LIFECYCLE_SCHEMA,
+          projectGroupID: record.projectGroupID,
+          generation: 1,
+          transitionID: "g1",
+          action,
+          factRevision: revision,
+          key: legacy.key,
+          message: typeof legacy.message === "string"
+            ? legacy.message
+            : "",
+          task: legacyTask,
+          phase: "unknown",
+          at: Number.isFinite(legacy.at) ? legacy.at : 0,
+          receipt: legacy.receipt ?? null,
+          error: "legacy_delivery_unverified",
+          legacyUnverified: true,
+          migratedFromV1: migration,
+          history: [],
+        },
+        migration,
+      };
+    }
+    if (
+      legacy.phase === "failed" &&
+      legacy.error === "idempotency_conflict"
+    ) {
+      return {
+        state: null,
+        migration,
+        nextGeneration: 2,
+        history: [{
+          transitionID: "g1",
+          generation: 1,
+          action,
+          factRevision: legacyTask?.factRevision ?? revision,
+          key: legacy.key,
+          phase: "failed",
+          at: Number.isFinite(legacy.at) ? legacy.at : 0,
+          receipt: legacy.receipt ?? null,
+          error: "idempotency_conflict",
+          migratedFromV1: migration,
+        }],
+      };
+    }
+    if (
+      !legacyTask ||
+      legacyTask.action !== action ||
+      legacyTask.factRevision !== revision ||
+      legacyTask.idempotencyKey !== legacy.key
+    ) {
+      return {state: null, migration: null};
+    }
+    return {
+      state: {
+        schema: LIFECYCLE_SCHEMA,
+        projectGroupID: record.projectGroupID,
+        generation: 1,
+        transitionID: "g1",
+        action,
+        factRevision: revision,
+        key: legacy.key,
+        message: legacy.message,
+        task: legacyTask,
+        phase: typeof legacy.phase === "string" ? legacy.phase : "unknown",
+        at: Number.isFinite(legacy.at) ? legacy.at : 0,
+        receipt: legacy.receipt ?? null,
+        error: typeof legacy.error === "string" ? legacy.error : "",
+        migratedFromV1: migration,
+        history: [],
+      },
+      migration,
+    };
   }
 
   async function sendTask(record, task, thread, message) {
@@ -8346,13 +8524,14 @@
     };
   }
 
-  async function buildTask(record, action, coverage) {
+  async function buildTask(record, action, coverage, lifecycle) {
     const revision = await factRevision(record);
     const idempotencyKey =
-      `cp-pin-v1:${await sha256([
+      `cp-pin-v2:${await sha256([
         record.projectGroupID,
         record.supervisorThreadID,
         action,
+        String(lifecycle.generation),
         revision,
       ].join("\n"))}`;
     const heartbeatDesiredState = action === "unpin"
@@ -8389,6 +8568,10 @@
       coverageScope: coverage.scope,
       factRevision: revision,
       idempotencyKey,
+      lifecycle: {
+        generation: lifecycle.generation,
+        transitionID: lifecycle.transitionID,
+      },
       observedAt: new Date().toISOString(),
     };
     if (action === "unpin") {
@@ -8447,6 +8630,31 @@
     };
   }
 
+  async function buildTransition(record, action, coverage, generation, extra) {
+    const transitionID = `g${generation}`;
+    const task = await buildTask(record, action, coverage, {
+      generation,
+      transitionID,
+    });
+    return {
+      schema: LIFECYCLE_SCHEMA,
+      projectGroupID: record.projectGroupID,
+      generation,
+      transitionID,
+      action,
+      factRevision: task.factRevision,
+      key: task.idempotencyKey,
+      message: taskInstructions(task),
+      task,
+      phase: "draft",
+      at: 0,
+      receipt: null,
+      error: "",
+      history: [],
+      ...extra,
+    };
+  }
+
   async function dispatchTaskLocked(record, action, coverage, thread, force) {
     if (disposed) {
       return {
@@ -8464,44 +8672,109 @@
         receipt: null,
       };
     }
-    const task = await buildTask(record, action, coverage);
-    const previous = readDispatch(record.projectGroupID);
-    const now = Date.now();
-    const same = previous?.key === task.idempotencyKey &&
-      previous?.action === action;
-    const legacyReceipt = same &&
-      ["queue", "turn"].includes(previous?.receipt?.kind);
-    if (legacyReceipt) {
+    const revision = await factRevision(record);
+    const stored = readLifecycle(record.projectGroupID);
+    if (stored.error) {
+      return {
+        phase: "blocked",
+        error: stored.error,
+        task: null,
+        receipt: null,
+        skipped: false,
+      };
+    }
+    let state = stored.value;
+    let migration = null;
+    let startGeneration = 1;
+    let startHistory = [];
+    if (!state) {
+      const adoption = legacyAdoption(
+        record,
+        action,
+        revision,
+        readLegacyDispatch(record.projectGroupID)
+      );
+      state = adoption.state;
+      migration = adoption.migration;
+      startGeneration = adoption.nextGeneration ?? 1;
+      startHistory = adoption.history ?? [];
+      if (state && !writeLifecycle(record.projectGroupID, state)) {
+        return {
+          phase: "blocked",
+          error: "dispatch-ledger-unavailable",
+          task: null,
+          receipt: null,
+          skipped: false,
+        };
+      }
+    }
+    const reusable = Boolean(state) &&
+      state.action === action &&
+      state.factRevision === revision;
+    let created = false;
+    if (!reusable) {
+      const generation = state ? state.generation + 1 : startGeneration;
+      const history = state
+        ? [
+          ...(state.history ?? []),
+          compactTransition(state),
+        ].slice(-LIFECYCLE_HISTORY_LIMIT)
+        : startHistory.slice(-LIFECYCLE_HISTORY_LIMIT);
+      state = await buildTransition(
+        record,
+        action,
+        coverage,
+        generation,
+        {
+          history,
+          ...(migration ? {migratedFromV1: migration} : {}),
+        }
+      );
+      created = true;
+    }
+    const task = state.task ?? {
+      action: state.action,
+      idempotencyKey: state.key,
+      factRevision: state.factRevision,
+      lifecycle: {
+        generation: state.generation,
+        transitionID: state.transitionID,
+      },
+    };
+    const identity = {
+      task,
+      key: state.key,
+      generation: state.generation,
+      transitionID: state.transitionID,
+    };
+    if (
+      state.legacyUnverified === true ||
+      ["queue", "turn"].includes(state.receipt?.kind)
+    ) {
       return {
         phase: "unknown",
         error: "legacy_delivery_unverified",
-        task,
-        receipt: previous.receipt,
+        receipt: state.receipt ?? null,
         skipped: true,
+        ...identity,
       };
     }
-    const message = same && typeof previous?.message === "string" &&
-      previous.message
-      ? previous.message
-      : taskInstructions(task);
-    const confirmed =
-      previous?.phase === "sent" &&
-      previous?.receipt?.messageReadback === true;
     if (
-      same &&
-      previous?.phase === "sent" &&
-      confirmed
+      state.phase === "sent" &&
+      state.receipt?.messageReadback === true
     ) {
       return {
-        phase: previous.phase,
+        phase: "sent",
         error: "",
-        task,
-        receipt: previous.receipt ?? null,
+        receipt: state.receipt,
         skipped: true,
+        ...identity,
       };
     }
+    const now = Date.now();
     if (
-      same &&
+      !created &&
+      !force &&
       [
         "sending",
         "failed",
@@ -8510,81 +8783,75 @@
         "blocked",
         "sent",
         "queued",
-      ].includes(previous.phase) &&
-      !force &&
-      now - (previous.at ?? 0) < RETRY_MS
+        "draft",
+      ].includes(state.phase) &&
+      now - (state.at ?? 0) < RETRY_MS
     ) {
       return {
-        phase: previous.phase,
-        error: previous.error ?? "",
-        task,
-        receipt: previous.receipt ?? null,
+        phase: state.phase === "draft" ? "blocked" : state.phase,
+        error: state.error ?? "",
+        receipt: state.receipt ?? null,
         skipped: true,
+        ...identity,
       };
     }
-    const wroteSending = writeDispatch(record.projectGroupID, {
-      key: task.idempotencyKey,
-      action,
+    const sending = {
+      ...state,
       phase: "sending",
       at: now,
-      message,
       receipt: null,
       error: "",
-    });
-    if (!wroteSending) {
+    };
+    if (!writeLifecycle(record.projectGroupID, sending)) {
       return {
         phase: "blocked",
         error: "dispatch-ledger-unavailable",
-        task,
         receipt: null,
         skipped: false,
+        ...identity,
       };
     }
     try {
-      const result = await sendTask(record, task, thread, message);
-      const wroteResult = writeDispatch(record.projectGroupID, {
-        key: task.idempotencyKey,
-        action,
+      const result = await sendTask(record, task, thread, state.message);
+      const wroteResult = writeLifecycle(record.projectGroupID, {
+        ...state,
         phase: result.phase,
         at: Date.now(),
-        message,
-        receipt: result.receipt,
-        error: result.error,
+        receipt: result.receipt ?? null,
+        error: result.error ?? "",
       });
       if (!wroteResult) {
         return {
           ...result,
           phase: "unknown",
           error: "dispatch-ledger-write-failed",
-          task,
           skipped: false,
+          ...identity,
         };
       }
       return {
         ...result,
         error: result.error,
-        task,
         skipped: false,
+        ...identity,
       };
     } catch (error) {
       const errorMessage = error instanceof Error
         ? error.message
         : String(error ?? "");
-      writeDispatch(record.projectGroupID, {
-        key: task.idempotencyKey,
-        action,
+      writeLifecycle(record.projectGroupID, {
+        ...state,
         phase: "failed",
         at: Date.now(),
-        message,
         receipt: null,
         error: errorMessage,
       });
       return {
         phase: "failed",
         error: errorMessage,
-        task,
         receipt: null,
         skipped: false,
+        ...identity,
       };
     }
   }
@@ -8767,6 +9034,8 @@
           receipt: dispatch.receipt,
           idempotencyKey: dispatch.task?.idempotencyKey ?? null,
           action: dispatch.task?.action ?? null,
+          generation: dispatch.generation ?? null,
+          transitionID: dispatch.transitionID ?? null,
           skipped: dispatch.skipped === true,
         }
         : null,
