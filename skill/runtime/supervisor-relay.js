@@ -588,11 +588,18 @@
       normalizeThreadID(item.getAttribute("data-value") ?? "") === threadID
     );
     if (dataValues.length) return dataValues;
-    const texts = items.filter(item =>
-      normalizeThreadID(item.textContent ?? "") === threadID
-    );
-    if (texts.length) return texts;
-    return items;
+    return [];
+  }
+
+  function setControlledSearchValue(input, value) {
+    const prototype = input instanceof HTMLInputElement
+      ? HTMLInputElement.prototype
+      : Object.getPrototypeOf(input);
+    const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
+    if (typeof setter !== "function") return false;
+    setter.call(input, value);
+    input.dispatchEvent(new Event("input", {bubbles: true}));
+    return input.value === value;
   }
 
   function openSearchResult(item) {
@@ -772,8 +779,10 @@
           return {error: "search_input_unavailable"};
         }
         input.focus({preventScroll: true});
-        input.value = searchTitle;
-        input.dispatchEvent(new Event("input", {bubbles: true}));
+        if (!setControlledSearchValue(input, searchTitle)) {
+          closeSearchDialog(dialog);
+          return {error: "search_input_unavailable"};
+        }
         results = await waitFor(
           () => searchResultCandidates(dialog, threadID).length
             ? searchResultCandidates(dialog, threadID)
