@@ -6903,12 +6903,6 @@
           error: "target_composer_not_editable",
         });
       }
-      const draft = hasDraft(editor, root);
-      if (draft.draft) {
-        return makeResult("blocked", payload, digest, {
-          error: "target_composer_draft",
-        });
-      }
       const existing = messageReadback(marker);
       if (existing.state === "duplicate") {
         return makeResult("blocked", payload, digest, {
@@ -6945,6 +6939,12 @@
           });
         }
         return recovered;
+      }
+      const draft = hasDraft(editor, root);
+      if (draft.draft) {
+        return makeResult("blocked", payload, digest, {
+          error: "target_composer_draft",
+        });
       }
 
       ledgerWritten = writeLedger(digest, {

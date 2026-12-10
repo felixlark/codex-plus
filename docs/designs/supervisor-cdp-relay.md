@@ -45,12 +45,13 @@ globalThis.__codexPlusSupervisorRelay.deliver({
 3. 若目标行在折叠 section 中，使用原生 section toggle 展开；记录变化以便恢复。
 4. 只按精确 thread ID 点击原生侧栏行按钮。
 5. 只接受真实尺寸大于零的 `data-codex-composer-root`，忽略切换动画中残留的 0×0 旧 composer；等待该 thread 的唯一可见 `data-above-composer-conversation-id` 和 `[data-codex-composer]` 就绪。
-6. 用 composer root 内的可编辑文本、非空段落和附件节点判断真实草稿。附件在 textbox 之外、但仍位于 composer root 时同样算草稿。只要存在草稿就失败关闭，不覆盖。
-7. 通过同一 composer 的现有编辑器控制器写入稳定 marker；没有控制器时只用当前空 composer 的原生插入回退。等待文本在浏览器换行归一化后与注入内容一致。
-8. 发送前重新取得目标 composer，核对 editor/root 仍连接、仍属于本轮注入，且文本未变化。React 重挂载或旧 editor 失联时返回 `target_composer_replaced`，不对旧 fiber 调 `onSubmit`；切换动画中旧 composer 短暂可见不影响已确认的目标 composer。
-9. 优先在同一 composer root 内寻找唯一、可见、可用的原生 `Send` 或 `发送` 按钮并点击一次。宿主没有可见发送按钮、但同一 composer 暴露原生 `onSubmit` 且 `submitReady` 不为 false 时，调用该 `onSubmit`；不点击 0×0 隐藏按钮。
-10. 在主区内统计普通 `[data-user-message-bubble]` 和运行中排队消息的原生 `[role="group"][aria-label^="Preview queued message"]` 对本次 marker 的精确包含次数。只有恰好一处匹配才返回 `delivered`；0 处是 `unknown(message_readback_unconfirmed)`，多于一处是 `unknown(marker_duplicate)`。
-11. 切回原线程，核对原草稿文本和 composer root 内附件身份仍在；恢复原 section 状态和 sidebar 内外层 scroll。任一恢复失败都返回 `unknown`，不能只因文本一致就算恢复成功。
+6. 先做主区内唯一 marker 的只读恢复检查。已有恰好一处匹配时直接返回 `delivered(recoveredFromMessage=true)` 并补 ledger；不写 composer、不发送。多于一处仍失败关闭。
+7. 没有 marker 时，用 composer root 内的可编辑文本、非空段落和附件节点判断真实草稿。附件在 textbox 之外、但仍位于 composer root 时同样算草稿。只要存在草稿就失败关闭，不覆盖。
+8. 通过同一 composer 的现有编辑器控制器写入稳定 marker；没有控制器时只用当前空 composer 的原生插入回退。等待文本在浏览器换行归一化后与注入内容一致。
+9. 发送前重新取得目标 composer，核对 editor/root 仍连接、仍属于本轮注入，且文本未变化。React 重挂载或旧 editor 失联时返回 `target_composer_replaced`，不对旧 fiber 调 `onSubmit`；切换动画中旧 composer 短暂可见不影响已确认的目标 composer。
+10. 优先在同一 composer root 内寻找唯一、可见、可用的原生 `Send` 或 `发送` 按钮并点击一次。宿主没有可见发送按钮、但同一 composer 暴露原生 `onSubmit` 且 `submitReady` 不为 false 时，调用该 `onSubmit`；不点击 0×0 隐藏按钮。
+11. 在主区内统计普通 `[data-user-message-bubble]` 和运行中排队消息的原生 `[role="group"][aria-label^="Preview queued message"]` 对本次 marker 的精确包含次数。只有恰好一处匹配才返回 `delivered`；0 处是 `unknown(message_readback_unconfirmed)`，多于一处是 `unknown(marker_duplicate)`。
+12. 切回原线程，核对原草稿文本和 composer root 内附件身份仍在；恢复原 section 状态和 sidebar 内外层 scroll。任一恢复失败都返回 `unknown`，不能只因文本一致就算恢复成功。
 
 marker：
 
@@ -68,6 +69,7 @@ ledger key 为 `codex-plus.supervisor-relay.v1.ledger.<digest>`。在注入前�
 - 相同 key、不同 payload：`blocked(idempotency_conflict)`。
 - 上一页留下 `sending`：下次读取返回 `unknown(interrupted_delivery)`，不重发。
 - 主区内已读到唯一正文 marker：`delivered` 并补写 ledger；同一 marker 出现多处时不补 ledger，返回 `blocked(marker_duplicate)`。
+- 已有唯一 marker、但目标 composer 同时有真实草稿：仍按已有消息恢复为 `delivered`，不写 composer、不发送，并保留该草稿。
 - 主管线程正在运行、任务显示为 queued/Steer 预览时，按同一原生预览节点读回唯一 marker。
 - 点击原生发送后没有 marker：`unknown(message_readback_unconfirmed)`，同 key 不再重发。
 - 点击原生发送后 marker 出现多处：`unknown(marker_duplicate)`，同 key 不再重发。

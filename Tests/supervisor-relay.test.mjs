@@ -1199,7 +1199,9 @@ test('an existing page marker restores delivered and persists its ledger', async
   const value = payload({
     idempotencyKey: 'cp-relay-test:marker-recovery',
   });
-  await installFixture(cdp);
+  await installFixture(cdp, {
+    targetDraft: '目标主管后来补的真实草稿',
+  });
   const {digest, marker} = await relayDigests(cdp, value);
   await cdp.evaluate(`(() => {
     const bubble = document.createElement('div');
@@ -1211,6 +1213,10 @@ test('an existing page marker restores delivered and persists its ledger', async
   assert.equal(result.status, 'delivered', JSON.stringify(result));
   assert.equal(result.receipt.recoveredFromMessage, true);
   assert.equal(result.restore.ok, true);
+  let state = await fixtureState(cdp);
+  assert.equal(state.sendClicks, 0);
+  assert.equal(state.currentThreadID, ORIGINAL_ID);
+  assert.equal(state.targetDraft, '目标主管后来补的真实草稿');
   const entry = await cdp.evaluate(`JSON.parse(localStorage.getItem(
     'codex-plus.supervisor-relay.v1.ledger.' +
       ${JSON.stringify(digest)}
@@ -1219,7 +1225,9 @@ test('an existing page marker restores delivered and persists its ledger', async
   const replay = await deliver(cdp, value);
   assert.equal(replay.status, 'delivered');
   assert.equal(replay.replayed, true);
-  assert.equal((await fixtureState(cdp)).sendClicks, 0);
+  state = await fixtureState(cdp);
+  assert.equal(state.sendClicks, 0);
+  assert.equal(state.targetDraft, '目标主管后来补的真实草稿');
 });
 
 test('duplicate page markers never recover as delivered', async t => {
