@@ -13,6 +13,7 @@ for test_file in \
   Tests/supervisor-relay.test.mjs \
   Tests/pin-project-board.test.mjs \
   Tests/project-persistence.test.mjs \
+  Tests/supervisor-bootstrap.test.mjs \
   Tests/snake.test.mjs
 do
   node --test --test-concurrency=1 "$test_file"

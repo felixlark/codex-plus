@@ -9,7 +9,7 @@ Codex Plus 是 Smart Shadow 受管 Codex 的页面增强源码与可安装 Skill
 - 测试：`./scripts/test`
 - 安装位置：`~/.agents/skills/codex-plus`
 
-Smart Shadow App 只负责唯一受管 Codex 宿主、CDP 注入，以及「操作 → 重载 Codex Plus」菜单项和设置页同名手动入口。日期时间、`Command+T` 分屏、设置面板、主管/专员 GitHub Issue 导航、Projects 区待决/未读优先排序、通用主管 CDP 投递、项目组 Pinned 自动任务、项目新任务自动分屏、贪吃蛇等页面功能在本仓迭代，更新 Skill 后不需要重装 App。
+Smart Shadow App 只负责唯一受管 Codex 宿主、CDP 注入，以及「操作 → 重载 Codex Plus」菜单项和设置页同名手动入口。日期时间、`Command+T` 分屏、设置面板、主管/专员 GitHub Issue 导航、Projects 区待决/未读优先排序、通用主管 CDP 投递、项目组 Pinned 自动任务、项目创建后的主管任务与 heartbeat 自动建立、项目新任务自动分屏、贪吃蛇等页面功能在本仓迭代，更新 Skill 后不需要重装 App。
 
 通用投递入口是 `globalThis.__codexPlusSupervisorRelay.deliver(payload)`：它在现有受管页面内核对精确主管身份，保存并恢复当前任务／侧栏／未发送输入，只在目标 composer 为空时注入带 marker 的任务，经原生发送按钮提交并从正文读回同一 marker。该路径不启动 F Server、helper daemon、代理或第二 app-server，也不调用 `thread/queue/add`、`thread/resume` 或 `turn/start`。
 

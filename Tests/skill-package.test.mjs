@@ -27,6 +27,10 @@ const relaySource = readFileSync(
   path.join(root, 'skill/runtime/supervisor-relay.js'),
   'utf8',
 );
+const supervisorBootstrapSource = readFileSync(
+  path.join(root, 'skill/runtime/supervisor-bootstrap.js'),
+  'utf8',
+);
 const bundle = readFileSync(
   path.join(root, 'skill', manifest.runtime),
   'utf8',
@@ -39,6 +43,7 @@ test('Skill bundle contains the full managed window and Codex Plus runtime', () 
   assert.equal(bundle.includes('__codexPlusProjectOrder'), true);
   assert.equal(bundle.includes('__codexPlusSupervisorRelay'), true);
   assert.equal(bundle.includes('__codexPlusPinProjectBoard'), true);
+  assert.equal(bundle.includes('__codexPlusSupervisorBootstrap'), true);
   assert.equal(bundle.includes(`const VERSION = "${manifest.version}"`), true);
   assert.equal(
     bundle.includes(
@@ -58,6 +63,11 @@ test('Skill bundle contains the full managed window and Codex Plus runtime', () 
     bundle.indexOf(relaySource.trimStart()) <
       bundle.indexOf(pinSource.trimStart()),
   );
+  assert.ok(
+    bundle.indexOf(pinSource.trimStart()) <
+      bundle.indexOf(supervisorBootstrapSource.trimStart()),
+  );
   assert.equal(bundle.includes(relaySource.trimStart()), true);
   assert.equal(bundle.includes(pinSource.trimStart()), true);
+  assert.equal(bundle.includes(supervisorBootstrapSource.trimStart()), true);
 });

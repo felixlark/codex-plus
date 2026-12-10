@@ -32,6 +32,7 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 - `runtime/project-order.js`：Projects 区项目组按待决、进行中、仅有未读、其余排序，同级按最近更新时间；同时覆盖旧侧栏和新版 Projects 表格。
 - `runtime/supervisor-relay.js`：提供 `globalThis.__codexPlusSupervisorRelay.deliver(payload)`，在现有受管页面内完成精确身份核对、原生侧栏导航、composer 注入、原生发送、marker 读回和现场恢复。
 - `runtime/pin-project-board.js`：观察项目组主管进入或离开 Pinned 区，按项目组 metadata 的精确主管 thread ID 生成结构化任务，并调用上述统一投递入口；不持有 GitHub token，不直接改 automation 文件。
+- `runtime/supervisor-bootstrap.js`：观察 `project/list` 的新项目，读取 Cabinet `origin/main:TEAM.md` 的机读合同，按合同创建唯一主管任务、绑定 heartbeat，并写回项目 metadata；源码不保存第二份模板、频率或职责。
 - `runtime/codex-plus.bundle.js`：由脚本生成，是 Smart Shadow 实际读取的 runtime。
 
 ## 更新流程
@@ -49,6 +50,8 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 - 复用受管 Codex 左下角已有的 `Smart Shadow 设置` 按钮，不再额外显示第二个增强按钮。
 - 在现有设置面板中提供收尾检查、消息时间常显、日期、24 小时制和 `Command+T` 分屏，以及主管优先排序。消息时间优先读取官方逐条起止时间；没有逐条数据时，用当前可见回合的真实宿主时间作标记，不补造消息时间。
 - 项目新任务或移动到项目后，页面用官方 `thread/metadata/update` 把项目 ID 写回线程库。启动时已有的项目成员作为基线，不自动批量补历史欠账；无法唯一映射的项目保留 `unknown`。
+- 项目首次出现在 Codex `project/list` 后，页面读取 Cabinet 当前 `main` 的 `TEAM.md` 机读合同，按合同创建唯一 `主管｜<项目>` 顶层任务和 heartbeat，并写回主管线程、repository、automation、策略 commit/blob/hash 和 bootstrap 状态。首次采用只把已有项目记为基线；项目级 Web Lock、metadata、线程标题/cwd 和 automation target 共同保证重载、多窗口和部分失败不重复创建。
+- 任务标题、heartbeat 名称/频率、模型/档位和任务提示全部来自 Cabinet 的机读合同。合同缺失、不唯一、JSON/schema 无效、占位符未知、线程或 automation 身份冲突时失败关闭；线程、heartbeat、metadata 和首轮提示分别读回，不把“已创建”写成主管已消费或业务已验收。
 - 打开 GitHub Issue 前按标签 ID、webview URL 和已核目标记录查重；唯一目标复用并置前，多个同目标只记录、不自动删除。
 - Projects 区默认项目组优先显示待决或未读项目；同等情况按最近更新时间排序，并保留 Pinned、Departments 和自定义分区。点击或键盘打开项目后先延后重排，待收起项目、按 Escape、Tab 移出项目或点击项目外部时再使用最新状态排序；同一次导航把焦点程序化移到正文不会提前释放。重排后会清空原生 `Next/Previous Sidebar Item` 的旧行缓存，菜单和快捷键继续按当前可见顺序导航。
 - 打开部门主管任务时，右侧自动展开该部门 GitHub Issue 列表；打开项目主管任务时，按当前任务工作区对应的项目仓库打开 Issue 列表。新标签以创建增量和主 frame 导航事件确认归属，不依赖尚不可读的 webview URL；已有同一目标 Tab 时直接切回，不重复新建。
@@ -111,3 +114,24 @@ Pin/Unpin 幂等键按生命周期代次生成。当前转移保存在 `codex-pl
 页面只使用现有受管页面的 DOM 与 app-server bridge。可见 composer 按 `data-codex-composer-root` 的真实尺寸判断，忽略切换时残留的 0×0 旧 composer；文本写入使用同一 composer 的现有控制器。投递顺序是：记录当前选中任务、侧栏展开状态和未发送输入；用原生侧栏进入目标主管；只在目标 composer 为空时注入稳定 marker；优先点击同一 composer 的可见原生 `Send` 按钮；该按钮不可见时调用同一 composer 暴露的原生 `onSubmit`，且要求 `submitReady` 不为 false；不点隐藏按钮；从目标 `data-user-message-bubble` 读回 marker；切回原任务并恢复侧栏与输入。目标 composer 有草稿、DOM 不唯一、发送或读回失败、恢复失败都失败关闭。
 
 稳定 marker 为 `[[codex-plus-supervisor-relay/v1:<sha256>]]`。ledger 只表示页面注入和 marker 读回，不表示主管消费、开工、Project 创建或 heartbeat 已改变。`globalThis.__codexPlusSupervisorRelay.status()` 可读回 runtime 版本、协议和最近一次结果。
+
+## 项目组主管自动建立
+
+`globalThis.__codexPlusSupervisorBootstrap.status()` 可读回版本、基线、待办项目、最近策略版本、最近结果和逐项目阶段。`scan()` 可立即重扫，`retry(projectId)` 可把指定项目的失败重试提前到下一次扫描。
+
+项目创建后使用官方 `thread/start`、`thread/name/set`、`thread/metadata/update`、`thread/settings/update`、`mcpServer/tool/call`（`automation_update`）和 `turn/start`。生成的 metadata 至少包括：
+
+- `codex_plus_supervisor_thread_id`
+- `codex_plus_repository`
+- `codex_plus_heartbeat_automation_id`
+- `codex_plus_heartbeat_rrule`
+- `codex_plus_manual_hold`
+- `codex_plus_registry_source`
+- `codex_plus_policy_commit`
+- `codex_plus_policy_blob`
+- `codex_plus_policy_sha256`
+- `codex_plus_policy_template_sha256`
+- `codex_plus_bootstrap_schema`
+- `codex_plus_bootstrap_result`
+
+项目 metadata 是运行绑定正本；localStorage 只保存基线、逐项目重试阶段和恢复证据，不是第二份项目登记表。Pin 仍可作为后续人工启停控制，但不再是首次建立或启用 heartbeat 的前置。
