@@ -12,8 +12,6 @@
   const PEER_CHANNEL_NAME = "codex-plus.pin-board.v1.peers";
   const SNAPSHOT_TIMEOUT_MS = 2_000;
   const REGISTRY_CACHE_MS = 5_000;
-  const READBACK_ATTEMPTS = 4;
-  const READBACK_DELAY_MS = 250;
   const METADATA_PREFIX = "codex_plus_";
   const REQUIRED_METADATA = Object.freeze([
     "codex_plus_supervisor_thread_id",
@@ -178,6 +176,7 @@
       metadata,
       "codex_plus_registry_source"
     );
+    const registryIssue = parseIssueURL(registrySource);
     const manualHold = normalizeManualHold(
       metadataValue(metadata, "codex_plus_manual_hold")
     );
@@ -228,6 +227,13 @@
       missing.push("codex_plus_project_issue");
     }
     if (!registrySource) missing.push("codex_plus_registry_source");
+    if (
+      registrySource &&
+      !projectIssue.reference &&
+      registryIssue.reference?.repositoryPath !== repository
+    ) {
+      missing.push("codex_plus_registry_source");
+    }
     if (
       manualHold === "true" &&
       (!manualHoldReason ||
@@ -1032,128 +1038,36 @@
     }
   }
 
-  async function readTurnClientID(threadID, turnID, clientUserMessageID) {
-    for (let attempt = 0; attempt < READBACK_ATTEMPTS; attempt += 1) {
-      try {
-        const result = await appServerRequest("thread/items/list", {
-          threadId: threadID,
-          turnId: turnID,
-          limit: 100,
-        });
-        const found = (result?.data ?? []).some(entry => {
-          const item = entry?.item;
-          return item?.type === "userMessage" &&
-            item.clientId === clientUserMessageID;
-        });
-        if (found) return true;
-      } catch {
-        // A transient read failure remains an unconfirmed receipt.
-      }
-      if (attempt + 1 < READBACK_ATTEMPTS) {
-        await new Promise(resolve => setTimeout(
-          resolve,
-          READBACK_DELAY_MS
-        ));
-      }
-    }
-    return false;
-  }
-
-  async function readQueuedClientID(threadID, clientUserMessageID) {
-    for (let attempt = 0; attempt < READBACK_ATTEMPTS; attempt += 1) {
-      try {
-        let cursor = null;
-        for (let page = 0; page < 100; page += 1) {
-          const result = await appServerRequest("thread/queue/list", {
-            threadId: threadID,
-            ...(cursor ? {cursor} : {}),
-          });
-          const found = (result?.data ?? []).some(
-            entry => entry?.clientUserMessageId === clientUserMessageID
-          );
-          if (found) return true;
-          cursor = result?.nextCursor ?? null;
-          if (!cursor) break;
-        }
-      } catch {
-        // A transient read failure remains an unconfirmed receipt.
-      }
-      if (attempt + 1 < READBACK_ATTEMPTS) {
-        await new Promise(resolve => setTimeout(
-          resolve,
-          READBACK_DELAY_MS
-        ));
-      }
-    }
-    return false;
-  }
-
-  async function sendTask(record, task, thread) {
-    const input = [{
-      type: "text",
-      text: taskInstructions(task),
-      text_elements: [],
-    }];
-    const active = thread?.status?.type === "active";
-    if (active) {
-      const result = await appServerRequest("thread/queue/add", {
-        threadId: record.supervisorThreadID,
-        input,
-        clientUserMessageId: task.idempotencyKey,
-      });
-      const queuedSubmission = result?.queuedSubmission;
-      if (!queuedSubmission?.id) {
-        return {
-          phase: "unknown",
-          error: "queue_receipt_missing",
-          receipt: null,
-        };
-      }
-      const addReadback =
-        queuedSubmission.clientUserMessageId === task.idempotencyKey;
-      const readback = addReadback || await readQueuedClientID(
-        record.supervisorThreadID,
-        task.idempotencyKey
-      );
+  async function sendTask(record, task, thread, message) {
+    const relay = globalThis.__codexPlusSupervisorRelay;
+    if (typeof relay?.deliver !== "function") {
       return {
-        phase: readback ? "queued" : "unconfirmed",
-        error: readback ? "" : "queue_readback_pending",
-        receipt: {
-          kind: "queue",
-          id: queuedSubmission.id,
-          clientUserMessageId: task.idempotencyKey,
-          readback: readback ? "client-id" : "pending",
-          readbackSource: addReadback ? "queue-add" : "queue-list",
-        },
-      };
-    }
-    const result = await appServerRequest("turn/start", {
-      threadId: record.supervisorThreadID,
-      input,
-      clientUserMessageId: task.idempotencyKey,
-    });
-    const turn = result?.turn;
-    if (!turn?.id) {
-      return {
-        phase: "unknown",
-        error: "turn_receipt_missing",
+        phase: "blocked",
+        error: "supervisor-relay-unavailable",
         receipt: null,
       };
     }
-    const readback = await readTurnClientID(
-      record.supervisorThreadID,
-      turn.id,
-      task.idempotencyKey
-    );
+    const result = await relay.deliver({
+      targetThreadID: record.supervisorThreadID,
+      expectedCWD: normalizePath(thread?.cwd),
+      expectedRepository: record.repository,
+      idempotencyKey: task.idempotencyKey,
+      title: task.action === "unpin"
+        ? `Codex Plus 项目组 Unpin 任务｜${record.repository}`
+        : `Codex Plus 项目组 Pin 任务｜${record.repository}`,
+      message,
+      issueURL: record.projectIssue?.url || record.registrySource,
+    });
+    const phase = result?.status === "delivered"
+      ? "sent"
+      : result?.status === "unknown"
+        ? "unknown"
+        : "failed";
     return {
-      phase: readback ? "sent" : "unconfirmed",
-      error: readback ? "" : "turn_readback_pending",
-      receipt: {
-        kind: "turn",
-        id: turn.id,
-        clientUserMessageId: task.idempotencyKey,
-        readback: readback ? "client-id" : "pending",
-      },
+      phase,
+      error: result?.error ?? "",
+      receipt: result?.receipt ?? null,
+      relayStatus: result?.status ?? "blocked",
     };
   }
 
@@ -1189,6 +1103,7 @@
     const common = {
       schema: "codex-plus.project-pin-board/v1",
       action,
+      transport: "managed-page-cdp-ui",
       projectGroupID: record.projectGroupID,
       supervisorThreadID: record.supervisorThreadID,
       repository: record.repository,
@@ -1279,11 +1194,27 @@
     const now = Date.now();
     const same = previous?.key === task.idempotencyKey &&
       previous?.action === action;
+    const legacyReceipt = same &&
+      ["queue", "turn"].includes(previous?.receipt?.kind);
+    if (legacyReceipt) {
+      return {
+        phase: "unknown",
+        error: "legacy_delivery_unverified",
+        task,
+        receipt: previous.receipt,
+        skipped: true,
+      };
+    }
+    const message = same && typeof previous?.message === "string" &&
+      previous.message
+      ? previous.message
+      : taskInstructions(task);
     const confirmed =
-      previous?.receipt?.readback === "client-id";
+      previous?.phase === "sent" &&
+      previous?.receipt?.messageReadback === true;
     if (
       same &&
-      ["sent", "queued", "accepted"].includes(previous.phase) &&
+      previous?.phase === "sent" &&
       confirmed
     ) {
       return {
@@ -1301,6 +1232,7 @@
         "failed",
         "unknown",
         "unconfirmed",
+        "blocked",
         "sent",
         "queued",
       ].includes(previous.phase) &&
@@ -1320,6 +1252,7 @@
       action,
       phase: "sending",
       at: now,
+      message,
       receipt: null,
       error: "",
     });
@@ -1333,12 +1266,13 @@
       };
     }
     try {
-      const result = await sendTask(record, task, thread);
+      const result = await sendTask(record, task, thread, message);
       const wroteResult = writeDispatch(record.projectGroupID, {
         key: task.idempotencyKey,
         action,
         phase: result.phase,
         at: Date.now(),
+        message,
         receipt: result.receipt,
         error: result.error,
       });
@@ -1358,7 +1292,7 @@
         skipped: false,
       };
     } catch (error) {
-      const message = error instanceof Error
+      const errorMessage = error instanceof Error
         ? error.message
         : String(error ?? "");
       writeDispatch(record.projectGroupID, {
@@ -1366,12 +1300,13 @@
         action,
         phase: "failed",
         at: Date.now(),
+        message,
         receipt: null,
-        error: message,
+        error: errorMessage,
       });
       return {
         phase: "failed",
-        error: message,
+        error: errorMessage,
         task,
         receipt: null,
         skipped: false,
@@ -1429,9 +1364,7 @@
       return "thread-repository-mismatch";
     }
     if (thread?.canAcceptDirectInput !== true) {
-      const notLoaded = thread?.canAcceptDirectInput === null &&
-        thread?.status?.type === "notLoaded";
-      if (!notLoaded) return "thread-not-ready";
+      return "thread-not-ready";
     }
     if (thread?.status?.type === "systemError") {
       return "thread-system-error";

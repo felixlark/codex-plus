@@ -1,0 +1,1366 @@
+;(() => {
+  const VERSION = 1;
+  const PROTOCOL = 1;
+  const SCHEMA = "codex-plus.supervisor-relay/v1";
+  const STORAGE_PREFIX = "codex-plus.supervisor-relay.v1.";
+  const LOCK_NAME = "codex-plus.supervisor-relay.delivery.v1";
+  const WAIT_TIMEOUT_MS = 8_000;
+  const POLL_MS = 100;
+  const APP_SERVER_TIMEOUT_MS = 8_000;
+  const FIXED_REPLY_LINE = "回复时请使用说人话技能，重新格式化。";
+
+  const old = globalThis.__codexPlusSupervisorRelay;
+  old?.dispose?.();
+
+  let disposed = false;
+  let appServerRequestSequence = 0;
+  let appServerMessageListener = null;
+  let lastResult = null;
+  const appServerPending = new Map();
+
+  function normalizePath(value) {
+    return typeof value === "string"
+      ? value.trim().replace(/\\/g, "/").replace(/\/+$/u, "")
+      : "";
+  }
+
+  function normalizeThreadID(value) {
+    const match =
+      /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu
+        .exec(typeof value === "string" ? value.trim() : "");
+    return match?.[1].toLowerCase() ?? "";
+  }
+
+  function normalizeRepository(value) {
+    const text = typeof value === "string" ? value.trim() : "";
+    const match =
+      /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https:\/\/github\.com\/)([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/u
+        .exec(text);
+    if (match && ![".", ".."].includes(match[2])) {
+      return `${match[1]}/${match[2]}`;
+    }
+    const plain = /^([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+)$/u.exec(text);
+    return plain && ![".", ".."].includes(plain[2])
+      ? `${plain[1]}/${plain[2]}`
+      : "";
+  }
+
+  function projectRoots(project) {
+    return (project?.roots ?? [])
+      .map(root => typeof root === "string" ? root : root?.path)
+      .map(normalizePath)
+      .filter(Boolean);
+  }
+
+  function metadataValue(metadata, name) {
+    const value = metadata?.[name];
+    return typeof value === "string" ? value.trim() : "";
+  }
+
+  function parseIssueURL(value) {
+    const match =
+      /^https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+)\/issues\/([1-9][0-9]*)$/u
+        .exec(typeof value === "string" ? value.trim() : "");
+    if (!match || [".", ".."].includes(match[2])) return null;
+    return {
+      url: match[0],
+      repository: `${match[1]}/${match[2]}`,
+      number: Number(match[3]),
+    };
+  }
+
+  function validatePayload(payload) {
+    if (!payload || typeof payload !== "object") {
+      return {error: "payload_invalid"};
+    }
+    const targetThreadID = normalizeThreadID(payload.targetThreadID);
+    const expectedCWD = normalizePath(payload.expectedCWD);
+    const expectedRepository = normalizeRepository(
+      payload.expectedRepository
+    );
+    const idempotencyKey = typeof payload.idempotencyKey === "string"
+      ? payload.idempotencyKey.trim()
+      : "";
+    const title = typeof payload.title === "string"
+      ? payload.title.trim()
+      : "";
+    const message = typeof payload.message === "string"
+      ? payload.message.trim()
+      : "";
+    const issue = parseIssueURL(payload.issueURL);
+    if (
+      !targetThreadID ||
+      !expectedCWD ||
+      !expectedRepository ||
+      !idempotencyKey ||
+      !title ||
+      !message ||
+      !issue
+    ) {
+      return {error: "payload_invalid"};
+    }
+    if (issue.repository !== expectedRepository) {
+      return {error: "issue_repository_mismatch"};
+    }
+    return {
+      error: "",
+      value: {
+        targetThreadID,
+        expectedCWD,
+        expectedRepository,
+        idempotencyKey,
+        title,
+        message,
+        issueURL: issue.url,
+      },
+    };
+  }
+
+  async function sha256(value) {
+    const bytes = new TextEncoder().encode(value);
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+    return [...new Uint8Array(digest)]
+      .map(byte => byte.toString(16).padStart(2, "0"))
+      .join("");
+  }
+
+  function payloadFingerprint(payload) {
+    return JSON.stringify({
+      targetThreadID: payload.targetThreadID,
+      expectedCWD: payload.expectedCWD,
+      expectedRepository: payload.expectedRepository,
+      idempotencyKey: payload.idempotencyKey,
+      title: payload.title,
+      message: payload.message,
+      issueURL: payload.issueURL,
+    });
+  }
+
+  function ledgerKey(digest) {
+    return `${STORAGE_PREFIX}ledger.${digest}`;
+  }
+
+  function readLedger(digest) {
+    try {
+      const raw = globalThis.localStorage?.getItem(ledgerKey(digest));
+      if (!raw) return {entry: null, error: ""};
+      const entry = JSON.parse(raw);
+      if (
+        !entry ||
+        typeof entry !== "object" ||
+        entry.schema !== SCHEMA ||
+        entry.digest !== digest ||
+        typeof entry.idempotencyKey !== "string" ||
+        typeof entry.payloadHash !== "string" ||
+        typeof entry.status !== "string"
+      ) {
+        return {entry: null, error: "relay_ledger_invalid"};
+      }
+      return {entry, error: ""};
+    } catch {
+      return {entry: null, error: "relay_ledger_unavailable"};
+    }
+  }
+
+  function writeLedger(digest, entry) {
+    try {
+      globalThis.localStorage?.setItem(
+        ledgerKey(digest),
+        JSON.stringify({
+          schema: SCHEMA,
+          digest,
+          updatedAt: new Date().toISOString(),
+          ...entry,
+        })
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function ensureAppServerListener() {
+    if (appServerMessageListener) return;
+    appServerMessageListener = event => {
+      const data = event.data;
+      if (data?.type !== "mcp-response" || !data.message?.id) return;
+      const pending = appServerPending.get(data.message.id);
+      if (!pending) return;
+      appServerPending.delete(data.message.id);
+      clearTimeout(pending.timer);
+      if (data.message.error) {
+        pending.reject(new Error(
+          data.message.error.message || "Codex 页面接口失败"
+        ));
+      } else {
+        pending.resolve(data.message.result ?? {});
+      }
+    };
+    window.addEventListener("message", appServerMessageListener);
+  }
+
+  function appServerRequest(method, params) {
+    if (disposed) {
+      return Promise.reject(new Error("runtime_disposed"));
+    }
+    const bridge = globalThis.electronBridge;
+    if (typeof bridge?.sendMessageFromView !== "function") {
+      return Promise.reject(new Error("app_server_bridge_unavailable"));
+    }
+    ensureAppServerListener();
+    const messageID =
+      `codex-plus-relay-${method.replaceAll("/", "-")}-` +
+      `${Date.now()}-${++appServerRequestSequence}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        appServerPending.delete(messageID);
+        reject(new Error(`Codex 页面接口超时：${method}`));
+      }, APP_SERVER_TIMEOUT_MS);
+      appServerPending.set(messageID, {resolve, reject, timer});
+      Promise.resolve(bridge.sendMessageFromView({
+        type: "mcp-request",
+        hostId: "local",
+        request: {id: messageID, method, params},
+      })).catch(error => {
+        clearTimeout(timer);
+        appServerPending.delete(messageID);
+        reject(error);
+      });
+    });
+  }
+
+  async function projectList() {
+    const projects = [];
+    let cursor = null;
+    for (let page = 0; page < 100; page += 1) {
+      const result = await appServerRequest(
+        "project/list",
+        cursor ? {cursor} : {}
+      );
+      if (!Array.isArray(result?.data)) {
+        throw new Error("project/list 返回格式不符");
+      }
+      projects.push(...result.data);
+      cursor = result.nextCursor ?? null;
+      if (!cursor) return projects;
+    }
+    throw new Error("project/list 分页未结束");
+  }
+
+  async function threadRead(threadID) {
+    const result = await appServerRequest("thread/read", {
+      threadId: threadID,
+      includeTurns: false,
+    });
+    if (!result?.thread) throw new Error("thread/read 没有返回线程");
+    return result.thread;
+  }
+
+  async function verifyTarget(payload) {
+    let projects;
+    try {
+      projects = await projectList();
+    } catch (error) {
+      return {
+        error: "app_server_bridge_unavailable",
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
+    const matches = projects.filter(project =>
+      normalizeThreadID(metadataValue(
+        project?.metadata,
+        "codex_plus_supervisor_thread_id"
+      )) === payload.targetThreadID
+    );
+    if (matches.length === 0) {
+      return {error: "target_registry_missing"};
+    }
+    if (matches.length !== 1) {
+      return {error: "target_registry_ambiguous"};
+    }
+    const project = matches[0];
+    const metadata = project?.metadata ?? {};
+    const registeredRepository = normalizeRepository(metadataValue(
+      metadata,
+      "codex_plus_repository"
+    ));
+    if (registeredRepository !== payload.expectedRepository) {
+      return {error: "target_repository_mismatch"};
+    }
+    if (!projectRoots(project).includes(payload.expectedCWD)) {
+      return {error: "target_cwd_mismatch"};
+    }
+    if (!metadataValue(metadata, "codex_plus_registry_source")) {
+      return {error: "target_registry_incomplete"};
+    }
+
+    let thread;
+    try {
+      thread = await threadRead(payload.targetThreadID);
+    } catch (error) {
+      return {
+        error: "app_server_bridge_unavailable",
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
+    if (normalizeThreadID(thread?.id) !== payload.targetThreadID) {
+      return {error: "target_thread_id_mismatch"};
+    }
+    if (normalizePath(thread?.cwd) !== payload.expectedCWD) {
+      return {error: "target_thread_cwd_mismatch"};
+    }
+    if (
+      normalizeRepository(thread?.gitInfo?.originUrl) !==
+        payload.expectedRepository
+    ) {
+      return {error: "target_thread_repository_mismatch"};
+    }
+    if (thread?.canAcceptDirectInput !== true) {
+      return {error: "target_thread_not_ready"};
+    }
+    if (thread?.status?.type === "systemError") {
+      return {error: "target_thread_system_error"};
+    }
+    return {error: "", project, thread};
+  }
+
+  function visible(element) {
+    if (!element?.isConnected) return false;
+    const style = globalThis.getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+    return style.display !== "none" &&
+      style.visibility !== "hidden" &&
+      rect.width > 0 &&
+      rect.height > 0;
+  }
+
+  function mainFocusArea() {
+    const areas = [...document.querySelectorAll(
+      '[data-app-shell-focus-area="main"]'
+    )].filter(area =>
+      visible(area) &&
+      area.querySelector("[data-above-composer-conversation-id]")
+    );
+    if (areas.length === 0) {
+      return {area: null, error: "main_focus_area_unavailable"};
+    }
+    if (areas.length !== 1) {
+      return {area: null, error: "main_focus_area_ambiguous"};
+    }
+    return {area: areas[0], error: ""};
+  }
+
+  function threadRows(threadID) {
+    return [...document.querySelectorAll(
+      "[data-app-action-sidebar-thread-row]"
+    )].filter(row =>
+      normalizeThreadID(
+        row.getAttribute("data-app-action-sidebar-thread-id")
+      ) === threadID
+    );
+  }
+
+  function rowButton(row) {
+    return row?.querySelector?.(
+      "button[data-interactive-row-button]"
+    ) ?? null;
+  }
+
+  function rowSectionName(row) {
+    return row?.closest?.(
+      "[data-app-action-sidebar-section]"
+    )?.getAttribute?.("data-app-action-sidebar-section-heading") ?? "";
+  }
+
+  function chooseRow(rows, preferredSection) {
+    const usable = rows.filter(row => {
+      const button = rowButton(row);
+      return visible(row) && visible(button) &&
+        button.disabled !== true &&
+        button.getAttribute("aria-disabled") !== "true";
+    });
+    if (!usable.length) return null;
+    const preferred = usable.filter(row =>
+      rowSectionName(row) === preferredSection
+    );
+    return preferred.length === 1 ? preferred[0] : usable[0];
+  }
+
+  function sections() {
+    return [...document.querySelectorAll(
+      "[data-app-action-sidebar-section]"
+    )];
+  }
+
+  function sectionHeading(section) {
+    return section?.getAttribute?.(
+      "data-app-action-sidebar-section-heading"
+    ) ?? "";
+  }
+
+  function sectionCollapsed(section) {
+    return section?.getAttribute?.(
+      "data-app-action-sidebar-section-collapsed"
+    ) === "true";
+  }
+
+  function sectionToggle(section) {
+    return [...section.querySelectorAll(
+      "[data-app-action-sidebar-section-toggle]"
+    )].find(visible) ?? null;
+  }
+
+  async function waitFor(probe, timeout = WAIT_TIMEOUT_MS) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      if (disposed) return null;
+      try {
+        const value = await probe();
+        if (value) return value;
+      } catch {
+        // A transient page state remains pending until the deadline.
+      }
+      await new Promise(resolve => setTimeout(resolve, POLL_MS));
+    }
+    return null;
+  }
+
+  async function setSectionCollapsed(section, collapsed) {
+    if (!section || sectionCollapsed(section) === collapsed) return true;
+    const toggle = sectionToggle(section);
+    if (!toggle) return false;
+    toggle.click();
+    return Boolean(await waitFor(
+      () => sectionCollapsed(section) === collapsed
+    ));
+  }
+
+  async function expandSectionsForTarget(threadID, sectionName) {
+    let row = chooseRow(threadRows(threadID), sectionName);
+    if (row) return row;
+    for (const section of sections()) {
+      if (!sectionCollapsed(section)) continue;
+      if (!await setSectionCollapsed(section, false)) return null;
+      row = chooseRow(threadRows(threadID), sectionName);
+      if (row) return row;
+    }
+    return chooseRow(threadRows(threadID), sectionName);
+  }
+
+  function currentConversationID() {
+    const main = mainFocusArea();
+    if (main.error) return {threadID: "", error: main.error};
+    const ids = [...new Set([...main.area.querySelectorAll(
+      "[data-above-composer-conversation-id]"
+    )]
+      .filter(marker => visible(
+        marker.closest("[data-codex-composer-root]")
+      ))
+      .map(marker => normalizeThreadID(
+        marker.getAttribute("data-above-composer-conversation-id")
+      ))
+      .filter(Boolean))];
+    if (ids.length === 1) return {threadID: ids[0], error: ""};
+    return {
+      threadID: "",
+      error: ids.length ? "composer_conversation_ambiguous" :
+        "composer_conversation_missing",
+    };
+  }
+
+  function composerRoot(threadID) {
+    const main = mainFocusArea();
+    if (main.error) return {root: null, marker: null};
+    const markers = [...main.area.querySelectorAll(
+      "[data-above-composer-conversation-id]"
+    )].filter(marker =>
+      visible(marker.closest("[data-codex-composer-root]")) &&
+      normalizeThreadID(
+        marker.getAttribute("data-above-composer-conversation-id")
+      ) === threadID
+    );
+    if (markers.length !== 1) return {root: null, marker: null};
+    const marker = markers[0];
+    const root = marker.closest("[data-codex-composer-root]");
+    return {root, marker};
+  }
+
+  function editorFor(threadID) {
+    const {root} = composerRoot(threadID);
+    if (!root) return {editor: null, root: null};
+    const editors = [...root.querySelectorAll(
+      '[data-codex-composer][role="textbox"]'
+    )].filter(visible);
+    return {
+      editor: editors.length === 1 ? editors[0] : null,
+      root,
+      count: editors.length,
+    };
+  }
+
+  function editorText(editor) {
+    return typeof editor?.innerText === "string"
+      ? editor.innerText
+      : String(editor?.textContent ?? "");
+  }
+
+  function composerBridge(editor) {
+    const parent = editor?.parentElement;
+    if (!parent) return null;
+    const key = Object.getOwnPropertyNames(parent).find(name =>
+      name.startsWith("__reactFiber$") ||
+      name.startsWith("__reactInternalInstance$")
+    );
+    if (!key) return null;
+    let fiber = parent[key];
+    for (let depth = 0; fiber && depth < 24; fiber = fiber.return, depth += 1) {
+      const props = fiber.memoizedProps;
+      const controller = props?.composerController;
+      if (
+        controller?.view?.dom === editor ||
+        controller?.view?.dom?.contains?.(editor)
+      ) {
+        return {controller, props};
+      }
+    }
+    return null;
+  }
+
+  function normalizedEditorText(value) {
+    return String(value ?? "").replace(/\r\n?/gu, "\n").replace(/\n+$/u, "");
+  }
+
+  function comparableEditorText(value) {
+    return normalizedEditorText(value).replace(/\s+/gu, "");
+  }
+
+  function sameEditorText(left, right) {
+    return left === right ||
+      comparableEditorText(left) === comparableEditorText(right);
+  }
+
+  function textMismatch(left, right) {
+    const normalizedLeft = comparableEditorText(left);
+    const normalizedRight = comparableEditorText(right);
+    const limit = Math.min(normalizedLeft.length, normalizedRight.length);
+    let index = 0;
+    while (index < limit &&
+      normalizedLeft[index] === normalizedRight[index]) {
+      index += 1;
+    }
+    return {
+      index,
+      leftLength: normalizedLeft.length,
+      rightLength: normalizedRight.length,
+      leftCode: normalizedLeft.charCodeAt(index),
+      rightCode: normalizedRight.charCodeAt(index),
+    };
+  }
+
+  const ATTACHMENT_SELECTOR =
+    "img:not(.ProseMirror-separator), " +
+    "[data-file-attachment], [data-attachment-id], " +
+    "[data-composer-attachment-pill]";
+  const ATTACHMENT_IDENTITY_ATTRIBUTES = [
+    "alt",
+    "aria-label",
+    "data-attachment-id",
+    "data-testid",
+    "title",
+  ];
+
+  function attachmentText(node) {
+    return String(node.innerText ?? node.textContent ?? "")
+      .replace(/\s+/gu, " ")
+      .trim();
+  }
+
+  function hasDraft(editor, root = editor) {
+    const text = editorText(editor);
+    const bridge = composerBridge(editor);
+    const controllerText = bridge?.controller?.getPlainText?.() ??
+      bridge?.controller?.getText?.() ??
+      "";
+    const nonEmptyParagraph = [...editor.querySelectorAll("p")].some(
+      paragraph =>
+        !paragraph.hasAttribute("data-empty-paragraph") &&
+        String(paragraph.innerText ?? paragraph.textContent ?? "").trim()
+    );
+    const attachments = root.querySelectorAll(ATTACHMENT_SELECTOR).length;
+    return {
+      draft: Boolean(
+        text.trim() ||
+        String(controllerText).trim() ||
+        nonEmptyParagraph ||
+        attachments
+      ),
+      text,
+    };
+  }
+
+  function attachmentSnapshot(root) {
+    return [...root.querySelectorAll(ATTACHMENT_SELECTOR)].map(
+      node => {
+        const attributes = [...node.attributes]
+          .filter(attribute =>
+            ATTACHMENT_IDENTITY_ATTRIBUTES.includes(attribute.name)
+          )
+          .sort((left, right) =>
+            left.name.localeCompare(right.name)
+          )
+          .map(attribute => `${attribute.name}=${attribute.value}`);
+        return [node.tagName, ...attributes, attachmentText(node)].join("|");
+      }
+    );
+  }
+
+  async function navigateToThread(threadID, sectionName) {
+    const current = currentConversationID();
+    if (!current.error && current.threadID === threadID) {
+      return {error: ""};
+    }
+    const row = await expandSectionsForTarget(threadID, sectionName);
+    if (!row) return {error: "target_sidebar_row_missing"};
+    const button = rowButton(row);
+    if (!button) return {error: "target_sidebar_button_missing"};
+    button.click();
+    const ready = await waitFor(() => {
+      const next = currentConversationID();
+      if (next.error || next.threadID !== threadID) return false;
+      const {editor} = editorFor(threadID);
+      return Boolean(editor);
+    });
+    return ready ? {error: ""} : {error: "target_page_not_ready"};
+  }
+
+  function sidebarScrollSnapshot() {
+    const root = document.querySelector(".app-shell-left-panel");
+    if (!root) return null;
+    const candidates = [...root.querySelectorAll("*")]
+      .filter(element =>
+        element.clientWidth > 8 &&
+        element.scrollHeight > element.clientHeight + 1
+      )
+      .sort((left, right) =>
+        right.scrollHeight - left.scrollHeight
+      );
+    return {
+      panelScrollTop: root.scrollTop,
+      inner: candidates[0]
+        ? {
+          index: 0,
+          scrollTop: candidates[0].scrollTop,
+        }
+        : null,
+    };
+  }
+
+  function restoreSidebarScroll(snapshot) {
+    if (!snapshot) return true;
+    const root = document.querySelector(".app-shell-left-panel");
+    if (!root) return false;
+    const candidates = [...root.querySelectorAll("*")]
+      .filter(element =>
+        element.clientWidth > 8 &&
+        element.scrollHeight > element.clientHeight + 1
+      )
+      .sort((left, right) =>
+        right.scrollHeight - left.scrollHeight
+      );
+    root.scrollTop = snapshot.panelScrollTop;
+    let restored = root.scrollTop === snapshot.panelScrollTop;
+    if (snapshot.inner) {
+      const inner = candidates[snapshot.inner.index];
+      if (!inner) return false;
+      inner.scrollTop = snapshot.inner.scrollTop;
+      restored = restored &&
+        inner.scrollTop === snapshot.inner.scrollTop;
+    }
+    return restored;
+  }
+
+  async function captureUIState() {
+    const current = currentConversationID();
+    if (current.error) return {error: current.error};
+    const {editor, root} = editorFor(current.threadID);
+    if (!editor || !root) return {error: "original_composer_missing"};
+    return {
+      error: "",
+      originalThreadID: current.threadID,
+      originalText: editorText(editor),
+      originalAttachments: attachmentSnapshot(root),
+      sections: sections().map(section => ({
+        heading: sectionHeading(section),
+        collapsed: sectionCollapsed(section),
+      })),
+      scroll: sidebarScrollSnapshot(),
+    };
+  }
+
+  async function restoreUIState(snapshot) {
+    let originalNavigation = {error: ""};
+    if (snapshot?.originalThreadID) {
+      originalNavigation = await navigateToThread(
+        snapshot.originalThreadID,
+        ""
+      );
+    }
+    let draftRestored = false;
+    let attachmentsRestored = false;
+    if (!originalNavigation.error) {
+      const {editor, root} = editorFor(snapshot.originalThreadID);
+      if (editor && root) {
+        attachmentsRestored = JSON.stringify(attachmentSnapshot(root)) ===
+          JSON.stringify(snapshot.originalAttachments ?? []);
+        let currentText = editorText(editor);
+        if (sameEditorText(currentText, snapshot.originalText)) {
+          draftRestored = true;
+        } else if (
+          snapshot.originalText.trim() &&
+          normalizedEditorText(currentText).trim() === ""
+        ) {
+          editor.focus({preventScroll: true});
+          if (selectEditorContents(editor)) {
+            document.execCommand("insertText", false, snapshot.originalText);
+          }
+          await waitFor(() =>
+            sameEditorText(editorText(editor), snapshot.originalText)
+          );
+          currentText = editorText(editor);
+          draftRestored = sameEditorText(
+            currentText,
+            snapshot.originalText
+          );
+        }
+      }
+    }
+    let sectionsRestored = true;
+    for (const saved of snapshot?.sections ?? []) {
+      const section = sections().find(candidate =>
+        sectionHeading(candidate) === saved.heading
+      );
+      if (!section) {
+        sectionsRestored = false;
+        continue;
+      }
+      if (!await setSectionCollapsed(section, saved.collapsed)) {
+        sectionsRestored = false;
+      }
+    }
+    const scrollRestored = restoreSidebarScroll(snapshot?.scroll ?? null);
+    const ok = !originalNavigation.error &&
+      draftRestored &&
+      attachmentsRestored &&
+      sectionsRestored &&
+      scrollRestored;
+    return {
+      ok,
+      draftRestored,
+      attachmentsRestored,
+      sectionsRestored,
+      scrollRestored,
+      originalThreadID: snapshot?.originalThreadID ?? "",
+      error: originalNavigation.error ||
+        (!draftRestored ? "original_draft_restore_failed" :
+          !attachmentsRestored ? "original_attachments_restore_failed" :
+            !sectionsRestored ? "sidebar_state_restore_failed" :
+              !scrollRestored ? "sidebar_scroll_restore_failed" : ""),
+    };
+  }
+
+  function markerFor(digest) {
+    return `[[codex-plus-supervisor-relay/v1:${digest}]]`;
+  }
+
+  function taskText(payload, marker) {
+    const parts = [
+      payload.title,
+      marker,
+      payload.message,
+      `Issue: ${payload.issueURL}`,
+    ];
+    if (!payload.message.includes(FIXED_REPLY_LINE)) {
+      parts.push(FIXED_REPLY_LINE);
+    }
+    return parts.join("\n\n");
+  }
+
+  function messageReadback(marker) {
+    const main = mainFocusArea();
+    if (main.error) {
+      return {state: "unconfirmed", count: 0, error: main.error};
+    }
+    const count = [...main.area.querySelectorAll(
+      '[data-user-message-bubble], ' +
+      '[role="group"][aria-label^="Preview queued message"]'
+    )].filter(bubble =>
+      String(bubble.innerText ?? bubble.textContent ?? "")
+        .includes(marker)
+    ).length;
+    if (count === 1) return {state: "delivered", count, error: ""};
+    if (count === 0) return {state: "unconfirmed", count, error: ""};
+    return {state: "duplicate", count, error: "marker_duplicate"};
+  }
+
+  function findSendButton(root) {
+    const buttons = [...root.querySelectorAll("button, [role='button']")]
+      .filter(button =>
+        visible(button) &&
+        button.disabled !== true &&
+        button.getAttribute("aria-disabled") !== "true" &&
+        (
+          button.hasAttribute("data-composer-send") ||
+          button.getAttribute("aria-label") === "Send" ||
+          button.getAttribute("aria-label") === "发送"
+        )
+      );
+    return buttons.length === 1 ? buttons[0] : null;
+  }
+
+  function selectEditorContents(editor) {
+    const selection = globalThis.getSelection?.();
+    if (!selection) return false;
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    return true;
+  }
+
+  function moveCaretToEnd(editor) {
+    const selection = globalThis.getSelection?.();
+    if (!selection) return false;
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    range.collapse(false);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    return true;
+  }
+
+  function injectText(editor, text) {
+    const bridge = composerBridge(editor);
+    if (typeof bridge?.controller?.setText === "function") {
+      bridge.controller.setInputActive?.(true);
+      bridge.controller.setText(text);
+      return true;
+    }
+    editor.focus({preventScroll: true});
+    if (!moveCaretToEnd(editor)) return false;
+    document.execCommand("insertText", false, text);
+    return true;
+  }
+
+  function clearInjectedText(editor, text) {
+    if (!sameEditorText(editorText(editor), text)) {
+      return false;
+    }
+    const bridge = composerBridge(editor);
+    if (typeof bridge?.controller?.setText === "function") {
+      bridge.controller.setText("");
+      return sameEditorText(editorText(editor), "");
+    }
+    editor.focus({preventScroll: true});
+    if (!selectEditorContents(editor)) return false;
+    document.execCommand("delete", false);
+    return normalizedEditorText(editorText(editor)).trim() === "";
+  }
+
+  function clearInjectedCopies(threadID, expectedEditor, text) {
+    const current = editorFor(threadID).editor;
+    for (const candidate of [expectedEditor, current]) {
+      if (
+        candidate &&
+        sameEditorText(editorText(candidate), text)
+      ) {
+        clearInjectedText(candidate, text);
+      }
+    }
+  }
+
+  function composerIsCurrent(threadID, root, editor) {
+    const current = editorFor(threadID);
+    return Boolean(
+      editor?.isConnected &&
+      root?.isConnected &&
+      current.root === root &&
+      current.editor === editor
+    );
+  }
+
+  async function submitComposer(threadID, expectedRoot, expectedEditor) {
+    if (!composerIsCurrent(threadID, expectedRoot, expectedEditor)) {
+      return {error: "target_composer_replaced", kind: ""};
+    }
+    const {editor, root} = editorFor(threadID);
+    const button = findSendButton(root);
+    if (button) {
+      button.click();
+      return {error: "", kind: "button"};
+    }
+    const bridge = composerBridge(editor);
+    if (!bridge) return {error: "native_send_unavailable", kind: ""};
+    if (bridge.props?.submitReady === false) {
+      return {error: "composer_not_submit_ready", kind: ""};
+    }
+    if (typeof bridge.props?.onSubmit !== "function") {
+      return {error: "native_send_unavailable", kind: ""};
+    }
+    bridge.props.onSubmit();
+    return {error: "", kind: "composer-onSubmit"};
+  }
+
+  function makeResult(status, payload, digest, extra = {}) {
+    return {
+      schema: SCHEMA,
+      status,
+      idempotencyKey: payload?.idempotencyKey ?? "",
+      targetThreadID: payload?.targetThreadID ?? "",
+      marker: digest ? markerFor(digest) : "",
+      error: "",
+      receipt: null,
+      replayed: false,
+      ...extra,
+    };
+  }
+
+  function replayResult(entry, payload) {
+    const status = entry.status === "sending" ? "unknown" : entry.status;
+    const error = entry.status === "sending"
+      ? "interrupted_delivery"
+      : entry.error ?? "";
+    return makeResult(status, payload, entry.digest, {
+      error,
+      receipt: entry.receipt ?? null,
+      replayed: true,
+    });
+  }
+
+  async function deliverLocked(payload, digest, payloadHash) {
+    let ledgerWritten = false;
+    let messageDelivered = false;
+    const currentLedger = readLedger(digest);
+    if (currentLedger.error) {
+      return makeResult("blocked", payload, digest, {
+        error: currentLedger.error,
+      });
+    }
+    if (currentLedger.entry) {
+      if (currentLedger.entry.payloadHash !== payloadHash) {
+        return makeResult("blocked", payload, digest, {
+          error: "idempotency_conflict",
+        });
+      }
+      if (currentLedger.entry.status === "sending") {
+        ledgerWritten = writeLedger(digest, {
+          idempotencyKey: payload.idempotencyKey,
+          targetThreadID: payload.targetThreadID,
+          payloadHash,
+          status: "unknown",
+          error: "interrupted_delivery",
+          receipt: currentLedger.entry.receipt ?? null,
+        });
+      }
+      return replayResult(currentLedger.entry, payload);
+    }
+
+    const identity = await verifyTarget(payload);
+    if (identity.error) {
+      return makeResult("blocked", payload, digest, {
+        error: identity.error,
+        detail: identity.detail ?? "",
+      });
+    }
+
+    const ui = await captureUIState();
+    if (ui.error) {
+      return makeResult("blocked", payload, digest, {error: ui.error});
+    }
+    const marker = markerFor(digest);
+
+    async function attempt() {
+      const navigation = await navigateToThread(
+        payload.targetThreadID,
+        identity.thread?.section?.name ?? ""
+      );
+      if (navigation.error) {
+        return makeResult("blocked", payload, digest, {
+          error: navigation.error,
+        });
+      }
+      const {root, editor} = editorFor(payload.targetThreadID);
+      if (!root || !editor) {
+        return makeResult("blocked", payload, digest, {
+          error: "target_composer_unavailable",
+        });
+      }
+      if (!editor.isContentEditable) {
+        return makeResult("blocked", payload, digest, {
+          error: "target_composer_not_editable",
+        });
+      }
+      const existing = messageReadback(marker);
+      if (existing.state === "duplicate") {
+        return makeResult("blocked", payload, digest, {
+          error: existing.error,
+          detail: {markerMatches: existing.count},
+        });
+      }
+      if (existing.state === "delivered") {
+        const recovered = makeResult("delivered", payload, digest, {
+          receipt: {
+            kind: "managed-page-cdp-ui",
+            targetThreadID: payload.targetThreadID,
+            marker,
+            messageReadback: true,
+            recoveredFromMessage: true,
+          },
+        });
+        ledgerWritten = writeLedger(digest, {
+          idempotencyKey: payload.idempotencyKey,
+          targetThreadID: payload.targetThreadID,
+          payloadHash,
+          status: "delivered",
+          error: "",
+          receipt: recovered.receipt,
+        });
+        messageDelivered = true;
+        if (!ledgerWritten) {
+          return makeResult("unknown", payload, digest, {
+            error: "relay_ledger_write_failed",
+            receipt: {
+              ...recovered.receipt,
+              messageReadback: true,
+            },
+          });
+        }
+        return recovered;
+      }
+      const draft = hasDraft(editor, root);
+      if (draft.draft) {
+        return makeResult("blocked", payload, digest, {
+          error: "target_composer_draft",
+        });
+      }
+
+      ledgerWritten = writeLedger(digest, {
+        idempotencyKey: payload.idempotencyKey,
+        targetThreadID: payload.targetThreadID,
+        payloadHash,
+        status: "sending",
+        error: "",
+        receipt: {
+          kind: "managed-page-cdp-ui",
+          targetThreadID: payload.targetThreadID,
+          marker,
+          messageReadback: false,
+        },
+      });
+      if (!ledgerWritten) {
+        return makeResult("blocked", payload, digest, {
+          error: "relay_ledger_unavailable",
+        });
+      }
+
+      const text = taskText(payload, marker);
+      if (!injectText(editor, text)) {
+        return makeResult("unknown", payload, digest, {
+          error: "composer_injection_unconfirmed",
+          receipt: {
+            kind: "managed-page-cdp-ui",
+            targetThreadID: payload.targetThreadID,
+            marker,
+            messageReadback: false,
+          },
+        });
+      }
+      const injected = await waitFor(() =>
+        sameEditorText(editorText(editor), text)
+      );
+      if (!injected) {
+        const mismatch = textMismatch(editorText(editor), text);
+        clearInjectedText(editor, text);
+        return makeResult("unknown", payload, digest, {
+          error: "composer_injection_unconfirmed",
+          detail: mismatch,
+          receipt: {
+            kind: "managed-page-cdp-ui",
+            targetThreadID: payload.targetThreadID,
+            marker,
+            messageReadback: false,
+          },
+        });
+      }
+      const send = await waitFor(() => {
+        if (!composerIsCurrent(payload.targetThreadID, root, editor)) {
+          return {replaced: true};
+        }
+        const button = findSendButton(root);
+        if (button) return {button, kind: "button"};
+        const bridge = composerBridge(editor);
+        return typeof bridge?.props?.onSubmit === "function" &&
+          bridge.props?.submitReady !== false
+          ? {button: null, kind: "composer-onSubmit"}
+          : null;
+      });
+      if (!send) {
+        clearInjectedText(editor, text);
+        return makeResult("unknown", payload, digest, {
+          error: "native_send_unavailable",
+          receipt: {
+            kind: "managed-page-cdp-ui",
+            targetThreadID: payload.targetThreadID,
+            marker,
+            messageReadback: false,
+          },
+        });
+      }
+      if (send.replaced) {
+        clearInjectedCopies(
+          payload.targetThreadID,
+          editor,
+          text
+        );
+        return makeResult("unknown", payload, digest, {
+          error: "target_composer_replaced",
+          receipt: {
+            kind: "managed-page-cdp-ui",
+            targetThreadID: payload.targetThreadID,
+            marker,
+            messageReadback: false,
+          },
+        });
+      }
+      if (
+        !composerIsCurrent(payload.targetThreadID, root, editor) ||
+        !sameEditorText(editorText(editor), text)
+      ) {
+        const replaced = !composerIsCurrent(
+          payload.targetThreadID,
+          root,
+          editor
+        );
+        clearInjectedCopies(
+          payload.targetThreadID,
+          editor,
+          text
+        );
+        return makeResult("unknown", payload, digest, {
+          error: replaced
+            ? "target_composer_replaced"
+            : "page_changed_before_send",
+          detail: replaced
+            ? null
+            : textMismatch(editorText(editor), text),
+          receipt: {
+            kind: "managed-page-cdp-ui",
+            targetThreadID: payload.targetThreadID,
+            marker,
+            messageReadback: false,
+          },
+        });
+      }
+
+      const submit = await submitComposer(
+        payload.targetThreadID,
+        root,
+        editor
+      );
+      if (submit.error) {
+        clearInjectedCopies(
+          payload.targetThreadID,
+          editor,
+          text
+        );
+        return makeResult("unknown", payload, digest, {
+          error: submit.error,
+          receipt: {
+            kind: "managed-page-cdp-ui",
+            targetThreadID: payload.targetThreadID,
+            marker,
+            messageReadback: false,
+          },
+        });
+      }
+      const readback = await waitFor(() => {
+        const current = messageReadback(marker);
+        return current.state === "delivered" ? current : null;
+      });
+      const finalReadback = readback ?? messageReadback(marker);
+      messageDelivered = finalReadback.state === "delivered";
+      return readback
+        ? makeResult("delivered", payload, digest, {
+          receipt: {
+            kind: "managed-page-cdp-ui",
+            targetThreadID: payload.targetThreadID,
+            marker,
+            messageReadback: true,
+            submit: submit.kind,
+          },
+        })
+        : makeResult("unknown", payload, digest, {
+          error: finalReadback.state === "duplicate"
+            ? "marker_duplicate"
+            : "message_readback_unconfirmed",
+          detail: {markerMatches: finalReadback.count},
+          receipt: {
+            kind: "managed-page-cdp-ui",
+            targetThreadID: payload.targetThreadID,
+            marker,
+            messageReadback: false,
+          },
+        });
+    }
+
+    let outcome;
+    try {
+      outcome = await attempt();
+    } catch (error) {
+      outcome = makeResult(
+        ledgerWritten ? "unknown" : "blocked",
+        payload,
+        digest,
+        {
+          error: error instanceof Error
+            ? error.message
+            : String(error ?? "relay_failed"),
+        }
+      );
+    }
+    let restored;
+    try {
+      restored = await restoreUIState(ui);
+    } catch (error) {
+      restored = {
+        ok: false,
+        draftRestored: false,
+        attachmentsRestored: false,
+        sectionsRestored: false,
+        scrollRestored: false,
+        originalThreadID: ui.originalThreadID,
+        error: error instanceof Error
+          ? error.message
+          : "original_context_restore_failed",
+      };
+    }
+    if (!restored.ok) {
+      outcome = makeResult("unknown", payload, digest, {
+        error: restored.error || "original_context_restore_failed",
+        receipt: {
+          kind: "managed-page-cdp-ui",
+          targetThreadID: payload.targetThreadID,
+          marker,
+          messageReadback: messageDelivered,
+        },
+        restore: restored,
+      });
+    } else {
+      outcome.restore = restored;
+      outcome.receipt = {
+        ...(outcome.receipt ?? {}),
+        originalThreadID: restored.originalThreadID,
+        originalRestored: true,
+      };
+    }
+    if (disposed && outcome.status === "delivered") {
+      outcome.status = "unknown";
+      outcome.error = "runtime_disposed_after_send";
+    }
+    if (ledgerWritten) {
+      const wroteFinal = writeLedger(digest, {
+        idempotencyKey: payload.idempotencyKey,
+        targetThreadID: payload.targetThreadID,
+        payloadHash,
+        status: outcome.status,
+        error: outcome.error,
+        receipt: outcome.receipt,
+      });
+      if (!wroteFinal && outcome.status === "delivered") {
+        outcome.status = "unknown";
+        outcome.error = "relay_ledger_write_failed";
+      }
+    }
+    lastResult = outcome;
+    return outcome;
+  }
+
+  async function deliver(payload) {
+    if (disposed) {
+      return makeResult("blocked", payload, "", {
+        error: "runtime_disposed",
+      });
+    }
+    const validated = validatePayload(payload);
+    if (validated.error) {
+      return makeResult("blocked", payload, "", {
+        error: validated.error,
+      });
+    }
+    const normalized = validated.value;
+    const digest = await sha256([
+      SCHEMA,
+      normalized.targetThreadID,
+      normalized.expectedRepository,
+      normalized.idempotencyKey,
+    ].join("\n"));
+    const payloadHash = await sha256(payloadFingerprint(normalized));
+    const locks = globalThis.navigator?.locks;
+    if (typeof locks?.request !== "function") {
+      return makeResult("blocked", normalized, digest, {
+        error: "delivery_lock_unavailable",
+      });
+    }
+    try {
+      return await locks.request(
+        LOCK_NAME,
+        {mode: "exclusive"},
+        () => deliverLocked(normalized, digest, payloadHash)
+      );
+    } catch (error) {
+      return makeResult("blocked", normalized, digest, {
+        error: error instanceof Error
+          ? error.message
+          : "delivery_lock_failed",
+      });
+    }
+  }
+
+  function status() {
+    return {
+      installed: true,
+      schema: SCHEMA,
+      version: VERSION,
+      protocol: PROTOCOL,
+      phase: disposed ? "disposed" : "ready",
+      lastResult,
+    };
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    if (appServerMessageListener) {
+      window.removeEventListener("message", appServerMessageListener);
+      appServerMessageListener = null;
+    }
+    for (const pending of appServerPending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error("runtime_disposed"));
+    }
+    appServerPending.clear();
+    if (globalThis.__codexPlusSupervisorRelay === api) {
+      delete globalThis.__codexPlusSupervisorRelay;
+    }
+  }
+
+  const api = {
+    version: VERSION,
+    protocol: PROTOCOL,
+    schema: SCHEMA,
+    deliver,
+    status,
+    dispose,
+  };
+  globalThis.__codexPlusSupervisorRelay = api;
+  return api.status();
+})()
