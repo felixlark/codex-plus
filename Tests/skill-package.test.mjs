@@ -15,10 +15,6 @@ const featureSource = readFileSync(
   path.join(root, 'skill/runtime/codex-plus.js'),
   'utf8',
 ).replaceAll('"__CODEX_PLUS_VERSION__"', JSON.stringify(manifest.version));
-const pinSource = readFileSync(
-  path.join(root, 'skill/runtime/pin-project-board.js'),
-  'utf8',
-);
 const projectOrderSource = readFileSync(
   path.join(root, 'skill/runtime/project-order.js'),
   'utf8',
@@ -27,8 +23,8 @@ const relaySource = readFileSync(
   path.join(root, 'skill/runtime/supervisor-relay.js'),
   'utf8',
 );
-const supervisorBootstrapSource = readFileSync(
-  path.join(root, 'skill/runtime/supervisor-bootstrap.js'),
+const projectPersistenceSource = readFileSync(
+  path.join(root, 'skill/runtime/project-persistence.js'),
   'utf8',
 );
 const bundle = readFileSync(
@@ -42,8 +38,6 @@ test('Skill bundle contains the full managed window and Codex Plus runtime', () 
   assert.equal(bundle.includes('__codexPlusSkill'), true);
   assert.equal(bundle.includes('__codexPlusProjectOrder'), true);
   assert.equal(bundle.includes('__codexPlusSupervisorRelay'), true);
-  assert.equal(bundle.includes('__codexPlusPinProjectBoard'), true);
-  assert.equal(bundle.includes('__codexPlusSupervisorBootstrap'), true);
   assert.equal(bundle.includes(`const VERSION = "${manifest.version}"`), true);
   assert.equal(
     bundle.includes(
@@ -61,13 +55,24 @@ test('Skill bundle contains the full managed window and Codex Plus runtime', () 
   );
   assert.ok(
     bundle.indexOf(relaySource.trimStart()) <
-      bundle.indexOf(pinSource.trimStart()),
+      bundle.indexOf(projectPersistenceSource.trimStart()),
   );
-  assert.ok(
-    bundle.indexOf(pinSource.trimStart()) <
-      bundle.indexOf(supervisorBootstrapSource.trimStart()),
-  );
+  assert.equal(bundle.includes(projectOrderSource.trimStart()), true);
   assert.equal(bundle.includes(relaySource.trimStart()), true);
-  assert.equal(bundle.includes(pinSource.trimStart()), true);
-  assert.equal(bundle.includes(supervisorBootstrapSource.trimStart()), true);
+  assert.equal(bundle.includes(projectPersistenceSource.trimStart()), true);
+});
+
+test('Skill bundle ships no automatic heartbeat lifecycle', () => {
+  for (const marker of [
+    '__codexPlusPinProjectBoard = ',
+    '__codexPlusSupervisorBootstrap = ',
+    'codex-plus.project-pin-board',
+    'smart-shadow.project-supervisor-bootstrap',
+    'codex-plus.supervisor-bootstrap',
+  ]) {
+    assert.equal(bundle.includes(marker), false, marker);
+  }
+  assert.equal(bundle.includes('automation_update'), false);
+  assert.doesNotMatch(bundle, /\bthread\/start(?!ed)/u);
+  assert.doesNotMatch(bundle, /\bturn\/start\b/u);
 });

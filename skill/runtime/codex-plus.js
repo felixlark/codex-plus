@@ -6,6 +6,38 @@
     globalThis.__codexPlusFeatures?.dispose?.();
   } catch {}
 
+  function removeDeprecatedHeartbeatLifecycle() {
+    const retry = globalThis.__codexPlusSupervisorBootstrapRetry;
+    if (retry != null) {
+      try {
+        globalThis.clearInterval?.(retry);
+      } catch {}
+      try {
+        globalThis.clearTimeout?.(retry);
+      } catch {}
+    }
+    for (const name of [
+      "__codexPlusPinProjectBoard",
+      "__codexPlusSupervisorBootstrap",
+    ]) {
+      try {
+        globalThis[name]?.dispose?.();
+      } catch {}
+    }
+    for (const name of [
+      "__codexPlusSupervisorBootstrapRetry",
+      "__codexPlusSupervisorBootstrap",
+      "__codexPlusPinProjectBoard",
+      "__codexPlusSupervisorBootstrapFactory",
+    ]) {
+      try {
+        delete globalThis[name];
+      } catch {}
+    }
+  }
+
+  removeDeprecatedHeartbeatLifecycle();
+
   let disposed = false;
   let queued = false;
   let observer = null;
@@ -2490,7 +2522,7 @@
     rejectedIssueTabIDs.clear();
     globalThis.__codexPlusProjectOrder?.dispose?.();
     globalThis.__codexPlusSupervisorRelay?.dispose?.();
-    globalThis.__codexPlusPinProjectBoard?.dispose?.();
+    removeDeprecatedHeartbeatLifecycle();
     style.remove();
     notice?.remove();
     clearTimeout(noticeTimer);
@@ -2534,8 +2566,6 @@
           globalThis.__codexPlusProjectOrder?.status?.() ?? null,
         supervisorRelay:
           globalThis.__codexPlusSupervisorRelay?.status?.() ?? null,
-        pinProjectBoard:
-          globalThis.__codexPlusPinProjectBoard?.status?.() ?? null,
         newTaskSplit: {
           pending: Boolean(newTaskSplit),
           attempts: newTaskSplit?.attempts ?? 0,
