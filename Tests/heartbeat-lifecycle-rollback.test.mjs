@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {execFileSync, spawn} from 'node:child_process';
 import {existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs';
 import http from 'node:http';
@@ -15,17 +16,8 @@ const bundle = readFileSync(
   'utf8',
 );
 const BUNDLE_170_COMMIT = '8fd0921318a95059cc431dd328568f653013b599';
-const BUNDLE_170 = execFileSync(
-  'git',
-  [
-    '-C',
-    root,
-    'cat-file',
-    '-p',
-    `${BUNDLE_170_COMMIT}:skill/runtime/codex-plus.bundle.js`,
-  ],
-  {encoding: 'utf8', maxBuffer: 8 * 1024 * 1024},
-);
+const BUNDLE_170_SHA256 =
+  '25539a6745d431ded818d54e031fb094786f7cb217278e512ba264ddff74f765';
 const CHROME = process.env.CHROME_BIN
   ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const TARGET_ID = '01a23a76-7603-7041-90de-8e31b94dfe14';
@@ -237,6 +229,32 @@ test('rollback removes the automatic heartbeat lifecycles', () => {
   }
 });
 
+async function legacyBundle() {
+  let source = '';
+  try {
+    source = execFileSync(
+      'git',
+      [
+        '-C',
+        root,
+        'cat-file',
+        '-p',
+        `${BUNDLE_170_COMMIT}:skill/runtime/codex-plus.bundle.js`,
+      ],
+      {encoding: 'utf8', maxBuffer: 8 * 1024 * 1024},
+    );
+  } catch {
+    const response = await fetch(
+      `https://raw.githubusercontent.com/felixlark/codex-plus/${BUNDLE_170_COMMIT}/skill/runtime/codex-plus.bundle.js`,
+    );
+    assert.equal(response.ok, true, `legacy bundle HTTP ${response.status}`);
+    source = await response.text();
+  }
+  const digest = createHash('sha256').update(source).digest('hex');
+  assert.equal(digest, BUNDLE_170_SHA256);
+  return source;
+}
+
 test('a Pinned supervisor produces no delivery or heartbeat lifecycle', async t => {
   const cdp = await launchPage(t);
   await cdp.evaluate(`(() => {
@@ -403,8 +421,12 @@ test('a Pinned supervisor produces no delivery or heartbeat lifecycle', async t 
 });
 
 test('hot upgrade from 1.7.0 cannot revive the removed lifecycle', async t => {
-  assert.match(BUNDLE_170, /const VERSION = "1\.7\.0";/u);
-  assert.match(BUNDLE_170, /__codexPlusSupervisorBootstrapRetry = timer;/u);
+  const legacyBundleSource = await legacyBundle();
+  assert.match(legacyBundleSource, /const VERSION = "1\.7\.0";/u);
+  assert.match(
+    legacyBundleSource,
+    /__codexPlusSupervisorBootstrapRetry = timer;/u,
+  );
   const cdp = await launchPage(t);
   await cdp.evaluate(`(() => {
     const project = {
@@ -434,7 +456,7 @@ test('hot upgrade from 1.7.0 cannot revive the removed lifecycle', async t => {
     };
     return true;
   })()`);
-  await cdp.evaluate(BUNDLE_170);
+  await cdp.evaluate(legacyBundleSource);
   const legacy = await waitFor(async () => {
     const state = await cdp.evaluate(`(() => ({
       retry: Boolean(globalThis.__codexPlusSupervisorBootstrapRetry),
