@@ -1,0 +1,281 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import projectPersistence from '../skill/runtime/project-persistence.js';
+
+const {
+  collectSidebarAssignments,
+  createProjectPersistenceGuard,
+  normalizeThreadID,
+  planPersistence,
+  resolveServerProject,
+}=projectPersistence;
+
+const CABINET_LOCAL='91a821ba-6784-4d3b-9259-7077b99fe4d1';
+const CABINET_SERVER='01a1c392-021f-72f2-8d9b-eb0f948a1100';
+const DEVELOPMENT_LOCAL='16795af5-4b7d-4714-a31e-1542dfdf5b03';
+const DEVELOPMENT_SERVER='01a1c39b-4b1d-7e22-8445-108799619188';
+const THREAD_A='01a25f28-2351-73a1-b30e-19b137364a4a';
+const THREAD_B='01a25f34-af6b-7b72-a25e-3b1fbf654173';
+const THREAD_C='01a25f3c-6823-72f1-98b4-0b8c44c1dba9';
+
+function row(threadId,title='') {
+  return {
+    getAttribute(name) {
+      if(name==='data-app-action-sidebar-thread-id')return `local:${threadId}`;
+      if(name==='data-app-action-sidebar-thread-title')return title;
+      return null;
+    },
+    closest(selector) {
+      return selector==='[data-sidebar-project-container-id]'
+        ? this.container
+        : null;
+    },
+  };
+}
+
+function container(localProjectId,rows) {
+  const value={
+    rows,
+    getAttribute(name) {
+      return name==='data-sidebar-project-container-id'
+        ? `project:${localProjectId}`
+        : null;
+    },
+    querySelectorAll(selector) {
+      return selector==='[data-app-action-sidebar-thread-row]'
+        ? rows
+        : [];
+    },
+  };
+  for(const item of rows)item.container=value;
+  return value;
+}
+
+function sidebar(containers) {
+  return {
+    querySelectorAll(selector) {
+      return selector==='[data-sidebar-project-container-id]'
+        ? containers
+        : [];
+    },
+  };
+}
+
+const localProjects={
+  [CABINET_LOCAL]:{id:CABINET_LOCAL,name:'Cabinet',rootPaths:['/Users/longbiao/Documents/Cabinet']},
+  [DEVELOPMENT_LOCAL]:{id:DEVELOPMENT_LOCAL,name:'Development',rootPaths:['/Users/longbiao/Documents/Development','/Users/longbiao/Documents/Cabinet']},
+};
+const serverProjects=[
+  {id:CABINET_SERVER,name:'Cabinet',roots:[{path:'/Users/longbiao/Documents/Cabinet'}]},
+  {id:DEVELOPMENT_SERVER,name:'Development',roots:[{path:'/Users/longbiao/Documents/Development'},{path:'/Users/longbiao/Documents/Cabinet'}]},
+];
+
+test('thread ids accept the rendered local prefix and reject non-thread values', () => {
+  assert.equal(normalizeThreadID(`local:${THREAD_A}`),THREAD_A);
+  assert.equal(normalizeThreadID(THREAD_A),THREAD_A);
+  assert.equal(normalizeThreadID('local:'),null);
+  assert.equal(normalizeThreadID('project:91a821ba-6784-4d3b-9259-7077b99fe4d1'),null);
+});
+
+test('local project resolves to the unique app-server project by name and roots', () => {
+  assert.deepEqual(
+    resolveServerProject({localProjectId:CABINET_LOCAL,localProjects,serverProjects}),
+    {status:'resolved',serverProjectId:CABINET_SERVER},
+  );
+  assert.equal(
+    resolveServerProject({
+      localProjectId:CABINET_LOCAL,
+      localProjects,
+      serverProjects:[
+        ...serverProjects,
+        {id:'duplicate',name:'Cabinet',roots:[{path:'/Users/longbiao/Documents/Cabinet'}]},
+      ],
+    }).status,
+    'unknown',
+  );
+});
+
+test('sidebar collection reads only threads inside their exact project container', () => {
+  const cabinet=container(CABINET_LOCAL,[row(THREAD_A,'专员 #763')]);
+  const development=container(DEVELOPMENT_LOCAL,[row(THREAD_B,'专员 #600')]);
+  assert.deepEqual(
+    collectSidebarAssignments(sidebar([cabinet,development])),
+    [
+      {threadId:THREAD_A,localProjectId:CABINET_LOCAL,title:'专员 #763'},
+      {threadId:THREAD_B,localProjectId:DEVELOPMENT_LOCAL,title:'专员 #600'},
+    ],
+  );
+});
+
+test('new and moved threads write; pre-existing unbound debt stays for controlled backfill', () => {
+  const baseline=new Map([
+    [THREAD_A,CABINET_LOCAL],
+    [THREAD_C,CABINET_LOCAL],
+  ]);
+  const current=[
+    {threadId:THREAD_A,localProjectId:CABINET_LOCAL},
+    {threadId:THREAD_B,localProjectId:DEVELOPMENT_LOCAL},
+    {threadId:THREAD_C,localProjectId:DEVELOPMENT_LOCAL},
+  ];
+  const threadProjectById={
+    [THREAD_A]:null,
+    [THREAD_B]:null,
+    [THREAD_C]:null,
+  };
+  const ops=planPersistence({
+    baseline,
+    current,
+    threadProjectById,
+    serverProjectByLocalId:{
+      [CABINET_LOCAL]:CABINET_SERVER,
+      [DEVELOPMENT_LOCAL]:DEVELOPMENT_SERVER,
+    },
+  });
+  assert.deepEqual(
+    ops.filter(item=>item.status==='write').map(item=>item.threadId).sort(),
+    [THREAD_B,THREAD_C],
+  );
+  assert.equal(ops.length,2);
+});
+
+test('pre-existing unbound thread is not silently mass-backfilled at startup', () => {
+  const baseline=new Map([[THREAD_A,CABINET_LOCAL]]);
+  const ops=planPersistence({
+    baseline,
+    current:[{threadId:THREAD_A,localProjectId:CABINET_LOCAL}],
+    threadProjectById:{[THREAD_A]:null},
+    serverProjectByLocalId:{[CABINET_LOCAL]:CABINET_SERVER},
+  });
+  assert.deepEqual(ops,[]);
+});
+
+test('restart sees the persisted project and does not write again', () => {
+  const baseline=new Map([[THREAD_B,DEVELOPMENT_LOCAL]]);
+  const ops=planPersistence({
+    baseline,
+    current:[{threadId:THREAD_B,localProjectId:DEVELOPMENT_LOCAL}],
+    threadProjectById:{[THREAD_B]:DEVELOPMENT_SERVER},
+    serverProjectByLocalId:{[DEVELOPMENT_LOCAL]:DEVELOPMENT_SERVER},
+  });
+  assert.deepEqual(ops,[]);
+});
+
+test('unmapped or ambiguous project remains unknown and is never written', () => {
+  const ops=planPersistence({
+    baseline:new Map(),
+    current:[{threadId:THREAD_A,localProjectId:'unknown-project'}],
+    threadProjectById:{[THREAD_A]:null},
+    serverProjectByLocalId:{},
+  });
+  assert.deepEqual(ops,[{threadId:THREAD_A,localProjectId:'unknown-project',status:'unknown',reason:'project-not-mapped'}]);
+});
+
+test('guard persists a new thread, follows a move, and stays clean after restart', async () => {
+  const assignments={[THREAD_A]:{projectKind:'local',projectId:CABINET_LOCAL}};
+  const store={
+    [THREAD_A]:null,
+    [THREAD_B]:null,
+    [THREAD_C]:null,
+  };
+  const writes=[];
+  const bootstrap=async()=>({
+    globalStateEntries:[
+      {key:'local-projects',value:localProjects},
+      {key:'thread-project-assignments',value:assignments},
+      {key:'projectless-thread-ids',value:[]},
+    ],
+  });
+  const request=async(method,params)=>{
+    if(method==='project/list')return{data:serverProjects,nextCursor:null};
+    if(method==='thread/read'){
+      return{thread:{id:params.threadId,projectId:store[params.threadId]??null}};
+    }
+    if(method==='thread/metadata/update'){
+      writes.push({...params});
+      store[params.threadId]=params.projectId;
+      return{thread:{id:params.threadId,projectId:params.projectId}};
+    }
+    throw new Error(`unexpected request ${method}`);
+  };
+  const cabinet=container(CABINET_LOCAL,[row(THREAD_A,'专员 #763')]);
+  const development=container(DEVELOPMENT_LOCAL,[]);
+  const sidebarDocument=sidebar([cabinet,development]);
+  sidebarDocument.documentElement={};
+  const guard=createProjectPersistenceGuard({
+    sidebarDocument,
+    request,
+    bootstrap,
+    setIntervalFn:()=>null,
+    clearIntervalFn:()=>{},
+    MutationObserverClass:null,
+  });
+  guard.start();
+  await guard.initialize();
+  await guard.tick();
+  assert.deepEqual(writes,[]);
+
+  development.rows.push(row(THREAD_B,'专员 #600'));
+  const newRow=development.rows.at(-1);
+  newRow.container=development;
+  await guard.tick();
+  assert.deepEqual(writes,[{threadId:THREAD_B,projectId:DEVELOPMENT_SERVER}]);
+  assert.equal(store[THREAD_B],DEVELOPMENT_SERVER);
+
+  development.rows.splice(development.rows.indexOf(newRow),1);
+  cabinet.rows.push(newRow);
+  newRow.container=cabinet;
+  assignments[THREAD_B]={projectKind:'local',projectId:CABINET_LOCAL};
+  await guard.tick();
+  assert.deepEqual(writes.at(-1),{threadId:THREAD_B,projectId:CABINET_SERVER});
+  assert.equal(store[THREAD_B],CABINET_SERVER);
+  guard.dispose();
+
+  const restarted=createProjectPersistenceGuard({
+    sidebarDocument:sidebar([container(CABINET_LOCAL,[row(THREAD_A),row(THREAD_B)])]),
+    request,
+    bootstrap,
+    setIntervalFn:()=>null,
+    clearIntervalFn:()=>{},
+    MutationObserverClass:null,
+  });
+  restarted.start();
+  await restarted.initialize();
+  const before=writes.length;
+  await restarted.tick();
+  assert.equal(writes.length,before);
+  restarted.dispose();
+});
+
+test('a failed thread read stays unknown and never writes by default', async () => {
+  const writes=[];
+  const guard=createProjectPersistenceGuard({
+    sidebarDocument:sidebar([
+      container(DEVELOPMENT_LOCAL,[row(THREAD_B,'专员 #600')]),
+    ]),
+    request:async(method)=>{
+      if(method==='project/list')return{data:serverProjects,nextCursor:null};
+      if(method==='thread/read')throw new Error('thread_not_found');
+      if(method==='thread/metadata/update'){
+        writes.push(method);
+        return{};
+      }
+      throw new Error(`unexpected request ${method}`);
+    },
+    bootstrap:async()=>({
+      globalStateEntries:[
+        {key:'local-projects',value:localProjects},
+        {key:'thread-project-assignments',value:{}},
+        {key:'projectless-thread-ids',value:[]},
+      ],
+    }),
+    setIntervalFn:()=>null,
+    clearIntervalFn:()=>{},
+    MutationObserverClass:null,
+  });
+  guard.start();
+  await guard.initialize();
+  await guard.tick();
+  assert.deepEqual(writes,[]);
+  assert.equal(guard.status().unknowns[0].reason,'thread-read-failed');
+  guard.dispose();
+});
