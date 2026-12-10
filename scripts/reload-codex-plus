@@ -242,7 +242,9 @@ on statusButtons(rootElement, depth, matches)
 end statusButtons
 
 on findStatusButton(mainWindow)
-  set matches to my statusButtons(mainWindow, 0, {})
+  set pageRoot to my settingsPage(mainWindow)
+  if pageRoot is missing value then return missing value
+  set matches to my statusButtons(pageRoot, 0, {})
   if (count of matches) is 0 then return missing value
   if (count of matches) is greater than 1 then error "发现多个 Codex Plus 状态按钮，拒绝猜测"
   return item 1 of matches
@@ -264,38 +266,21 @@ on statusTextOf(statusButton)
   end tell
 end statusTextOf
 
-on findErrorText(rootElement, depth)
-  if depth > 12 then return ""
+on firstStaticTextValue(rootElement, depth)
+  if depth > 6 then return ""
   tell application "System Events"
     try
       if (role of rootElement as text) is "AXStaticText" then
-        set labelValue to missing value
+        set textValue to missing value
         try
-          set labelValue to value of attribute "AXValue" of rootElement as text
+          set textValue to value of attribute "AXValue" of rootElement as text
         end try
-        if labelValue is "当前错误" then
-          set parentElement to missing value
+        if textValue is missing value or textValue is "" then
           try
-            set parentElement to parent of rootElement
+            set textValue to name of rootElement as text
           end try
-          if parentElement is not missing value then
-            set siblingTexts to {}
-            try
-              set siblingElements to UI elements of parentElement
-              repeat with siblingElement in siblingElements
-                try
-                  if (role of siblingElement as text) is "AXStaticText" then
-                    set siblingValue to value of attribute "AXValue" of siblingElement as text
-                    if siblingValue is not "当前错误" and siblingValue is not "" then
-                      set end of siblingTexts to siblingValue
-                    end if
-                  end if
-                end try
-              end repeat
-            end try
-            if (count of siblingTexts) is greater than 0 then return item 1 of siblingTexts
-          end if
         end if
+        if textValue is not missing value and textValue is not "" then return textValue
       end if
     end try
     try
@@ -304,8 +289,120 @@ on findErrorText(rootElement, depth)
       return ""
     end try
     repeat with candidateElement in childElements
-      set errorText to my findErrorText(candidateElement, depth + 1)
-      if errorText is not "" then return errorText
+      set resultText to my firstStaticTextValue(candidateElement, depth + 1)
+      if resultText is not "" then return resultText
+    end repeat
+  end tell
+  return ""
+end firstStaticTextValue
+
+on settingsSidebarList(mainWindow)
+  tell application "System Events"
+    try
+      set topGroup to UI element 1 of mainWindow
+      set splitGroup to UI element 1 of topGroup
+      set sidebarGroup to UI element 1 of splitGroup
+      set sidebarScroll to UI element 2 of sidebarGroup
+      return UI element 1 of sidebarScroll
+    on error
+      return missing value
+    end try
+  end tell
+end settingsSidebarList
+
+on settingsPage(mainWindow)
+  tell application "System Events"
+    try
+      set topGroup to UI element 1 of mainWindow
+      set splitGroup to UI element 1 of topGroup
+      set contentGroup to UI element 3 of splitGroup
+      return UI element 1 of contentGroup
+    on error
+      return missing value
+    end try
+  end tell
+end settingsPage
+
+on settingsRowNamed(mainWindow, wanted)
+  tell application "System Events"
+    set sidebarList to my settingsSidebarList(mainWindow)
+    if sidebarList is missing value then error "未找到 SmartShadow 设置边栏"
+    set matches to {}
+    repeat with rowElement in UI elements of sidebarList
+      try
+        if (role of rowElement as text) is "AXRow" then
+          set rowLabel to my firstStaticTextValue(rowElement, 0)
+          if rowLabel is wanted then set end of matches to rowElement
+        end if
+      end try
+    end repeat
+    if (count of matches) is 0 then error "未找到 SmartShadow 设置分类：" & wanted
+    if (count of matches) is greater than 1 then error "发现多个 SmartShadow 设置分类，拒绝猜测：" & wanted
+    return item 1 of matches
+  end tell
+end settingsRowNamed
+
+on selectedSettingsSection(mainWindow)
+  tell application "System Events"
+    set sidebarList to my settingsSidebarList(mainWindow)
+    if sidebarList is missing value then error "未找到 SmartShadow 设置边栏"
+    set selectedLabels to {}
+    repeat with rowElement in UI elements of sidebarList
+      try
+        if (role of rowElement as text) is "AXRow" then
+          set selectedValue to false
+          try
+            set selectedValue to value of attribute "AXSelected" of rowElement
+          end try
+          if selectedValue is true then
+            set rowLabel to my firstStaticTextValue(rowElement, 0)
+            if rowLabel is not "" then set end of selectedLabels to rowLabel
+          end if
+        end if
+      end try
+    end repeat
+    if (count of selectedLabels) is 0 then error "无法确认当前 SmartShadow 设置分类"
+    if (count of selectedLabels) is greater than 1 then error "发现多个选中的 SmartShadow 设置分类，拒绝猜测"
+    return item 1 of selectedLabels
+  end tell
+end selectedSettingsSection
+
+on restoreOriginalView(originalTab, originalSettingsSection)
+  tell application "System Events"
+    try
+      if originalSettingsSection is not "" and originalSettingsSection is not "Codex" then
+        set mainWindow to my findMainWindow()
+        set originalSettingsRow to my settingsRowNamed(mainWindow, originalSettingsSection)
+        set selected of originalSettingsRow to true
+        delay 0.2
+      end if
+    end try
+    try
+      if originalTab is not "dashboard-root-settings" then
+        set mainWindow to my findMainWindow()
+        set originalTabButton to my toolbarButton(mainWindow, originalTab)
+        if originalTabButton is not missing value then click originalTabButton
+      end if
+    end try
+  end tell
+end restoreOriginalView
+
+on findErrorText(rootElement, depth)
+  tell application "System Events"
+    set sawErrorLabel to false
+    try
+      set childElements to UI elements of rootElement
+    on error
+      return ""
+    end try
+    repeat with childElement in childElements
+      try
+        if (role of childElement as text) is "AXStaticText" then
+          set childValue to value of attribute "AXValue" of childElement as text
+          if sawErrorLabel is true and childValue is not "" then return childValue
+          if childValue is "当前错误" then set sawErrorLabel to true
+        end if
+      end try
     end repeat
   end tell
   return ""
@@ -329,40 +426,54 @@ on run argv
         set mainWindow to my findMainWindow()
       end if
 
+      set originalSettingsSection to ""
       set finalStatus to ""
       set failureText to ""
-      set deadline to (current date) + timeoutSeconds
-      repeat
-        set statusButton to my findStatusButton(mainWindow)
-        if statusButton is not missing value then
-          set statusText to my statusTextOf(statusButton)
-          if statusText is expectedStatus then
-            set finalStatus to statusText
+      try
+        set originalSettingsSection to my selectedSettingsSection(mainWindow)
+        set codexSettingsRow to my settingsRowNamed(mainWindow, "Codex")
+        set codexSelected to false
+        try
+          set codexSelected to value of attribute "AXSelected" of codexSettingsRow
+        end try
+        if codexSelected is not true then
+          set selected of codexSettingsRow to true
+          delay 0.3
+        end if
+
+        set deadline to (current date) + timeoutSeconds
+        repeat
+          set statusButton to my findStatusButton(mainWindow)
+          if statusButton is not missing value then
+            set statusText to my statusTextOf(statusButton)
+            if statusText is expectedStatus then
+              set finalStatus to statusText
+              exit repeat
+            end if
+            if statusText is not "正在重载 Codex Plus…" and statusText is not "Codex Plus 尚未读取" and statusText is not ("Codex Plus " & expectedVersion & " 可用") then
+              set failureText to statusText
+              try
+                set pageRoot to my settingsPage(mainWindow)
+                if pageRoot is missing value then set pageRoot to mainWindow
+                set errorDetail to my findErrorText(pageRoot, 0)
+                if errorDetail is not "" then set failureText to statusText & "：" & errorDetail
+              end try
+              exit repeat
+            end if
+          end if
+          if (current date) > deadline then
+            set failureText to "等待 " & timeoutSeconds & " 秒后仍未返回 " & expectedStatus
             exit repeat
           end if
-          if statusText is not "正在重载 Codex Plus…" and statusText is not "Codex Plus 尚未读取" and statusText is not ("Codex Plus " & expectedVersion & " 可用") then
-            set failureText to statusText
-            try
-              set errorDetail to my findErrorText(mainWindow, 0)
-              if errorDetail is not "" then set failureText to statusText & "：" & errorDetail
-            end try
-            exit repeat
-          end if
-        end if
-        if (current date) > deadline then
-          set failureText to "等待 " & timeoutSeconds & " 秒后仍未返回 " & expectedStatus
-          exit repeat
-        end if
-        delay 0.2
-      end repeat
+          delay 0.2
+        end repeat
+      on error errMsg
+        set failureText to errMsg
+      end try
 
-      if selectedTab is not "dashboard-root-settings" then
-        set mainWindow to my findMainWindow()
-        set originalTabButton to my toolbarButton(mainWindow, originalTab)
-        if originalTabButton is not missing value then click originalTabButton
-      end if
-
+      my restoreOriginalView(originalTab, originalSettingsSection)
       if finalStatus is not "" then return "OK:" & finalStatus
+      if failureText is "" then set failureText to "Codex Plus 重载未返回结果"
       error failureText
     end tell
   end tell
