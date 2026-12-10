@@ -1,6 +1,6 @@
 # 主管 CDP 投递入口
 
-状态：Codex Plus 1.5.0 实现合同。对应 [Issue #95](https://github.com/felixlark/codex-plus/issues/95)。
+状态：Codex Plus 1.6.0 实现合同。对应 [Issue #95](https://github.com/felixlark/codex-plus/issues/95) 与 [Issue #98](https://github.com/felixlark/codex-plus/issues/98)。
 
 ## 结果
 
@@ -37,6 +37,8 @@ globalThis.__codexPlusSupervisorRelay.deliver({
 5. `issueURL` 指向 `expectedRepository` 下的 Issue。
 
 标题只用于任务正文，不参与目标识别。任何身份、登记或 URL 不一致都返回 `blocked`，不写投递 ledger，不导航。
+
+批次调用额外带 `targetProjectGroupID` 和 `batchID`。此时 `project/list` 按精确 project ID 定位项目组；项目 metadata 若声明 `codex_plus_supervisor_thread_id`，必须与目标一致；精确 cwd 对应多个项目根时，只有 metadata 或“唯一同名官方项目”能指向该目标才放行，否则 `target_project_group_ambiguous`。批次允许 `issueURL` 指向批次原案所在仓库，但仍要求目标 thread ID、cwd、repository、`canAcceptDirectInput` 和项目组归属全部一致。普通 Pin/Unpin 不带 `targetProjectGroupID`，继续走原登记路径。
 
 ## 页面动作
 

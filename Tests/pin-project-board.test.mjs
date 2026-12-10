@@ -83,6 +83,21 @@ function pinnedDOM(pinned = true, collapsed = false) {
   `;
 }
 
+function pinnedRowsDOM(rows = [], collapsed = false) {
+  return `
+    <div data-app-action-sidebar-section
+      data-app-action-sidebar-section-heading="Pinned"
+      data-app-action-sidebar-section-collapsed="${collapsed}">
+      ${rows.map(row => `
+        <div data-app-action-sidebar-thread-row
+          data-app-action-sidebar-thread-id="local:${row.id}"
+          data-app-action-sidebar-thread-pinned="true"
+          data-app-action-sidebar-thread-title="${row.title ?? ''}"></div>
+      `).join('')}
+    </div>
+  `;
+}
+
 function wait(milliseconds) {
   return new Promise(resolve => setTimeout(resolve, milliseconds));
 }
@@ -250,6 +265,10 @@ async function installFixture(cdp, {
   projectData = project(),
   projects = null,
   threadData = thread(),
+  threads = null,
+  turnsByThread = null,
+  pinnedRows = null,
+  windowProjectID = null,
   failProjectList = false,
   failTurnStart = false,
   throwRelay = false,
@@ -269,7 +288,13 @@ async function installFixture(cdp, {
       'codex-plus.pin-board.window-id.v1',
       ${JSON.stringify(windowId)}
     );
-    document.body.innerHTML = ${JSON.stringify(pinnedDOM(pinned, collapsed))};
+    document.body.innerHTML = ${
+      JSON.stringify(
+        pinnedRows
+          ? pinnedRowsDOM(pinnedRows, collapsed)
+          : pinnedDOM(pinned, collapsed),
+      )
+    };
     globalThis.__pinTest = {
       requests: [],
       relayPayloads: {},
@@ -278,6 +303,8 @@ async function installFixture(cdp, {
       config: ${JSON.stringify({
         projects: projects ?? [projectData],
         thread: threadData,
+        threads: threads ?? null,
+        turnsByThread: turnsByThread ?? null,
         failProjectList,
         failTurnStart,
         throwRelay,
@@ -375,11 +402,25 @@ async function installFixture(cdp, {
             reply(null, 'thread read failed');
           } else if (config.threadReadDelayMs > 0) {
             setTimeout(() => {
-              reply({thread: config.thread});
+              reply({
+                thread: config.threads?.[request.params.threadId]
+                  ?? config.thread,
+              });
             }, config.threadReadDelayMs);
           } else {
-            reply({thread: config.thread});
+            reply({
+              thread: config.threads?.[request.params.threadId]
+                ?? config.thread,
+            });
           }
+          return;
+        }
+        if (request.method === 'thread/turns/list') {
+          reply({
+            data: config.turnsByThread?.[request.params.threadId] ?? [],
+            nextCursor: null,
+            backwardsCursor: null,
+          });
           return;
         }
         reply(null, 'unsupported method: ' + request.method);
@@ -416,7 +457,9 @@ async function installFixture(cdp, {
     return true;
   })()`);
   if (preloadWindows) {
-    const prefix = `codex-plus.pin-board.v1.window.${projectData.id}:`;
+    const prefix = `codex-plus.pin-board.v1.window.${
+      windowProjectID ?? projectData.id
+    }:`;
     await cdp.evaluate(`(() => {
       const prefix = ${JSON.stringify(prefix)};
       const windows = ${JSON.stringify(preloadWindows)};
@@ -956,19 +999,28 @@ test('manual_hold true keeps heartbeat paused on Pin', async t => {
   assert.equal(task.requestedDesiredState, 'PAUSED');
 });
 
-test('unknown manual_hold fails closed with no dispatch', async t => {
+test('unknown manual_hold dispatches a single round without heartbeat writes', async t => {
   const cdp = await launchRuntime(t);
   const data = metadata();
   delete data.codex_plus_manual_hold;
   await installFixture(cdp, {
     projectData: project({metadata: data}),
   });
-  await waitFor(async () => (await state(cdp)).projects?.length === 1);
-  const list = await requests(cdp);
-  assert.equal(dispatchRequests(list).length, 0);
-  const status = await state(cdp);
-  assert.equal(status.projects[0].phase, 'blocked');
-  assert.equal(status.projects[0].dispatch.error, 'manual_hold_unknown');
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  const starts = dispatchRequests(await requests(cdp));
+  assert.equal(starts.length, 1);
+  const task = taskFromRequest(starts[0]);
+  assert.equal(task.action, 'pin');
+  assert.equal(task.heartbeat.desiredState, 'UNCHANGED');
+  assert.equal(task.heartbeat.manualHold, 'unknown');
+  assert.equal(task.heartbeat.resumeAllowed, false);
+  assert.equal(task.requestedDesiredState, 'UNCHANGED');
+  assert.match(
+    starts[0].params.input[0].text,
+    /manual_hold=unknown：heartbeat 保持原状/u,
+  );
 });
 
 test('a wrong thread ID is rejected even with the same title', async t => {
@@ -1681,4 +1733,396 @@ test('legacy queue and turn receipts never fall through to CDP relay', async t =
     assert.equal(lifecycle.migratedFromV1.key, key);
     assert.equal(lifecycle.migratedFromV1.receiptKind, legacy.kind);
   }
+});
+
+test('batch dispatches once per installed Pinned supervisor', async t => {
+  const cdp = await launchRuntime(t);
+  const transmissionProjectID = '01a1c393-07bb-7532-9c2b-423c970a6569';
+  const transmissionThreadID = '01a21f47-d8ac-72f0-a7f2-7b1ab75abd57';
+  const transmissionCWD = '/Users/longbiao/Documents/Transmission';
+  const financeProjectID = '01a1c398-86ea-7792-b379-439594592623';
+  const financeThreadID = '01a20e0f-95d3-7b72-ac98-59c24b61dd42';
+  const financeCWD = '/Users/longbiao/Documents/Finance';
+  const projects = [
+    project(),
+    {
+      id: transmissionProjectID,
+      name: 'Transmission',
+      metadata: {},
+      roots: [{path: transmissionCWD}],
+      createdAt: 1,
+      updatedAt: 2,
+    },
+    {
+      id: financeProjectID,
+      name: 'Finance',
+      metadata: {
+        codex_plus_manual_hold: 'true',
+        codex_plus_manual_hold_reason: '用户手工暂停',
+        codex_plus_manual_hold_at: '2026-12-09T12:00:00.000Z',
+        codex_plus_manual_hold_actor: 'felixlark',
+      },
+      roots: [{path: financeCWD}],
+      createdAt: 1,
+      updatedAt: 2,
+    },
+  ];
+  const threads = {
+    [THREAD_ID]: thread(),
+    [transmissionThreadID]: thread({
+      id: transmissionThreadID,
+      name: '主管｜信息部',
+      cwd: transmissionCWD,
+      gitInfo: {
+        originUrl: 'git@github.com:smart-shadow/Transmission.git',
+      },
+    }),
+    [financeThreadID]: thread({
+      id: financeThreadID,
+      name: '主管｜财务部',
+      cwd: financeCWD,
+      gitInfo: {
+        originUrl: 'git@github.com:smart-shadow/Finance.git',
+      },
+    }),
+  };
+  await installFixture(cdp, {
+    projects,
+    threads,
+    pinnedRows: [
+      {id: THREAD_ID, title: '主管｜codex-plus'},
+      {id: transmissionThreadID, title: '主管｜信息部'},
+      {id: financeThreadID, title: '主管｜财务部'},
+    ],
+  });
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  const result = await cdp.evaluate(
+    `globalThis.__codexPlusPinProjectBoard.startBatch({
+      batchID: 'cp-batch-test-1',
+      issueURL: 'https://github.com/felixlark/codex-plus/issues/98',
+      label: 'Pinned 批量单轮',
+      consumptionTimeoutMs: 1000
+    })`,
+  );
+  assert.equal(result.denominator, 3);
+  assert.equal(result.verified, 3);
+  assert.equal(result.delivered, 3);
+  const starts = dispatchRequests(await requests(cdp))
+    .filter(request => request.params.batchID);
+  assert.equal(starts.length, 3);
+  const tasks = starts.map(taskFromRequest);
+  assert.equal(new Set(tasks.map(task => task.idempotencyKey)).size, 3);
+  assert.ok(tasks.every(task =>
+    /^cp-pin-batch-v1:[0-9a-f]{64}$/u.test(task.idempotencyKey)
+  ));
+  const codexPlus = tasks.find(task => task.repository === REPOSITORY);
+  const transmission = tasks.find(
+    task => task.repository === 'smart-shadow/Transmission',
+  );
+  const finance = tasks.find(
+    task => task.repository === 'smart-shadow/Finance',
+  );
+  assert.equal(codexPlus.heartbeat.manualHold, 'false');
+  assert.equal(codexPlus.heartbeat.desiredState, 'ACTIVE');
+  assert.equal(codexPlus.heartbeat.resumeAllowed, true);
+  assert.equal(codexPlus.registry.status, 'registered');
+  assert.equal(transmission.heartbeat.manualHold, 'unknown');
+  assert.equal(transmission.heartbeat.desiredState, 'UNCHANGED');
+  assert.equal(transmission.heartbeat.resumeAllowed, false);
+  assert.equal(transmission.heartbeat.createAllowed, false);
+  assert.equal(transmission.registry.status, 'unregistered');
+  assert.equal(transmission.boardDesiredState, 'REUSE_ONLY');
+  assert.equal(finance.heartbeat.manualHold, 'true');
+  assert.equal(finance.heartbeat.desiredState, 'PAUSED');
+  assert.equal(finance.heartbeat.resumeAllowed, false);
+  assert.equal(finance.registry.status, 'partial');
+  assert.match(
+    starts.find(request =>
+      taskFromRequest(request).repository === 'smart-shadow/Finance'
+    ).params.input[0].text,
+    /manual_hold=true：heartbeat 保持或核回 PAUSED/u,
+  );
+  assert.match(
+    starts.find(request =>
+      taskFromRequest(request).repository === 'smart-shadow/Transmission'
+    ).params.input[0].text,
+    /manual_hold=unknown：本批次不把它作为投递门禁/u,
+  );
+
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await cdp.evaluate('globalThis.__codexPlusPinProjectBoard.resumeBatch()');
+  const after = dispatchRequests(await requests(cdp))
+    .filter(request => request.params.batchID);
+  assert.equal(after.length, 3);
+  assert.deepEqual(
+    after.map(request => request.params.clientUserMessageId),
+    starts.map(request => request.params.clientUserMessageId),
+  );
+});
+
+test('batch fails closed on non-supervisor, missing project and duplicate writer', async t => {
+  const cdp = await launchRuntime(t);
+  const duplicateProjectID = '01a1c392-021f-72f2-8d9b-eb0f948a1100';
+  const duplicateCWD = '/Users/longbiao/Documents/Cabinet';
+  const specialistThreadID = '01a25f2f-5367-7103-a582-f44c6551393c';
+  const specialistCWD = '/Users/longbiao/Documents/Publication';
+  const duplicateA = '01a23494-a536-7612-b5c6-f7ef4c656166';
+  const duplicateB = '01a23494-a537-7612-b5c6-f7ef4c656167';
+  const missingCWDThread = '01a23494-a538-7612-b5c6-f7ef4c656168';
+  const projects = [
+    project(),
+    {
+      id: duplicateProjectID,
+      name: 'Cabinet',
+      metadata: {},
+      roots: [{path: duplicateCWD}],
+      createdAt: 1,
+      updatedAt: 2,
+    },
+    {
+      id: '01a1c39b-e996-72e1-9b27-9e20c3ea6638',
+      name: 'Publication',
+      metadata: {},
+      roots: [{path: specialistCWD}],
+      createdAt: 1,
+      updatedAt: 2,
+    },
+  ];
+  const threads = {
+    [THREAD_ID]: thread(),
+    [duplicateA]: thread({
+      id: duplicateA,
+      name: '主管｜办公室',
+      cwd: duplicateCWD,
+      gitInfo: {originUrl: 'git@github.com:smart-shadow/Cabinet.git'},
+    }),
+    [duplicateB]: thread({
+      id: duplicateB,
+      name: '主管｜办公室',
+      cwd: duplicateCWD,
+      gitInfo: {originUrl: 'git@github.com:smart-shadow/Cabinet.git'},
+    }),
+    [specialistThreadID]: thread({
+      id: specialistThreadID,
+      name: '专员 #98｜批量测试',
+      cwd: specialistCWD,
+      gitInfo: {originUrl: 'git@github.com:smart-shadow/Publication.git'},
+    }),
+    [missingCWDThread]: thread({
+      id: missingCWDThread,
+      name: '主管｜无项目',
+      cwd: '/tmp/no-project',
+      gitInfo: {originUrl: 'git@github.com:felixlark/no-project.git'},
+    }),
+  };
+  await installFixture(cdp, {
+    projects,
+    threads,
+    pinnedRows: [
+      {id: THREAD_ID, title: '主管｜codex-plus'},
+      {id: duplicateA, title: '主管｜办公室'},
+      {id: duplicateB, title: '主管｜办公室'},
+      {id: specialistThreadID, title: '专员 #98｜批量测试'},
+      {id: missingCWDThread, title: '主管｜无项目'},
+    ],
+  });
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  const result = await cdp.evaluate(
+    `globalThis.__codexPlusPinProjectBoard.startBatch({
+      batchID: 'cp-batch-test-2',
+      issueURL: 'https://github.com/felixlark/codex-plus/issues/98',
+      consumptionTimeoutMs: 1000
+    })`,
+  );
+  assert.equal(result.denominator, 5);
+  assert.equal(result.delivered, 1);
+  const byThread = new Map(
+    result.targets.map(target => [target.threadID, target]),
+  );
+  assert.equal(byThread.get(THREAD_ID).phase, 'delivered');
+  assert.equal(byThread.get(duplicateA).phase, 'blocked');
+  assert.equal(byThread.get(duplicateA).error, 'duplicate-supervisor');
+  assert.equal(byThread.get(duplicateB).phase, 'blocked');
+  assert.equal(byThread.get(duplicateB).error, 'duplicate-supervisor');
+  assert.equal(byThread.get(specialistThreadID).phase, 'blocked');
+  assert.equal(byThread.get(specialistThreadID).error, 'thread-not-manager');
+  assert.equal(byThread.get(missingCWDThread).phase, 'blocked');
+  assert.equal(byThread.get(missingCWDThread).error, 'project-group-missing');
+  const batchStarts = dispatchRequests(await requests(cdp))
+    .filter(request => request.params.batchID);
+  assert.equal(batchStarts.length, 1);
+});
+
+test('batch consumption records a matching supervisor turn', async t => {
+  const cdp = await launchRuntime(t);
+  const marker = '[[codex-plus-supervisor-relay/test]]';
+  await installFixture(cdp, {
+    turnsByThread: {
+      [THREAD_ID]: [{
+        id: 'turn-batch-1',
+        status: 'completed',
+        items: [
+          {
+            type: 'userMessage',
+            content: [{type: 'text', text: `task ${marker}`}],
+          },
+          {
+            type: 'agentMessage',
+            text: '本轮已办理',
+          },
+        ],
+      }],
+    },
+  });
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  const result = await cdp.evaluate(
+    `globalThis.__codexPlusPinProjectBoard.startBatch({
+      batchID: 'cp-batch-test-3',
+      issueURL: 'https://github.com/felixlark/codex-plus/issues/98',
+      consumptionTimeoutMs: 1000
+    })`,
+  );
+  assert.equal(result.delivered, 1);
+  assert.equal(result.consumed, 1);
+  assert.equal(result.targets[0].consumption, 'completed');
+  assert.equal(result.targets[0].turnID, 'turn-batch-1');
+  assert.equal(result.targets[0].turnStatus, 'completed');
+});
+
+test('batch reload reuses the same target key without resending', async t => {
+  const cdp = await launchRuntime(t);
+  await installFixture(cdp);
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
+  const first = await cdp.evaluate(
+    `globalThis.__codexPlusPinProjectBoard.startBatch({
+      batchID: 'cp-batch-test-reload',
+      issueURL: 'https://github.com/felixlark/codex-plus/issues/98',
+      consumptionTimeoutMs: 1000
+    })`,
+  );
+  assert.equal(first.delivered, 1);
+  const before = dispatchRequests(await requests(cdp))
+    .filter(request => request.params.batchID);
+  assert.equal(before.length, 1);
+  await cdp.evaluate('globalThis.__codexPlusPinProjectBoard.dispose()');
+  await cdp.evaluate(RUNTIME);
+  await cdp.evaluate(
+    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
+  );
+  await cdp.evaluate('globalThis.__codexPlusPinProjectBoard.resumeBatch()');
+  const after = dispatchRequests(await requests(cdp))
+    .filter(request => request.params.batchID);
+  assert.equal(after.length, 1);
+  assert.equal(
+    after[0].params.clientUserMessageId,
+    before[0].params.clientUserMessageId,
+  );
+  const batch = (await state(cdp)).batch;
+  assert.equal(batch.batchID, 'cp-batch-test-reload');
+  assert.equal(batch.targets[0].key, before[0].params.clientUserMessageId);
+});
+
+test('batch resolves overlapping department roots by official project identity', async t => {
+  const cdp = await launchRuntime(t);
+  const cabinetID = '01a1c392-021f-72f2-8d9b-eb0f948a1100';
+  const cabinetCWD = '/Users/longbiao/Documents/Cabinet';
+  const developmentID = '01a1c39b-4b1d-7e22-8445-108799619188';
+  const developmentCWD = '/Users/longbiao/Documents/Development';
+  const networkingID = '01a1c397-99ea-7021-94cb-181f9ce53773';
+  const networkingCWD = '/Users/longbiao/Documents/Networking';
+  const executiveID = '01a1c399-4710-7983-8b63-ed1a6ee3f9cd';
+  const executiveCWD = '/Users/longbiao/Documents/Executive';
+  const officeThreadID = '01a23494-a536-7612-b5c6-f7ef4c656166';
+  const executiveThreadID = '01a20d82-c4d9-7a60-95a2-b6cd6e8d8a1b';
+  await installFixture(cdp, {
+    projects: [
+      {
+        id: cabinetID,
+        name: 'Cabinet',
+        metadata: {},
+        roots: [{path: cabinetCWD}],
+        createdAt: 1,
+        updatedAt: 2,
+      },
+      {
+        id: developmentID,
+        name: 'Development',
+        metadata: {},
+        roots: [{path: developmentCWD}, {path: cabinetCWD}],
+        createdAt: 1,
+        updatedAt: 2,
+      },
+      {
+        id: networkingID,
+        name: 'Networking',
+        metadata: {},
+        roots: [{path: networkingCWD}, {path: executiveCWD}],
+        createdAt: 1,
+        updatedAt: 2,
+      },
+      {
+        id: executiveID,
+        name: 'Executive',
+        metadata: {},
+        roots: [{path: executiveCWD}],
+        createdAt: 1,
+        updatedAt: 2,
+      },
+    ],
+    threads: {
+      [officeThreadID]: thread({
+        id: officeThreadID,
+        name: '主管｜办公室',
+        cwd: cabinetCWD,
+        projectId: cabinetID,
+        gitInfo: {originUrl: 'git@github.com:smart-shadow/Cabinet.git'},
+      }),
+      [executiveThreadID]: thread({
+        id: executiveThreadID,
+        name: '主管｜行政部',
+        cwd: executiveCWD,
+        projectId: null,
+        gitInfo: {originUrl: 'git@github.com:smart-shadow/Executive.git'},
+      }),
+    },
+    pinnedRows: [
+      {id: officeThreadID, title: '主管｜办公室'},
+      {id: executiveThreadID, title: '主管｜行政部'},
+    ],
+  });
+  const result = await cdp.evaluate(
+    `globalThis.__codexPlusPinProjectBoard.startBatch({
+      batchID: 'cp-batch-test-overlap',
+      issueURL: 'https://github.com/felixlark/codex-plus/issues/98',
+      consumptionTimeoutMs: 1000
+    })`,
+  );
+  assert.equal(result.denominator, 2);
+  assert.equal(result.delivered, 2);
+  const byThread = new Map(
+    result.targets.map(target => [target.threadID, target]),
+  );
+  assert.equal(byThread.get(officeThreadID).projectGroupID, cabinetID);
+  assert.equal(
+    byThread.get(officeThreadID).projectResolution,
+    'thread-project-id',
+  );
+  assert.equal(byThread.get(executiveThreadID).projectGroupID, executiveID);
+  assert.equal(
+    byThread.get(executiveThreadID).projectResolution,
+    'exact-root-project-name',
+  );
 });

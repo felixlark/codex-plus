@@ -728,8 +728,10 @@ async function relayDigests(cdp, value = payload()) {
     ].join('\\n'));
     const payloadHash = await hash(JSON.stringify({
       targetThreadID: value.targetThreadID,
+      targetProjectGroupID: value.targetProjectGroupID ?? '',
       expectedCWD: value.expectedCWD,
       expectedRepository: value.expectedRepository,
+      batchID: value.batchID ?? '',
       idempotencyKey: value.idempotencyKey,
       title: value.title,
       message: value.message,
@@ -1145,6 +1147,119 @@ test('exact cwd, repository and registry identity are required', async t => {
   assert.equal(result.status, 'blocked');
   assert.equal(result.error, 'target_registry_missing');
   assert.equal((await fixtureState(cdp)).sendClicks, 0);
+});
+
+test('batch delivery can identify an unregistered project group', async t => {
+  const cdp = await launchPage(t);
+  await installFixture(cdp, {
+    projects: [registryProject({metadata: {}})],
+  });
+  const result = await deliver(cdp, payload({
+    targetProjectGroupID: PROJECT_ID,
+    batchID: 'cp-batch-test-1',
+    idempotencyKey: 'cp-relay-test:batch-unregistered',
+    issueURL: 'https://github.com/felixlark/codex-plus/issues/98',
+  }));
+  assert.equal(result.status, 'delivered');
+  assert.equal(result.receipt.messageReadback, true);
+  assert.equal((await fixtureState(cdp)).sendClicks, 1);
+});
+
+test('batch delivery rejects an ambiguous exact project root', async t => {
+  const cdp = await launchPage(t);
+  await installFixture(cdp, {
+    projects: [
+      registryProject({metadata: {}}),
+      registryProject({
+        id: '01a1c8d1-7b0b-7af0-8152-ad3f7a8b3792',
+        metadata: {},
+      }),
+    ],
+  });
+  const result = await deliver(cdp, payload({
+    targetProjectGroupID: PROJECT_ID,
+    batchID: 'cp-batch-test-2',
+    idempotencyKey: 'cp-relay-test:batch-ambiguous',
+    issueURL: 'https://github.com/felixlark/codex-plus/issues/98',
+  }));
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.error, 'target_project_group_ambiguous');
+  assert.equal((await fixtureState(cdp)).sendClicks, 0);
+});
+
+test('batch delivery resolves overlapping roots by exact project name', async t => {
+  const cdp = await launchPage(t);
+  const executiveCWD = '/Users/longbiao/Documents/Executive';
+  const executiveID = '01a1c399-4710-7983-8b63-ed1a6ee3f9cd';
+  await installFixture(cdp, {
+    projects: [
+      registryProject({
+        id: '01a1c397-99ea-7021-94cb-181f9ce53773',
+        name: 'Networking',
+        roots: [
+          {path: '/Users/longbiao/Documents/Networking'},
+          {path: executiveCWD},
+        ],
+        metadata: {},
+      }),
+      registryProject({
+        id: executiveID,
+        name: 'Executive',
+        roots: [{path: executiveCWD}],
+        metadata: {},
+      }),
+    ],
+    thread: supervisorThread({
+      name: '主管｜行政部',
+      cwd: executiveCWD,
+      gitInfo: {originUrl: 'git@github.com:smart-shadow/Executive.git'},
+    }),
+  });
+  const result = await deliver(cdp, payload({
+    targetProjectGroupID: executiveID,
+    batchID: 'cp-batch-test-overlap',
+    expectedCWD: executiveCWD,
+    expectedRepository: 'smart-shadow/Executive',
+    idempotencyKey: 'cp-relay-test:batch-overlap',
+    issueURL: 'https://github.com/felixlark/codex-plus/issues/98',
+  }));
+  assert.equal(result.status, 'delivered');
+  assert.equal((await fixtureState(cdp)).sendClicks, 1);
+});
+
+test('batch delivery allows a source Issue outside the target repository', async t => {
+  const cdp = await launchPage(t);
+  const cwd = '/Users/longbiao/Projects/chat-type';
+  const repository = 'felixlark/chat-type';
+  await installFixture(cdp, {
+    projects: [registryProject({
+      id: '01a0492e-2a90-7881-8941-95bf19c38830',
+      name: 'chat-type',
+      roots: [{path: cwd}],
+      metadata: {},
+    })],
+    thread: supervisorThread({
+      cwd,
+      gitInfo: {originUrl: 'git@github.com:felixlark/chat-type.git'},
+    }),
+  });
+  const value = payload({
+    targetProjectGroupID: '01a0492e-2a90-7881-8941-95bf19c38830',
+    batchID: 'cp-batch-test-3',
+    expectedCWD: cwd,
+    expectedRepository: repository,
+    idempotencyKey: 'cp-relay-test:batch-cross-repo',
+    issueURL: 'https://github.com/felixlark/codex-plus/issues/98',
+  });
+  const result = await deliver(cdp, value);
+  assert.equal(result.status, 'delivered');
+  const withoutBatch = await deliver(cdp, {
+    ...value,
+    batchID: '',
+    idempotencyKey: 'cp-relay-test:batch-cross-repo-2',
+  });
+  assert.equal(withoutBatch.status, 'blocked');
+  assert.equal(withoutBatch.error, 'issue_repository_mismatch');
 });
 
 test('the same idempotency key never injects twice', async t => {
