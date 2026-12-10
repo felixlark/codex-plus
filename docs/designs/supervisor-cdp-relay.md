@@ -1,6 +1,6 @@
 # 主管 CDP 投递入口
 
-状态：Codex Plus 1.7.1 保留的手动投递合同；自动 Pin/Unpin 生命周期已在 1.7.1 移除。对应 [Issue #95](https://github.com/felixlark/codex-plus/issues/95) 与 [Issue #98](https://github.com/felixlark/codex-plus/issues/98)。
+状态：Codex Plus 1.7.2 实现合同。对应 [Issue #95](https://github.com/felixlark/codex-plus/issues/95) 与 [Issue #91](https://github.com/felixlark/codex-plus/issues/91)。
 
 ## 结果
 
@@ -81,11 +81,19 @@ ledger key 为 `codex-plus.supervisor-relay.v1.ledger.<digest>`。在注入前�
 
 ## Pin / Unpin
 
-自动 Pin/Unpin 生命周期已在 1.7.1 移除。Pinned/Unpinned 只保留 Codex 原生侧栏的视觉分区，不再观察项目组主管、不再构造 Pin/Unpin 任务，也不创建、修改或移动 Project，不创建、恢复或暂停 heartbeat。
+`pin-project-board.js` 继续负责 Pinned 多窗口并集、事实版本、`manual_hold`、Unpin 只暂停 heartbeat 和 Project 零写边界。它不再自己维护 Queue/turn 发送分支，只把结构化 Pin/Unpin 任务交给本入口。
 
-既有 `codex-plus.pin-board.*` 和 relay ledger 数据保留在用户浏览器中，但新运行时不再读取或推进它们；不删除、不改写成成功。移除后的页面不再监听 Pinned section 变化，也不启动 Pin/Unpin 定时器、BroadcastChannel 或 dispatch 锁。
+同一项目组、同一 idempotencyKey 的旧 `queue`／`turn` dispatch receipt 视为旧传输已收到过任务：新 Pin runtime 返回 `unknown(legacy_delivery_unverified)`，保留原 receipt、ID 和 ledger，不写新 transport，也不在 `RETRY_MS` 后自动改走 CDP relay。只有人工对账并明确清理旧记录后才继续。
 
-本入口继续只服务显式的手动 A2A 调用；没有自动心跳寿命周期调用方，也没有项目创建后的自动任务或 heartbeat 创建。
+生命周期状态保存在 `codex-plus.pin-board.v2.state.<projectGroupID>`，当前转移记录 `generation`、`transitionID`、`factRevision`、`key`、完整 `message`／`task` 和最近 20 条 `history`。key 为 `cp-pin-v2:<sha256(projectGroupID, supervisorThreadID, action, generation, factRevision)>`。同一 action 与同一 factRevision 在刷新、重载、重复观察和失败重试时复用原记录、原 key 和原正文，不重新生成 `observedAt`，因此 relay payloadHash 不变；action 或事实版本变化才递增 generation 并生成新 key。`pin → unpin → pin → unpin` 得到四个互不冲突的 key。
+
+旧 `codex-plus.pin-board.v1.dispatch.<projectGroupID>` 只读保留。已送达、factRevision 匹配的 v1 记录采纳为 generation 1，沿用原 key／正文／receipt，不重发。`queue`／`turn` 或未知旧回执继续返回 `unknown(legacy_delivery_unverified)`，不转成 delivered，也不自动改走 CDP relay。v1 `idempotency_conflict` 原样保留，作为 generation 1 的失败历史；新任务从 generation 2 起用 v2 key。v1 记录和 relay ledger 都不覆盖、不删除、不改写成成功。
+
+`relay.deliver` 返回 unknown 或抛异常后，重试仍使用同一正文。
+
+没有 `codex_plus_project_issue` 时，`codex_plus_registry_source` 必须是同一 repository 下的 GitHub Issue URL；否则在项目登记阶段 fail closed，不进入 relay。已有合法 project Issue 时，registry source 只作来源记录。
+
+页面不写 automation。目标主管收到任务后，使用自己的正式 automation 入口处理 heartbeat。`project/update` 最多保存项目组 metadata，不执行投递或 heartbeat。
 
 ## 验收
 
@@ -99,6 +107,9 @@ ledger key 为 `codex-plus.supervisor-relay.v1.ledger.<digest>`。在注入前�
 - 已有 marker 的恢复、重复 marker 拒绝，以及发送后重复 marker 保持 `unknown`；
 - 同 key 去重与 payload 冲突；
 - 同 key 并发只发送一次，后到调用等待锁内结果而不是 `interrupted_delivery`；
+- 旧 `queue`／`turn` receipt 保持 `unknown(legacy_delivery_unverified)`，不再调用 CDP relay；
+- Pin 在 ledger 写失败、relay unknown 或 relay 抛异常后，同 key 重试复用原任务正文；
+- 无 project Issue 时 registry source 必须是同仓 Issue URL，非法或跨仓在登记阶段失败关闭；
 - 页面重载后的 delivered replay 和 interrupted `unknown`；
 - bridge 不可用、发送后读回失败、原现场恢复失败；
 - 源码不含新进程、worker 或三类退役传输调用。
