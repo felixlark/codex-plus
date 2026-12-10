@@ -48,7 +48,7 @@ Codex Plus 继续使用已有的本地项目 `~/Projects/codex-plus` 和 GitHub 
 - Smart Shadow 标题栏读回：`Codex Plus 1.1.0 已重载`
 - 受管 Codex 页面读回：`installed=true`、`version=1.1.0`、`phase=ready`
 - 页面只有 1 个设置入口和 1 个贪吃蛇入口
-- 设置面板五项完整：常显时间、日期+时间、24 小时制、`Command+T` 分屏、主管优先排序
+- 设置面板四项完整：时间显示（跟随悬停及四种常显格式）、`Command+T` 分屏、主管优先排序、收尾检查
 - 全程仍为 1 个受管 Codex 宿主和 1 个主窗口，没有新建 Side chat
 
 本轮只更新 Skill 和受管页面，没有重新构建或安装 Smart Shadow App。验收时安装版仍为 `2.3.0 / 290`，PID `51433`。

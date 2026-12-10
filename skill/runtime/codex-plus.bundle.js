@@ -2,27 +2,62 @@
 ;(() => {
   const VERSION = 5;
   const STORAGE_KEY = "smart-shadow.managed-codex-window.v1";
+  const TIME_DISPLAY_VALUES = new Set([
+    "hover",
+    "time24",
+    "datetime24",
+    "time12",
+    "datetime12",
+  ]);
+  const TIME_DISPLAY_OPTIONS = Object.freeze([
+    { value: "hover", label: "跟随悬停" },
+    { value: "time24", label: "时间（24 小时）" },
+    { value: "datetime24", label: "日期 + 时间（24 小时）" },
+    { value: "time12", label: "时间（12 小时）" },
+    { value: "datetime12", label: "日期 + 时间（12 小时）" },
+  ]);
   const DEFAULTS = Object.freeze({
-    alwaysVisible: true,
-    showDate: true,
-    use24Hour: true,
+    timeDisplay: "datetime24",
     commandTSplit: true,
     roleSort: true,
   });
   const old = globalThis.__smartShadowManagedWindow;
   old?.dispose?.();
 
+  function legacyTimeDisplay(value) {
+    const alwaysVisible = typeof value?.alwaysVisible === "boolean"
+      ? value.alwaysVisible
+      : true;
+    if (!alwaysVisible) return "hover";
+    const showDate = typeof value?.showDate === "boolean"
+      ? value.showDate
+      : true;
+    const use24Hour = typeof value?.use24Hour === "boolean"
+      ? value.use24Hour
+      : true;
+    return `${showDate ? "datetime" : "time"}${use24Hour ? "24" : "12"}`;
+  }
+
+  function hasLegacyTimeDisplay(value) {
+    return Boolean(
+      value
+      && typeof value === "object"
+      && (
+        "alwaysVisible" in value
+        || "showDate" in value
+        || "use24Hour" in value
+      )
+    );
+  }
+
   function normalize(value) {
+    const timeDisplay = TIME_DISPLAY_VALUES.has(value?.timeDisplay)
+      ? value.timeDisplay
+      : hasLegacyTimeDisplay(value)
+        ? legacyTimeDisplay(value)
+        : DEFAULTS.timeDisplay;
     return {
-      alwaysVisible: typeof value?.alwaysVisible === "boolean"
-        ? value.alwaysVisible
-        : DEFAULTS.alwaysVisible,
-      showDate: typeof value?.showDate === "boolean"
-        ? value.showDate
-        : DEFAULTS.showDate,
-      use24Hour: typeof value?.use24Hour === "boolean"
-        ? value.use24Hour
-        : DEFAULTS.use24Hour,
+      timeDisplay,
       commandTSplit: typeof value?.commandTSplit === "boolean"
         ? value.commandTSplit
         : DEFAULTS.commandTSplit,
@@ -32,10 +67,34 @@
     };
   }
 
+  function timeDisplayVisible() {
+    return settings.timeDisplay !== "hover";
+  }
+
+  function timeDisplayFormat() {
+    const mode = settings.timeDisplay;
+    return {
+      showDate: mode === "datetime24" || mode === "datetime12",
+      hourCycle: mode === "time12" || mode === "datetime12" ? "h12" : "h23",
+    };
+  }
+
   let settings;
   let storageReadError = null;
+  let migrateStoredSettings = false;
   try {
-    settings = normalize(JSON.parse(globalThis.localStorage?.getItem(STORAGE_KEY) ?? "null"));
+    const stored = JSON.parse(
+      globalThis.localStorage?.getItem(STORAGE_KEY) ?? "null"
+    );
+    settings = normalize(stored);
+    migrateStoredSettings = Boolean(
+      stored
+      && typeof stored === "object"
+      && (
+        hasLegacyTimeDisplay(stored)
+        || !TIME_DISPLAY_VALUES.has(stored.timeDisplay)
+      )
+    );
   } catch (error) {
     storageReadError = error;
     settings = { ...DEFAULTS };
@@ -106,6 +165,8 @@
       ? storageReadError.message
       : String(storageReadError) || "浏览器拒绝读取";
   }
+
+  if (migrateStoredSettings) writeSettings();
 
   const style = document.createElement("style");
   style.dataset.smartShadowManagedWindow = "true";
@@ -216,6 +277,17 @@
     .copy { flex: 1; min-width: 0; }
     .label { font-weight: 560; }
     .hint { margin-top: 2px; color: var(--color-text-secondary, GrayText); font-size: 11.5px; }
+    .select-row { flex-direction: column; align-items: stretch; gap: 7px; }
+    .time-display {
+      width: 100%; min-width: 0; padding: 7px 9px;
+      border: 1px solid color-mix(in srgb, var(--color-border-default, GrayText) 30%, transparent);
+      border-radius: 8px; color: inherit;
+      background: color-mix(in srgb, var(--color-surface, Canvas) 82%, transparent);
+      font: inherit; cursor: pointer;
+    }
+    .time-display:focus-visible {
+      outline: 2px solid AccentColor; outline-offset: 2px;
+    }
     .switch {
       width: 44px; height: 26px; min-width: 44px; border: 0; border-radius: 999px;
       padding: 2px; cursor: pointer; position: relative;
@@ -269,24 +341,51 @@
       && computed.visibility !== "hidden";
   }
 
-  function persist() {
+  function writeSettings() {
     try {
       globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(settings));
       persistenceState = "已保存";
       persistenceError = "";
+      return true;
     } catch (error) {
       persistenceState = "保存失败";
       persistenceError = error instanceof Error
         ? error.message
         : String(error) || "浏览器拒绝写入";
+      return false;
     }
-    renderPanel();
+  }
+
+  function renderPersistenceStatus() {
+    const status = panelRoot?.querySelector(".foot .status");
+    if (!status) return;
+    status.textContent = persistenceState === "已保存"
+      ? persistenceState
+      : `${persistenceState}：${persistenceError}`;
+    status.classList.toggle("error", persistenceState !== "已保存");
+  }
+
+  function persist(rerender = true) {
+    writeSettings();
+    if (rerender) renderPanel();
+    else renderPersistenceStatus();
   }
 
   function setSetting(key, value) {
-    if (!(key in DEFAULTS) || typeof value !== "boolean") return;
+    if (typeof DEFAULTS[key] !== "boolean" || typeof value !== "boolean") {
+      return;
+    }
     settings = { ...settings, [key]: value };
     persist();
+    apply();
+  }
+
+  function setTimeDisplay(value) {
+    if (!TIME_DISPLAY_VALUES.has(value) || value === settings.timeDisplay) {
+      return;
+    }
+    settings = { ...settings, timeDisplay: value };
+    persist(false);
     apply();
   }
 
@@ -665,15 +764,27 @@
     const date = parseTimestamp(value);
     if (!date) return null;
     const locale = navigator.language || document.documentElement.lang || undefined;
-    const options = settings.showDate
+    const format = timeDisplayFormat();
+    const options = format.showDate
       ? { dateStyle: "medium", timeStyle: "short" }
-      : { hour: "2-digit", minute: "2-digit" };
-    options.hourCycle = settings.use24Hour ? "h23" : "h12";
-    options.hour12 = !settings.use24Hour;
+      : {
+        hour: format.hourCycle === "h12" ? "numeric" : "2-digit",
+        minute: "2-digit",
+      };
+    options.hourCycle = format.hourCycle;
+    options.hour12 = format.hourCycle === "h12";
     return new Intl.DateTimeFormat(locale, options).format(date);
   }
 
   function refreshTimeLabels() {
+    if (!timeDisplayVisible()) {
+      for (const node of textNodes) {
+        if (originalText.has(node)) node.textContent = originalText.get(node);
+      }
+      textNodes.clear();
+      originalText = new WeakMap();
+      return;
+    }
     const nodes = document.querySelectorAll(
       "time[datetime], span.text-xs.text-tertiary[title], [data-smart-shadow-sent-at]"
     );
@@ -832,7 +943,7 @@
         timelineResizeObserver.observe(transcript);
       }
     }
-    if (!settings.alwaysVisible || !transcript) {
+    if (!timeDisplayVisible() || !transcript) {
       hideTimelineOverlay();
       return;
     }
@@ -1127,7 +1238,7 @@
   }
 
   function applyMessageTimes() {
-    if (disposed || !settings.alwaysVisible) return;
+    if (disposed || !timeDisplayVisible()) return;
     const transcript = transcriptForTimeline();
     const threadID = currentTimelineThreadID(transcript);
     if (!transcript || !threadID) return;
@@ -1245,7 +1356,7 @@
 
   function installFormatter() {
     if (disposed) return;
-    if (!settings.use24Hour) {
+    if (!timeDisplayVisible()) {
       if (formatterInstalled && globalThis.Intl && originalFormatterDescriptor) {
         Object.defineProperty(globalThis.Intl, "DateTimeFormat", originalFormatterDescriptor);
         formatterInstalled = false;
@@ -1285,7 +1396,16 @@
   function configuredOptions(options) {
     if (!options || typeof options !== "object") return options;
     if (!("hour" in options) && !("timeStyle" in options)) return options;
-    return { ...options, hourCycle: "h23", hour12: false };
+    const format = timeDisplayFormat();
+    const next = {
+      ...options,
+      hourCycle: format.hourCycle,
+      hour12: format.hourCycle === "h12",
+    };
+    if (format.hourCycle === "h12" && "hour" in next) {
+      next.hour = "numeric";
+    }
+    return next;
   }
 
   function apply() {
@@ -1293,7 +1413,7 @@
     if (disposed) return;
     document.documentElement?.setAttribute(
       "data-smart-shadow-time-visible",
-      settings.alwaysVisible ? "true" : "false"
+      timeDisplayVisible() ? "true" : "false"
     );
     installFormatter();
     refreshTimeLabels();
@@ -1473,6 +1593,35 @@
       }
       if (event.target.closest?.("[data-close]")) closePanel();
     });
+    panel.addEventListener("change", event => {
+      const target = event.target.closest?.("[data-time-display]");
+      if (target) setTimeDisplay(target.value);
+    });
+    panel.addEventListener("keydown", event => {
+      const target = event.target.closest?.("[data-time-display]");
+      if (!target || event.altKey || event.ctrlKey || event.metaKey) return;
+      const current = TIME_DISPLAY_OPTIONS.findIndex(
+        option => option.value === target.value
+      );
+      if (current < 0) return;
+      let next = current;
+      if (event.key === "ArrowDown" || event.key === "ArrowRight") {
+        next = Math.min(TIME_DISPLAY_OPTIONS.length - 1, current + 1);
+      } else if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
+        next = Math.max(0, current - 1);
+      } else if (event.key === "Home") {
+        next = 0;
+      } else if (event.key === "End") {
+        next = TIME_DISPLAY_OPTIONS.length - 1;
+      } else {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      const value = TIME_DISPLAY_OPTIONS[next].value;
+      target.value = value;
+      setTimeDisplay(value);
+    });
     panelKeyListener = event => {
       if (event.key === "Escape" && panelOpen) {
         event.stopPropagation();
@@ -1485,6 +1634,22 @@
   function row(key, label, hint) {
     const checked = settings[key] === true;
     return `<div class="row"><div class="copy"><div class="label">${label}</div><div class="hint">${hint}</div></div><button class="switch" role="switch" aria-checked="${checked}" aria-label="${label}" data-setting="${key}"><span></span></button></div>`;
+  }
+
+  function timeDisplayRow() {
+    const options = TIME_DISPLAY_OPTIONS.map(option =>
+      `<option value="${option.value}"${
+        option.value === settings.timeDisplay ? " selected" : ""
+      }>${option.label}</option>`
+    ).join("");
+    return `<div class="row select-row">
+      <div class="copy">
+        <label class="label" for="smart-shadow-time-display">时间显示</label>
+        <div class="hint">控制消息时间何时出现，以及日期和 12/24 小时格式</div>
+      </div>
+      <select id="smart-shadow-time-display" class="time-display"
+        aria-label="时间显示" data-time-display>${options}</select>
+    </div>`;
   }
 
   function renderPanel() {
@@ -1502,9 +1667,7 @@
         <button class="close" type="button" aria-label="关闭设置" data-close>×</button>
       </div>
       <div class="rows">
-        ${row("alwaysVisible", "常显时间", "不依赖悬停显示时间和回合操作")}
-        ${row("showDate", "日期+时间", "消息时间同时显示本机日期和具体时间")}
-        ${row("use24Hour", "24 小时制", "统一显示为 24 小时格式")}
+        ${timeDisplayRow()}
         ${row("commandTSplit", "Command+T 分屏", "已有 Side chat 时聚焦原分屏，不重复叠加")}
         ${row("roleSort", "主管优先排序", "同一项目中主管任务排在专员任务前")}
         <div class="hook">
@@ -1718,6 +1881,7 @@
       document.documentElement?.removeAttribute("data-smart-shadow-time-visible");
       if (originalFormatterDescriptor && globalThis.Intl) {
         Object.defineProperty(globalThis.Intl, "DateTimeFormat", originalFormatterDescriptor);
+        formatterInstalled = false;
       }
       if (globalThis.__smartShadowManagedWindow === api) {
         delete globalThis.__smartShadowManagedWindow;

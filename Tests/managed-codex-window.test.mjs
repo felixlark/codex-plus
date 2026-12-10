@@ -345,6 +345,28 @@ async function clickSetting(cdp, key) {
   })()`);
 }
 
+async function chooseTimeDisplay(cdp, value) {
+  return await cdp.evaluate(`(() => {
+    globalThis.__smartShadowManagedWindow.open();
+    const host = document.querySelector('#smart-shadow-managed-window-panel');
+    const select = host?.shadowRoot?.querySelector('[data-time-display]');
+    select?.focus();
+    if (select) {
+      select.value = ${JSON.stringify(value)};
+      select.dispatchEvent(new Event('change', {
+        bubbles: true,
+        composed: true,
+      }));
+    }
+    return {
+      found: Boolean(select),
+      focused: host?.shadowRoot?.activeElement === select,
+      value: select?.value ?? null,
+      panelOpen: globalThis.__smartShadowManagedWindow.status().panelOpen,
+    };
+  })()`);
+}
+
 async function dispatchCommandT(cdp, repeat = false) {
   return await cdp.evaluate(`(() => {
     const event = new KeyboardEvent('keydown', {
@@ -367,9 +389,7 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
   const initial = await install(cdp);
   assert.equal(initial.version, 5);
   assert.deepEqual(initial.settings, {
-    alwaysVisible: true,
-    showDate: true,
-    use24Hour: true,
+    timeDisplay: 'datetime24',
     commandTSplit: true,
     roleSort: true,
   });
@@ -387,6 +407,14 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
       panelTitle: host.shadowRoot.querySelector('h2').textContent,
       entryLabel: document.querySelector('[data-smart-shadow-entry="settings"]')
         ?.getAttribute('aria-label'),
+      timeDisplay: (() => {
+        const select = host.shadowRoot.querySelector('[data-time-display]');
+        return {
+          label: select?.getAttribute('aria-label'),
+          value: select?.value,
+          options: [...(select?.options ?? [])].map(option => option.textContent),
+        };
+      })(),
       rows: [...host.shadowRoot.querySelectorAll('[data-setting]')].map(button => ({
         label: button.getAttribute('aria-label'),
         checked: button.getAttribute('aria-checked'),
@@ -407,14 +435,22 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
   assert.equal(rendered.assistantParentOpacity, '1');
   assert.equal(rendered.panelTitle, '设置');
   assert.equal(rendered.entryLabel, 'Smart Shadow 设置');
+  assert.deepEqual(rendered.timeDisplay, {
+    label: '时间显示',
+    value: 'datetime24',
+    options: [
+      '跟随悬停',
+      '时间（24 小时）',
+      '日期 + 时间（24 小时）',
+      '时间（12 小时）',
+      '日期 + 时间（12 小时）',
+    ],
+  });
   assert.deepEqual(rendered.rows.map(row => row.label), [
-    '常显时间',
-    '日期+时间',
-    '24 小时制',
     'Command+T 分屏',
     '主管优先排序',
   ]);
-  assert.deepEqual(rendered.rows.map(row => row.checked), ['true', 'true', 'true', 'true', 'true']);
+  assert.deepEqual(rendered.rows.map(row => row.checked), ['true', 'true']);
   assert.deepEqual(rendered.hook, {
     label: '收尾检查',
     checked: 'false',
@@ -447,86 +483,193 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
   status = await cdp.evaluate('globalThis.__smartShadowManagedWindow.status()');
   assert.equal(status.settings.roleSort, true);
 
-  await preparePage(cdp);
-  await cdp.evaluate(`(() => {
-    localStorage.setItem(
-      'smart-shadow.managed-codex-window.v1',
-      JSON.stringify({alwaysVisible: false, use24Hour: false}),
+  const legacyCases = [
+    {
+      legacy: {alwaysVisible: false, showDate: false, use24Hour: false},
+      expected: 'hover',
+      user: /^16:04$/,
+      parentOpacity: '0',
+    },
+    {
+      legacy: {alwaysVisible: true, showDate: false, use24Hour: false},
+      expected: 'time12',
+      user: /^4:04\s*PM$/,
+      parentOpacity: '1',
+    },
+    {
+      legacy: {alwaysVisible: true, showDate: true, use24Hour: false},
+      expected: 'datetime12',
+      user: /^Dec 1, 2026, 4:04\s*PM$/,
+      parentOpacity: '1',
+    },
+    {
+      legacy: {alwaysVisible: true, showDate: false, use24Hour: true},
+      expected: 'time24',
+      user: /^16:04$/,
+      parentOpacity: '1',
+    },
+    {
+      legacy: {alwaysVisible: true, showDate: true, use24Hour: true},
+      expected: 'datetime24',
+      user: /^Dec 1, 2026, 16:04$/,
+      parentOpacity: '1',
+    },
+  ];
+  for (const {legacy, expected, user, parentOpacity} of legacyCases) {
+    await preparePage(cdp);
+    await cdp.evaluate(
+      `localStorage.setItem(
+        'smart-shadow.managed-codex-window.v1',
+        ${JSON.stringify(JSON.stringify(legacy))},
+      )`,
     );
-    return true;
-  })()`);
-  await install(cdp);
-  status = await cdp.evaluate('globalThis.__smartShadowManagedWindow.status()');
-  assert.deepEqual(status.settings, {
-    alwaysVisible: false,
-    showDate: true,
-    use24Hour: false,
-    commandTSplit: true,
-    roleSort: true,
-  });
-  assert.equal(
-    await cdp.evaluate(`getComputedStyle(document.querySelector('#assistant-parent')).opacity`),
-    '0',
-  );
-  assert.match(
-    await cdp.evaluate(`document.querySelector('#user-time').textContent`),
-    /^Dec 1, 2026, 4:04\s*PM$/,
-  );
+    await install(cdp);
+    status = await cdp.evaluate('globalThis.__smartShadowManagedWindow.status()');
+    assert.deepEqual(status.settings, {
+      timeDisplay: expected,
+      commandTSplit: true,
+      roleSort: true,
+    });
+    assert.match(
+      await cdp.evaluate(`document.querySelector('#user-time').textContent`),
+      user,
+    );
+    assert.equal(
+      await cdp.evaluate(
+        `getComputedStyle(document.querySelector('#assistant-parent')).opacity`,
+      ),
+      parentOpacity,
+    );
+    assert.deepEqual(
+      await cdp.evaluate(
+        'JSON.parse(localStorage.getItem("smart-shadow.managed-codex-window.v1"))',
+      ),
+      {
+        timeDisplay: expected,
+        commandTSplit: true,
+        roleSort: true,
+      },
+    );
+  }
 
   await preparePage(cdp);
   await install(cdp);
-  toggled = await clickSetting(cdp, 'showDate');
-  assert.equal(toggled.found, true);
-  assert.equal(toggled.panelOpen, true);
+  let selected = await chooseTimeDisplay(cdp, 'time12');
+  assert.deepEqual(selected, {
+    found: true,
+    focused: true,
+    value: 'time12',
+    panelOpen: true,
+  });
   status = await cdp.evaluate('globalThis.__smartShadowManagedWindow.status()');
-  assert.equal(status.settings.showDate, false);
+  assert.equal(status.settings.timeDisplay, 'time12');
   assert.match(
     await cdp.evaluate(`document.querySelector('#user-time').textContent`),
-    /^16:04$/,
+    /^4:04\s*PM$/,
   );
   assert.deepEqual(
-    await cdp.evaluate('JSON.parse(localStorage.getItem("smart-shadow.managed-codex-window.v1"))'),
+    await cdp.evaluate(
+      'JSON.parse(localStorage.getItem("smart-shadow.managed-codex-window.v1"))',
+    ),
     {
-      alwaysVisible: true,
-      showDate: false,
-      use24Hour: true,
+      timeDisplay: 'time12',
       commandTSplit: true,
       roleSort: true,
     },
   );
 
-  toggled = await clickSetting(cdp, 'use24Hour');
-  assert.equal(toggled.found, true);
-  assert.equal(toggled.panelOpen, true);
-  await clickSetting(cdp, 'showDate');
-  status = await cdp.evaluate('globalThis.__smartShadowManagedWindow.status()');
-  assert.equal(status.settings.showDate, true);
-  assert.equal(status.settings.use24Hour, false);
-  assert.match(
-    await cdp.evaluate(`document.querySelector('#user-time').textContent`),
-    /^Dec 1, 2026, 4:04\s*PM$/,
-  );
+  const modes = [
+    ['hover', /^16:04$/, '0'],
+    ['time24', /^16:04$/, '1'],
+    ['datetime24', /^Dec 1, 2026, 16:04$/, '1'],
+    ['time12', /^4:04\s*PM$/, '1'],
+    ['datetime12', /^Dec 1, 2026, 4:04\s*PM$/, '1'],
+  ];
+  for (const [mode, user, parentOpacity] of modes) {
+    selected = await chooseTimeDisplay(cdp, mode);
+    assert.deepEqual(selected, {
+      found: true,
+      focused: true,
+      value: mode,
+      panelOpen: true,
+    });
+    await waitFor(async () => await cdp.evaluate(
+      `document.querySelector('#user-time').textContent === ${
+        JSON.stringify(
+          mode === 'hover' || mode === 'time24'
+            ? '16:04'
+            : mode === 'time12'
+              ? '4:04 PM'
+              : mode === 'datetime24'
+                ? 'Dec 1, 2026, 16:04'
+                : 'Dec 1, 2026, 4:04 PM',
+        )
+      }`,
+    ));
+    assert.match(
+      await cdp.evaluate(`document.querySelector('#user-time').textContent`),
+      user,
+    );
+    assert.equal(
+      await cdp.evaluate(
+        `getComputedStyle(document.querySelector('#assistant-parent')).opacity`,
+      ),
+      parentOpacity,
+    );
+    status = await cdp.evaluate('globalThis.__smartShadowManagedWindow.status()');
+    assert.equal(status.settings.timeDisplay, mode);
+  }
 
-  await install(cdp);
-  status = await cdp.evaluate('globalThis.__smartShadowManagedWindow.status()');
-  assert.deepEqual(status.settings, {
-    alwaysVisible: true,
-    showDate: true,
-    use24Hour: false,
-    commandTSplit: true,
-    roleSort: true,
+  selected = await chooseTimeDisplay(cdp, 'time24');
+  assert.equal(selected.focused, true);
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'rawKeyDown',
+    key: 'ArrowDown',
+    code: 'ArrowDown',
+    windowsVirtualKeyCode: 40,
+    nativeVirtualKeyCode: 125,
   });
-  assert.match(
-    await cdp.evaluate(`document.querySelector('#user-time').textContent`),
-    /^Dec 1, 2026, 4:04\s*PM$/,
-  );
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key: 'ArrowDown',
+    code: 'ArrowDown',
+    windowsVirtualKeyCode: 40,
+    nativeVirtualKeyCode: 125,
+  });
+  status = await cdp.evaluate('globalThis.__smartShadowManagedWindow.status()');
+  assert.equal(status.settings.timeDisplay, 'datetime24');
 
-  toggled = await clickSetting(cdp, 'showDate');
-  assert.equal(toggled.panelOpen, true);
-  assert.equal(
-    await cdp.evaluate('globalThis.__smartShadowManagedWindow.settings.showDate'),
-    false,
-  );
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: 240,
+    height: 600,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  const narrow = await cdp.evaluate(`(() => {
+    globalThis.__smartShadowManagedWindow.open();
+    const host = document.querySelector('#smart-shadow-managed-window-panel');
+    const panel = host.shadowRoot.querySelector('.panel');
+    const select = host.shadowRoot.querySelector('[data-time-display]');
+    const panelRect = panel.getBoundingClientRect();
+    const selectRect = select.getBoundingClientRect();
+    return {
+      viewport: innerWidth,
+      panelWidth: panelRect.width,
+      selectWidth: selectRect.width,
+      selectRight: selectRect.right,
+      panelRight: panelRect.right,
+      overflow: panel.scrollWidth - panel.clientWidth,
+    };
+  })()`);
+  assert.equal(narrow.viewport, 240);
+  assert.ok(narrow.panelWidth <= 208);
+  assert.ok(narrow.selectWidth > 0);
+  assert.ok(narrow.selectRight <= narrow.panelRight);
+  assert.ok(narrow.overflow <= 0);
+  await cdp.send('Emulation.clearDeviceMetricsOverride');
+
+  selected = await chooseTimeDisplay(cdp, 'time12');
+  assert.equal(selected.value, 'time12');
   await cdp.send('Page.reload', {ignoreCache: true});
   await waitFor(async () => await cdp.evaluate('document.readyState === "complete"'));
   await waitFor(async () => await cdp.evaluate(
@@ -535,21 +678,12 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
   await setFixture(cdp);
   await wait(300);
   status = await cdp.evaluate('globalThis.__smartShadowManagedWindow.status()');
-  assert.equal(status.settings.showDate, false);
-  assert.equal(status.settings.use24Hour, false);
+  assert.equal(status.settings.timeDisplay, 'time12');
   assert.equal(status.settings.roleSort, true);
   assert.match(
     await cdp.evaluate(`document.querySelector('#user-time').textContent`),
-    /^0?4:04\s*PM$/,
+    /^4:04\s*PM$/,
   );
-  toggled = await clickSetting(cdp, 'showDate');
-  assert.equal(toggled.panelOpen, true);
-  toggled = await clickSetting(cdp, 'use24Hour');
-  assert.equal(toggled.panelOpen, true);
-  status = await cdp.evaluate('globalThis.__smartShadowManagedWindow.status()');
-  assert.equal(status.settings.showDate, true);
-  assert.equal(status.settings.use24Hour, true);
-  assert.equal(status.settings.roleSort, true);
 
   const noSplit = await dispatchCommandT(cdp);
   assert.equal(noSplit.defaultPrevented, false);
@@ -627,7 +761,7 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
     Storage.prototype.setItem = function () { throw new Error('quota denied'); };
     return true;
   })()`);
-  await clickSetting(cdp, 'showDate');
+  await chooseTimeDisplay(cdp, 'time12');
   status = await cdp.evaluate('globalThis.__smartShadowManagedWindow.status()');
   assert.equal(status.persistence, '保存失败');
   assert.match(status.persistenceError, /quota denied/);
@@ -707,7 +841,7 @@ test('managed Codex long-turn message times come from native item timestamps', {
   assert.match(overlay.title, /回合时间/);
   assert.ok(overlay.rect.w > 0 && overlay.rect.h > 0);
 
-  await clickSetting(cdp, 'showDate');
+  await chooseTimeDisplay(cdp, 'time24');
   await waitFor(async () => await cdp.evaluate(
     `document.querySelector(
       '[data-smart-shadow-item-time] time'
@@ -720,7 +854,7 @@ test('managed Codex long-turn message times come from native item timestamps', {
     /08:00$/,
   );
 
-  await clickSetting(cdp, 'use24Hour');
+  await chooseTimeDisplay(cdp, 'time12');
   await waitFor(async () => /8:00\s*AM/.test(
     await cdp.evaluate(
       `document.querySelector(
@@ -735,7 +869,7 @@ test('managed Codex long-turn message times come from native item timestamps', {
     /8:00\s*AM$/,
   );
 
-  await clickSetting(cdp, 'alwaysVisible');
+  await chooseTimeDisplay(cdp, 'hover');
   await waitFor(async () => {
     const state = await cdp.evaluate(`(() => ({
       badge: getComputedStyle(document.querySelector(
@@ -747,7 +881,7 @@ test('managed Codex long-turn message times come from native item timestamps', {
     }))()`);
     return state.badge === 'none' && state.overlay === 'none';
   });
-  await clickSetting(cdp, 'alwaysVisible');
+  await chooseTimeDisplay(cdp, 'datetime24');
   await waitFor(async () => {
     const state = await cdp.evaluate(`(() => ({
       badge: getComputedStyle(document.querySelector(

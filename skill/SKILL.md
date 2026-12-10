@@ -48,7 +48,7 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 ## 当前功能
 
 - 复用受管 Codex 左下角已有的 `Smart Shadow 设置` 按钮，不再额外显示第二个增强按钮。
-- 在现有设置面板中提供收尾检查、消息时间常显、日期、24 小时制和 `Command+T` 分屏，以及主管优先排序。消息时间优先读取官方逐条起止时间；没有逐条数据时，用当前可见回合的真实宿主时间作标记，不补造消息时间。
+- 在现有设置面板中提供收尾检查、统一的时间显示选择器、`Command+T` 分屏和主管优先排序。时间显示支持跟随悬停、仅时间或日期+时间，以及 24/12 小时制五种组合。消息时间优先读取官方逐条起止时间；没有逐条数据时，用当前可见回合的真实宿主时间作标记，不补造消息时间。
 - 项目新任务或移动到项目后，页面用官方 `thread/metadata/update` 把项目 ID 写回线程库。启动时已有的项目成员作为基线，不自动批量补历史欠账；无法唯一映射的项目保留 `unknown`。
 - 项目首次出现在 Codex `project/list` 后，页面读取 Cabinet 当前 `main` 的 `TEAM.md` 机读合同，按合同创建唯一 `主管｜<项目>` 顶层任务和 heartbeat，并写回主管线程、repository、automation、策略 commit/blob/hash 和 bootstrap 状态。首次采用只把已有项目记为基线；项目级 Web Lock、metadata、线程标题/cwd 和 automation target 共同保证重载、多窗口和部分失败不重复创建。
 - 任务标题、heartbeat 名称/频率、模型/档位和任务提示全部来自 Cabinet 的机读合同。合同缺失、不唯一、JSON/schema 无效、占位符未知、线程或 automation 身份冲突时失败关闭；线程、heartbeat、metadata 和首轮提示分别读回，不把“已创建”写成主管已消费或业务已验收。
