@@ -6435,7 +6435,11 @@
   }
 
   function comparableEditorText(value) {
-    return normalizedEditorText(value).replace(/\s+/gu, "");
+    return normalizedEditorText(value)
+      .split("\n")
+      .filter(line => !/^\s*```[\w+.-]*\s*$/u.test(line))
+      .join("\n")
+      .replace(/\s+/gu, "");
   }
 
   function sameEditorText(left, right) {

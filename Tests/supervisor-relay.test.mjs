@@ -310,6 +310,7 @@ async function installFixture(cdp, {
   duplicateReadbackOnSend = false,
   exposeStaleTransition = false,
   spaceBeforeURLAfterSetText = false,
+  stripCodeFencesAfterSetText = false,
   queuedReadback = false,
   readbackDelayMs = 0,
   bridgeAvailable = true,
@@ -356,6 +357,7 @@ async function installFixture(cdp, {
         duplicateReadbackOnSend,
         exposeStaleTransition,
         spaceBeforeURLAfterSetText,
+        stripCodeFencesAfterSetText,
         queuedReadback,
         readbackDelayMs,
       })},
@@ -595,9 +597,19 @@ async function installFixture(cdp, {
         },
         setInputActive() {},
         setText(text) {
-          const rendered = state.config.spaceBeforeURLAfterSetText
-            ? text.replace('https://', ' https://')
-            : text;
+          const fence = String.fromCharCode(96).repeat(3);
+          const newline = String.fromCharCode(10);
+          let rendered = (
+            state.config.stripCodeFencesAfterSetText
+              ? text
+                .split(newline)
+                .filter(line => !line.trim().startsWith(fence))
+                .join(newline)
+              : text
+          );
+          if (state.config.spaceBeforeURLAfterSetText) {
+            rendered = rendered.replace('https://', ' https://');
+          }
           editor.textContent = rendered;
           updateSend();
           if (state.config.remountAfterInject && !state.remounted) {
@@ -913,6 +925,33 @@ test('controller-rendered spacing and queued preview still deliver', async t => 
     /[.*+?^${}()|[\]\\]/gu,
     '\\$&',
   )));
+});
+
+test('rendered markdown code fences do not strand the injected task', async t => {
+  const cdp = await launchPage(t);
+  await installFixture(cdp, {
+    useComposerBridge: true,
+    stripCodeFencesAfterSetText: true,
+  });
+  const message = [
+    '[Codex Plus｜项目组 Unpin 暂停任务]',
+    '只暂停唯一 heartbeat，不改 Project。',
+    '```json',
+    JSON.stringify({action: 'unpin', preserve: {projectWrites: 'NONE'}}, null, 2),
+    '```',
+    '回复时请使用说人话技能，重新格式化。',
+  ].join('\n');
+  const result = await deliver(cdp, payload({
+    idempotencyKey: 'cp-relay-test:rendered-code-fence',
+    message,
+  }));
+  assert.equal(result.status, 'delivered', JSON.stringify(result));
+  const state = await fixtureState(cdp);
+  assert.equal(state.sendClicks, 1);
+  assert.equal(state.currentThreadID, ORIGINAL_ID);
+  assert.equal(state.targetDraft, '');
+  assert.equal(state.bubbles.length, 1);
+  assert.match(state.bubbles[0], /"projectWrites": "NONE"/u);
 });
 
 test('target draft blocks injection and preserves both drafts', async t => {
