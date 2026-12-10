@@ -195,21 +195,17 @@ async function launchPage(t) {
   return cdp;
 }
 
-test('rollback removes the automatic heartbeat lifecycles', () => {
+test('rollback removes only the project bootstrap lifecycle', () => {
   assert.equal(manifest.version, '1.7.1');
   for (const removed of [
-    'skill/runtime/pin-project-board.js',
     'skill/runtime/supervisor-bootstrap.js',
-    'Tests/pin-project-board.test.mjs',
     'Tests/supervisor-bootstrap.test.mjs',
     'docs/designs/project-supervisor-bootstrap.md',
   ]) {
     assert.equal(existsSync(path.join(root, removed)), false, removed);
   }
   for (const marker of [
-    '__codexPlusPinProjectBoard = ',
     '__codexPlusSupervisorBootstrap = ',
-    'codex-plus.project-pin-board',
     'smart-shadow.project-supervisor-bootstrap',
     'codex-plus.supervisor-bootstrap',
     'automation_update',
@@ -218,11 +214,14 @@ test('rollback removes the automatic heartbeat lifecycles', () => {
   }
   assert.doesNotMatch(bundle, /\bthread\/start(?!ed)/u);
   assert.doesNotMatch(bundle, /\bturn\/start\b/u);
+  assert.doesNotMatch(bundle, /\bthread\/queue\/add\b/u);
+  assert.doesNotMatch(bundle, /\bthread\/resume\b/u);
   for (const retained of [
     '__smartShadowManagedWindow',
     '__codexPlusSkill',
     '__codexPlusProjectOrder',
     '__codexPlusSupervisorRelay',
+    '__codexPlusPinProjectBoard',
     '__codexPlusProjectPersistence',
   ]) {
     assert.equal(bundle.includes(retained), true, retained);
@@ -255,7 +254,7 @@ async function legacyBundle() {
   return source;
 }
 
-test('a Pinned supervisor produces no delivery or heartbeat lifecycle', async t => {
+test('restored Pin runtime never revives the project bootstrap', async t => {
   const cdp = await launchPage(t);
   await cdp.evaluate(`(() => {
     document.body.innerHTML = ${JSON.stringify(FIXTURE)};
@@ -370,17 +369,20 @@ test('a Pinned supervisor produces no delivery or heartbeat lifecycle', async t 
     };
   })()`;
   const initial = await cdp.evaluate(probe);
-  assert.equal(initial.pinRuntime, 'undefined');
+  assert.equal(initial.pinRuntime, 'object');
   assert.equal(initial.bootstrapRuntime, 'undefined');
   assert.equal(initial.relay, true);
   assert.equal(initial.projectOrder, true);
   assert.equal(initial.projectPersistence, true);
   assert.equal(initial.version, manifest.version);
-  assert.equal(initial.hasPinField, false);
-  assert.equal(initial.pinWindow, null);
-  assert.deepEqual(initial.pinKeys, [
-    `codex-plus.pin-board.v1.dispatch.${PROJECT_ID}`,
-  ]);
+  assert.equal(initial.hasPinField, true);
+  assert.match(initial.pinWindow, /^[0-9a-f-]{36}$/u);
+  assert.equal(
+    initial.pinKeys.includes(
+      `codex-plus.pin-board.v1.dispatch.${PROJECT_ID}`,
+    ),
+    true,
+  );
   assert.deepEqual(initial.bootstrapKeys, []);
 
   await cdp.evaluate(`(() => {
@@ -400,20 +402,28 @@ test('a Pinned supervisor produces no delivery or heartbeat lifecycle', async t 
   })()`);
   await wait(800);
   const settled = await cdp.evaluate(probe);
-  assert.equal(settled.deliveries, 0);
-  assert.equal(settled.pinWindow, null);
-  assert.deepEqual(settled.pinKeys, [
-    `codex-plus.pin-board.v1.dispatch.${PROJECT_ID}`,
-  ]);
+  assert.equal(settled.deliveries, 1);
+  assert.match(settled.pinWindow, /^[0-9a-f-]{36}$/u);
+  assert.equal(
+    settled.pinKeys.includes(
+      `codex-plus.pin-board.v1.dispatch.${PROJECT_ID}`,
+    ),
+    true,
+  );
+  assert.ok(settled.pinKeys.some(key => key.includes('.window.')));
   assert.deepEqual(settled.bootstrapKeys, []);
   for (const method of [
     'thread/start',
     'thread/name/set',
     'turn/start',
+    'thread/queue/add',
+    'thread/resume',
     'mcpServer/tool/call',
   ]) {
     assert.equal(settled.methods.includes(method), false, method);
   }
+  assert.equal(settled.methods.includes('project/list'), true);
+  assert.equal(settled.methods.includes('thread/read'), true);
   const preserved = await cdp.evaluate(`JSON.parse(localStorage.getItem(
     'codex-plus.pin-board.v1.dispatch.${PROJECT_ID}'
   ))`);
@@ -480,7 +490,7 @@ test('hot upgrade from 1.7.0 cannot revive the removed lifecycle', async t => {
     factory: typeof globalThis.__codexPlusSupervisorBootstrapFactory,
   }))()`);
   assert.equal(cleared.retry, 'undefined');
-  assert.equal(cleared.pin, 'undefined');
+  assert.equal(cleared.pin, 'object');
   assert.equal(cleared.bootstrap, 'undefined');
   assert.equal(cleared.factory, 'undefined');
 
@@ -567,15 +577,17 @@ test('hot upgrade from 1.7.0 cannot revive the removed lifecycle', async t => {
     ),
   }))()`);
   assert.equal(after.retry, 'undefined');
-  assert.equal(after.pin, 'undefined');
+  assert.equal(after.pin, 'object');
   assert.equal(after.bootstrap, 'undefined');
   assert.equal(after.factory, 'undefined');
   assert.deepEqual(after.bootstrapKeys, []);
-  assert.deepEqual(after.methods, []);
+  assert.deepEqual(after.methods, ['project/list', 'thread/read']);
   for (const forbidden of [
     'thread/start',
     'thread/name/set',
     'turn/start',
+    'thread/queue/add',
+    'thread/resume',
     'thread/metadata/update',
     'mcpServer/tool/call',
     'automation_update',

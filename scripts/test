@@ -12,6 +12,7 @@ for test_file in \
   Tests/codex-plus-skill.test.mjs \
   Tests/project-order.test.mjs \
   Tests/supervisor-relay.test.mjs \
+  Tests/pin-project-board.test.mjs \
   Tests/project-persistence.test.mjs \
   Tests/snake.test.mjs
 do

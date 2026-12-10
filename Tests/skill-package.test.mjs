@@ -19,6 +19,10 @@ const projectOrderSource = readFileSync(
   path.join(root, 'skill/runtime/project-order.js'),
   'utf8',
 );
+const pinSource = readFileSync(
+  path.join(root, 'skill/runtime/pin-project-board.js'),
+  'utf8',
+);
 const relaySource = readFileSync(
   path.join(root, 'skill/runtime/supervisor-relay.js'),
   'utf8',
@@ -38,6 +42,7 @@ test('Skill bundle contains the full managed window and Codex Plus runtime', () 
   assert.equal(bundle.includes('__codexPlusSkill'), true);
   assert.equal(bundle.includes('__codexPlusProjectOrder'), true);
   assert.equal(bundle.includes('__codexPlusSupervisorRelay'), true);
+  assert.equal(bundle.includes('__codexPlusPinProjectBoard'), true);
   assert.equal(bundle.includes(`const VERSION = "${manifest.version}"`), true);
   assert.equal(
     bundle.includes(
@@ -55,18 +60,21 @@ test('Skill bundle contains the full managed window and Codex Plus runtime', () 
   );
   assert.ok(
     bundle.indexOf(relaySource.trimStart()) <
+      bundle.indexOf(pinSource.trimStart()),
+  );
+  assert.ok(
+    bundle.indexOf(pinSource.trimStart()) <
       bundle.indexOf(projectPersistenceSource.trimStart()),
   );
+  assert.equal(bundle.includes(pinSource.trimStart()), true);
   assert.equal(bundle.includes(projectOrderSource.trimStart()), true);
   assert.equal(bundle.includes(relaySource.trimStart()), true);
   assert.equal(bundle.includes(projectPersistenceSource.trimStart()), true);
 });
 
-test('Skill bundle ships no automatic heartbeat lifecycle', () => {
+test('Skill bundle ships no project bootstrap or retired delivery methods', () => {
   for (const marker of [
-    '__codexPlusPinProjectBoard = ',
     '__codexPlusSupervisorBootstrap = ',
-    'codex-plus.project-pin-board',
     'smart-shadow.project-supervisor-bootstrap',
     'codex-plus.supervisor-bootstrap',
   ]) {
@@ -75,4 +83,6 @@ test('Skill bundle ships no automatic heartbeat lifecycle', () => {
   assert.equal(bundle.includes('automation_update'), false);
   assert.doesNotMatch(bundle, /\bthread\/start(?!ed)/u);
   assert.doesNotMatch(bundle, /\bturn\/start\b/u);
+  assert.doesNotMatch(bundle, /\bthread\/queue\/add\b/u);
+  assert.doesNotMatch(bundle, /\bthread\/resume\b/u);
 });

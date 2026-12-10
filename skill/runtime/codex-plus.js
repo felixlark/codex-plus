@@ -2566,6 +2566,8 @@
           globalThis.__codexPlusProjectOrder?.status?.() ?? null,
         supervisorRelay:
           globalThis.__codexPlusSupervisorRelay?.status?.() ?? null,
+        pinProjectBoard:
+          globalThis.__codexPlusPinProjectBoard?.status?.() ?? null,
         newTaskSplit: {
           pending: Boolean(newTaskSplit),
           attempts: newTaskSplit?.attempts ?? 0,
