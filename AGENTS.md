@@ -16,6 +16,14 @@
 - 只有宿主启动、窗口所有权、CDP 接口或 App 内展示变化才修改 Smart Shadow App。
 - 不创建第二个受管 Codex 宿主、窗口或个人专用安装副本。
 
+## iOS 真机测试入口
+
+- 真实 iPhone／iPad 的调试和验收只使用 Ghosthand Skill／CLI 的截图、设备端 OCR、点击、滑动、输入和日志能力。
+- 禁止 XCUITest、XCUIAutomation、Appium／WDA 或其他 UI Automation 操作真机。Simulator 的 Swift Testing、单元／集成测试和必要语义 UI 测试可以运行，但不能替代真机证据。
+- Ghosthand 不可用、设备未连接或签名／配对失败时，按工具故障记录并停止受影响旅程，禁止回退到 UI Automation。
+- 真机证据至少记录 Ghosthand 版本、实际设备与 OS、构建号、目标旅程、关键截图／OCR、操作结果和未验项。
+- 团队正本见 Cabinet `main@b7cae285900c6a9c07f1cf4f7843539d0b6ba06c` 的 [TEAM.md §7「iOS 真机测试入口」](https://github.com/smart-shadow/Cabinet/blob/b7cae285900c6a9c07f1cf4f7843539d0b6ba06c/TEAM.md#ios-真机测试入口)。
+
 Skill 源码、安装目录和受管页面保持单一 writer。源码、测试、安装和真实页面分别留证，不互相冒充。
 
 编辑前检查 Git 状态，保留无关改动及既有未跟踪文件，不新建工作树。公开文稿与提交元数据统一使用 felixlark，私人运行证据保留在受控记录中。
