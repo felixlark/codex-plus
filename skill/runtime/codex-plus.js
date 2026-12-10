@@ -5,6 +5,8 @@
   try {
     globalThis.__codexPlusFeatures?.dispose?.();
   } catch {}
+  globalThis.__codexPlusPinProjectBoard?.dispose?.();
+  globalThis.__codexPlusSupervisorBootstrap?.dispose?.();
 
   let disposed = false;
   let queued = false;
@@ -2491,6 +2493,7 @@
     globalThis.__codexPlusProjectOrder?.dispose?.();
     globalThis.__codexPlusSupervisorRelay?.dispose?.();
     globalThis.__codexPlusPinProjectBoard?.dispose?.();
+    globalThis.__codexPlusSupervisorBootstrap?.dispose?.();
     style.remove();
     notice?.remove();
     clearTimeout(noticeTimer);
@@ -2534,8 +2537,6 @@
           globalThis.__codexPlusProjectOrder?.status?.() ?? null,
         supervisorRelay:
           globalThis.__codexPlusSupervisorRelay?.status?.() ?? null,
-        pinProjectBoard:
-          globalThis.__codexPlusPinProjectBoard?.status?.() ?? null,
         newTaskSplit: {
           pending: Boolean(newTaskSplit),
           attempts: newTaskSplit?.attempts ?? 0,

@@ -6,14 +6,13 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s Tests -p 'test_comp
 ./scripts/build-skill
 for test_file in \
   Tests/skill-package.test.mjs \
+  Tests/heartbeat-lifecycle-rollback.test.mjs \
   Tests/reload-codex-plus.test.mjs \
   Tests/managed-codex-window.test.mjs \
   Tests/codex-plus-skill.test.mjs \
   Tests/project-order.test.mjs \
   Tests/supervisor-relay.test.mjs \
-  Tests/pin-project-board.test.mjs \
   Tests/project-persistence.test.mjs \
-  Tests/supervisor-bootstrap.test.mjs \
   Tests/snake.test.mjs
 do
   node --test --test-concurrency=1 "$test_file"

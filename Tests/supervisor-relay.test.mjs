@@ -13,13 +13,6 @@ const RUNTIME = readFileSync(
   ),
   'utf8',
 );
-const PIN_RUNTIME = readFileSync(
-  path.resolve(
-    import.meta.dirname,
-    '../skill/runtime/pin-project-board.js',
-  ),
-  'utf8',
-);
 const CHROME = process.env.CHROME_BIN
   ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
@@ -832,20 +825,18 @@ async function fixtureState(cdp) {
 }
 
 test('relay source has no process, worker or retired transport path', () => {
-  for (const source of [RUNTIME, PIN_RUNTIME]) {
-    for (const forbidden of [
-      'thread/queue/add',
-      'thread/resume',
-      'turn/start',
-      'child_process',
-      'spawn(',
-      'new Worker',
-      'server.listen',
-      'helper daemon',
-      'F Server',
-    ]) {
-      assert.equal(source.includes(forbidden), false, forbidden);
-    }
+  for (const forbidden of [
+    'thread/queue/add',
+    'thread/resume',
+    'turn/start',
+    'child_process',
+    'spawn(',
+    'new Worker',
+    'server.listen',
+    'helper daemon',
+    'F Server',
+  ]) {
+    assert.equal(RUNTIME.includes(forbidden), false, forbidden);
   }
 });
 
