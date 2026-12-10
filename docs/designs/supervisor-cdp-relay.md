@@ -1,6 +1,6 @@
 # 主管 CDP 投递入口
 
-状态：Codex Plus 1.7.2 实现合同。对应 [Issue #95](https://github.com/felixlark/codex-plus/issues/95) 与 [Issue #91](https://github.com/felixlark/codex-plus/issues/91)。
+状态：Codex Plus 1.7.3 实现合同。对应 [Issue #95](https://github.com/felixlark/codex-plus/issues/95) 与 [Issue #91](https://github.com/felixlark/codex-plus/issues/91)。
 
 ## 结果
 
@@ -82,6 +82,8 @@ ledger key 为 `codex-plus.supervisor-relay.v1.ledger.<digest>`。在注入前�
 ## Pin / Unpin
 
 `pin-project-board.js` 继续负责 Pinned 多窗口并集、事实版本、`manual_hold`、Unpin 只暂停 heartbeat 和 Project 零写边界。它不再自己维护 Queue/turn 发送分支，只把结构化 Pin/Unpin 任务交给本入口。
+
+当目标主管行已不在侧栏可见（真实 Unpin 会移出 Pinned 并从当前侧栏列表消失）时，本入口才回退到 Codex 原生 UI Search：点击可见的 `Search` 按钮，读取唯一 `[role="dialog"].unified-search-dialog` 与 `input[aria-label="Search"]`，按目标 thread ID 匹配唯一的 `[data-search-result-key]`；无结果、多结果或打开后 `data-above-composer-conversation-id` 不是目标 thread ID 都失败关闭。只在侧栏行缺失时进入该回退，不改变正常行导航；注入、marker 和原现场恢复仍走同一路径。
 
 同一项目组、同一 idempotencyKey 的旧 `queue`／`turn` dispatch receipt 视为旧传输已收到过任务：新 Pin runtime 返回 `unknown(legacy_delivery_unverified)`，保留原 receipt、ID 和 ledger，不写新 transport，也不在 `RETRY_MS` 后自动改走 CDP relay。只有人工对账并明确清理旧记录后才继续。
 
