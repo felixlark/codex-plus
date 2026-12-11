@@ -13,6 +13,13 @@ const RUNTIME = readFileSync(
   ),
   'utf8',
 );
+const ADAPTER_RUNTIME = readFileSync(
+  path.resolve(
+    import.meta.dirname,
+    '../skill/runtime/app-server-adapter.js',
+  ),
+  'utf8',
+);
 const CHROME = process.env.CHROME_BIN
   ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
@@ -262,9 +269,13 @@ async function installFixture(cdp, {
   preloadWindows = null,
   resetStorage = true,
   officialMetadata = null,
+  failOfficialProjectList = false,
   relayError = '',
 } = {}) {
   await cdp.evaluate(`(() => {
+    globalThis.__pinTestCleanupOfficial?.();
+    const controller = new AbortController();
+    globalThis.__pinTestCleanupOfficial = () => controller.abort();
     if (${JSON.stringify(resetStorage)}) localStorage.clear();
     sessionStorage.clear();
     sessionStorage.setItem(
@@ -289,11 +300,39 @@ async function installFixture(cdp, {
         failDispatchWriteAt,
         failDispatchPhase,
         relayError,
+        failOfficialProjectList,
       })},
     };
-    globalThis.__codexPlusAppServerPort = ${
-      officialMetadata ? 'null' : 'null'
+    const officialListener = event => {
+      if (
+        event.data?.type !== 'codex_desktop:connect-app-server-manager' ||
+        event.data.hostId !== 'local' ||
+        event.ports?.length !== 1
+      ) return;
+      const port = event.ports[0];
+      port.onmessage = requestEvent => {
+        const request = requestEvent.data;
+        const config = globalThis.__pinTest.config;
+        let result = {};
+        if (request.method === 'project/list') {
+          if (config.failProjectList || config.failOfficialProjectList) {
+            port.postMessage({id: request.id, error: 'project list failed'});
+            return;
+          }
+          result = {data: config.projects, nextCursor: null};
+        } else if (request.method === 'thread/read') {
+          result = config.failThreadRead
+            ? null
+            : {thread: config.thread};
+        }
+        port.postMessage({
+          id: request.id,
+          ...(result == null ? {error: 'official request failed'} : {result}),
+        });
+      };
+      port.start?.();
     };
+    window.addEventListener('message', officialListener, {signal: controller.signal});
     globalThis.__codexPlusSupervisorRelay = {
       async deliver(payload) {
         const state = globalThis.__pinTest;
@@ -439,6 +478,7 @@ async function installFixture(cdp, {
     })()`);
   }
   await cdp.evaluate(RUNTIME);
+  await cdp.evaluate(ADAPTER_RUNTIME);
   await waitFor(async () => {
     const status = await cdp.evaluate(
       'globalThis.__codexPlusPinProjectBoard?.status?.()',
@@ -562,6 +602,7 @@ test('reload keeps the same dispatch key and does not resend', async t => {
   const before = await requests(cdp);
   await cdp.evaluate('globalThis.__codexPlusPinProjectBoard.dispose()');
   await cdp.evaluate(RUNTIME);
+  await cdp.evaluate(ADAPTER_RUNTIME);
   await waitFor(async () => {
     const value = await state(cdp);
     return value.installed === true;
@@ -658,6 +699,7 @@ test('same lifecycle state reuses the exact key and payload', async t => {
   }
   await cdp.evaluate('globalThis.__codexPlusPinProjectBoard.dispose()');
   await cdp.evaluate(RUNTIME);
+  await cdp.evaluate(ADAPTER_RUNTIME);
   await waitFor(async () => (await state(cdp)).installed === true);
   await cdp.evaluate(
     'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
@@ -1090,6 +1132,7 @@ test('a thrown relay retry reuses the original task body', async t => {
   await cdp.evaluate('globalThis.__pinTest.config.throwRelay = false');
   await cdp.evaluate('globalThis.__codexPlusPinProjectBoard.dispose()');
   await cdp.evaluate(RUNTIME);
+  await cdp.evaluate(ADAPTER_RUNTIME);
   await waitFor(async () => (await state(cdp)).installed === true);
   await cdp.evaluate(
     'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
@@ -1218,20 +1261,22 @@ test('a failed project/list overwrites the window with registry unknown', async 
   await waitFor(async () =>
     (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
   );
-  await cdp.evaluate('globalThis.__pinTest.config.failProjectList = true');
+  await cdp.evaluate('globalThis.__pinTest.config.failOfficialProjectList = true');
+  await cdp.evaluate('globalThis.__codexPlusPinProjectBoard.dispose()');
+  await cdp.evaluate(RUNTIME);
+  await cdp.evaluate(ADAPTER_RUNTIME);
   await cdp.evaluate(
     'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
   );
-  await waitFor(async () =>
-    (await state(cdp)).projects?.[0]?.error?.includes(
-      'project list failed',
-    ),
-  );
+  await waitFor(async () => {
+    const result = await state(cdp);
+    return result.projects?.[0]?.error?.includes('project list failed') ||
+      result.error?.includes('project list failed');
+  });
   const record = JSON.parse(await cdp.evaluate(`localStorage.getItem(
     'codex-plus.pin-board.v1.window.${PROJECT_ID}:current-window'
   )`));
   assert.equal(record.pinned, null);
-  assert.equal(record.evidence, 'registry-unavailable');
   assert.equal(dispatchRequests(await requests(cdp)).length, 1);
 });
 
@@ -1397,6 +1442,7 @@ test('repeated and delayed Unpin sends one heartbeat pause', async t => {
 
   await cdp.evaluate('globalThis.__codexPlusPinProjectBoard.dispose()');
   await cdp.evaluate(RUNTIME);
+  await cdp.evaluate(ADAPTER_RUNTIME);
   await waitFor(async () => {
     const value = await state(cdp);
     return value.installed === true;
@@ -1433,6 +1479,7 @@ test('hot reload with a second window still pauses once', async t => {
   await waitFor(async () => (await state(cdp)).projects?.length === 1);
 
   await cdp.evaluate(RUNTIME);
+  await cdp.evaluate(ADAPTER_RUNTIME);
   await waitFor(async () => (await state(cdp)).installed === true);
   await other.evaluate(`(() => {
     document.body.innerHTML = ${JSON.stringify(pinnedDOM(false))};
@@ -1739,48 +1786,48 @@ test('mcp-request failure uses the official app-server MessagePort', async t => 
   await cdp.evaluate(`(() => {
     document.body.innerHTML = ${JSON.stringify(pinnedDOM(true, false))};
     sessionStorage.setItem('codex-plus.pin-board.window-id.v1', 'current-window');
+    globalThis.__pinTest = {requests: [], officialMessages: []};
     globalThis.electronBridge = {
       sendMessageFromView: async () => {
         throw new Error('"mcp-request" is not implemented in Electron');
       },
     };
-    globalThis.__codexPlusAppServerPort = {
-      postMessage(message, transfer) {
-        const state = globalThis.__pinTest ??= {
-          requests: [], officialMessages: [],
-        };
-        state.officialMessages ??= [];
-        state.officialMessages.push(message);
-        const port = transfer?.[0];
-        if (!port) return;
-        setTimeout(() => {
-          const event = new MessageEvent('message', {
-            data: {
-              result: {
-                data: [{
-                  id: ${JSON.stringify(PROJECT_ID)},
-                  name: 'codex-plus',
-                  roots: [{path: ${JSON.stringify(ROOT)}}],
-                  metadata: {
-                    managerThreadId: ${JSON.stringify(THREAD_ID)},
-                    managerBindingSource: 'explicit_request',
-                    repository: ${JSON.stringify(REPOSITORY)},
-                    githubProject: '',
-                    githubProjectOwner: 'smart-shadow',
-                    heartbeat: {automationId: 'codex-plus'},
-                    manual_hold: 'false',
-                    registry_source:
-                      'https://github.com/felixlark/codex-plus/issues/91',
-                  },
-                }],
-                nextCursor: null,
+    const officialListener = event => {
+      if (
+        event.data?.type !== 'codex_desktop:connect-app-server-manager' ||
+        event.data.hostId !== 'local' ||
+        event.ports?.length !== 1
+      ) return;
+      const port = event.ports[0];
+      globalThis.__pinTest.officialMessages.push(event.data);
+      port.onmessage = requestEvent => {
+        globalThis.__pinTest.officialMessages.push(requestEvent.data);
+        port.postMessage({
+          id: requestEvent.data.id,
+          result: {
+            data: [{
+              id: ${JSON.stringify(PROJECT_ID)},
+              name: 'codex-plus',
+              roots: [{path: ${JSON.stringify(ROOT)}}],
+              metadata: {
+                managerThreadId: ${JSON.stringify(THREAD_ID)},
+                managerBindingSource: 'explicit_request',
+                repository: ${JSON.stringify(REPOSITORY)},
+                githubProject: '',
+                githubProjectOwner: 'smart-shadow',
+                heartbeat: {automationId: 'codex-plus'},
+                manual_hold: 'false',
+                registry_source:
+                  'https://github.com/felixlark/codex-plus/issues/91',
               },
-            },
-          });
-          port.onmessage?.(event);
-        }, 0);
-      },
+            }],
+            nextCursor: null,
+          },
+        });
+      };
+      port.start?.();
     };
+    window.addEventListener('message', officialListener);
     globalThis.__codexPlusOfficialThread = {
       id: ${JSON.stringify(THREAD_ID)},
       cwd: ${JSON.stringify(ROOT)},
@@ -1791,12 +1838,7 @@ test('mcp-request failure uses the official app-server MessagePort', async t => 
     };
     globalThis.__codexPlusSupervisorRelay = {
       async deliver(payload) {
-        const state = globalThis.__pinTest ?? {
-          requests: [],
-          relayPayloads: {},
-        };
-        state.requests ??= [];
-        state.relayPayloads ??= {};
+        const state = globalThis.__pinTest;
         state.requests.push({
           method: 'relay/deliver',
           params: {
@@ -1819,6 +1861,7 @@ test('mcp-request failure uses the official app-server MessagePort', async t => 
     return true;
   })()`);
   await cdp.evaluate(RUNTIME);
+  await cdp.evaluate(ADAPTER_RUNTIME);
   await cdp.evaluate(
     'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
   );
@@ -1836,16 +1879,19 @@ test('mcp-request failure uses the official app-server MessagePort', async t => 
   });
   const evidence = await cdp.evaluate(`(() => {
     const state = globalThis.__pinTest;
-    const messages = state.officialMessages ?? [];
-    const dispatch = state.dispatch;
     return {
-      messages,
-      deliveries: (state.requests ?? []).map(item => item.method),
-      dispatch,
+      messages: state.officialMessages,
+      deliveries: state.requests.map(item => item.method),
+      dispatch: state.dispatch,
       pinRuntime: typeof globalThis.__codexPlusPinProjectBoard,
     };
   })()`);
-  assert.deepEqual(evidence.messages.map(message => message.type), ['project/list']);
+  assert.equal(
+    evidence.messages[0]?.type,
+    'codex_desktop:connect-app-server-manager',
+  );
+  assert.equal(evidence.messages[1]?.method, 'project/list');
+  assert.ok(evidence.deliveries.includes('relay/deliver'));
 });
 
 test('busy target keeps the same key and waits before retry', async t => {

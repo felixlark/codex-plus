@@ -13,6 +13,13 @@ const RUNTIME = readFileSync(
   ),
   'utf8',
 );
+const ADAPTER_RUNTIME = readFileSync(
+  path.resolve(
+    import.meta.dirname,
+    '../skill/runtime/app-server-adapter.js',
+  ),
+  'utf8',
+);
 const CHROME = process.env.CHROME_BIN
   ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
@@ -381,6 +388,39 @@ async function installFixture(cdp, {
     };
     const state = globalThis.__relayTest;
     globalThis.__relaySearchResults = ${JSON.stringify(searchResults)};
+    const officialListener = event => {
+      if (
+        !${JSON.stringify(bridgeAvailable)} ||
+        event.data?.type !== 'codex_desktop:connect-app-server-manager' ||
+        event.data.hostId !== 'local' ||
+        event.ports?.length !== 1
+      ) return;
+      const managerPort = event.ports[0];
+      state.officialPortRequests = [];
+      state.officialPort = managerPort;
+      managerPort.onmessage = messageEvent => {
+        const request = messageEvent.data;
+        state.officialPortRequests.push(request);
+        state.requests.push({method: request.method, params: request.params});
+        let result = {};
+        if (request.method === 'project/list') {
+          result = {data: state.config.projects, nextCursor: null};
+        } else if (request.method === 'thread/read') {
+          result = {thread: state.config.thread};
+        }
+        managerPort.postMessage({
+          jsonrpc: '2.0',
+          id: request.id,
+          result,
+        });
+      };
+      managerPort.start?.();
+    };
+    window.addEventListener('message', officialListener);
+    controller.signal.addEventListener('abort', () => {
+      window.removeEventListener('message', officialListener);
+      state.officialPort?.close?.();
+    }, {once: true});
     const mainArea = () => document.querySelector(
       '[data-app-shell-focus-area="main"]'
     );
@@ -833,6 +873,7 @@ async function installFixture(cdp, {
     return true;
   })()`);
   await cdp.evaluate(RUNTIME);
+  await cdp.evaluate(ADAPTER_RUNTIME);
   await waitFor(async () => await cdp.evaluate(
     'globalThis.__codexPlusSupervisorRelay?.status?.().installed === true',
   ));
@@ -986,6 +1027,9 @@ test('delivers once through the native UI and restores the selected task', async
     originalAttachmentID: 'attachment-original-1',
   });
   const before = await fixtureState(cdp);
+  await cdp.evaluate(`globalThis.electronBridge.sendMessageFromView = async () => {
+    throw new Error('"mcp-request" is not implemented in Electron');
+  }`);
   const result = await deliver(cdp);
   assert.equal(result.status, 'delivered', JSON.stringify(result));
   assert.equal(result.receipt.kind, 'managed-page-cdp-ui');
@@ -1009,7 +1053,7 @@ test('delivers once through the native UI and restores the selected task', async
   assert.match(state.bubbles[0], /https:\/\/github\.com\/felixlark\/codex-plus\/issues\/95/u);
   assert.match(state.bubbles[0], /回复时请使用说人话技能，重新格式化。/u);
   assert.deepEqual(
-    state.requests.map(request => request.method),
+    await cdp.evaluate('(globalThis.__relayTest.officialPortRequests ?? []).map(request => request.method)'),
     ['project/list', 'thread/read'],
   );
   assert.equal(

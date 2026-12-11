@@ -355,6 +355,14 @@
     if (disposed) {
       return Promise.reject(new Error("Codex Plus Pin runtime 已卸载"));
     }
+    const adapter = globalThis.__codexPlusAppServerAdapter;
+    if (typeof adapter?.request === "function") {
+      return adapter.request(method, params, {
+        requestID:
+          `codex-plus-pin-${method.replaceAll("/", "-")}-` +
+          `${Date.now()}-${++appServerRequestSequence}`,
+      });
+    }
     const bridge = globalThis.electronBridge;
     if (typeof bridge?.sendMessageFromView !== "function") {
       return Promise.reject(new Error("Codex 页面接口不可用"));
@@ -385,48 +393,17 @@
     const now = Date.now();
     if (
       officialMetadataCache.value &&
-      now - officialMetadataCache.at < REGISTRY_CACHE_MS
+      now - officialMetadataCache.at < REGISTRY_CACHE_MS &&
+      !officialMetadataCache.error
     ) {
       return officialMetadataCache;
     }
     let result = null;
     let error = "";
-    const port = globalThis.__codexPlusAppServerPort;
-    if (port && !port.postMessage && port.managerThreadId) {
-      officialMetadataCache = {
-        at: now,
-        value: parseOfficialMetadata(port),
-        error: "",
-      };
-      return officialMetadataCache;
-    }
-    if (port && typeof port.postMessage === "function") {
-      try {
-        result = await new Promise((resolve, reject) => {
-          const channel = new MessageChannel();
-          const timer = setTimeout(() => {
-            channel.port1.close();
-            reject(new Error("official project metadata timeout"));
-          }, 8_000);
-          channel.port1.onmessage = event => {
-            clearTimeout(timer);
-            const data = event.data;
-            if (data?.error) reject(new Error(String(data.error)));
-            else resolve(data?.result ?? data ?? null);
-          };
-          port.postMessage(
-            {
-              type: "project/list",
-              requestID: `codex-plus-bootstrap-${Date.now()}`,
-            },
-            [channel.port2]
-          );
-        });
-      } catch (caught) {
-        error = caught instanceof Error ? caught.message : String(caught);
-      }
-    } else {
-      error = "official_app_server_port_unavailable";
+    try {
+      result = await appServerRequest("project/list", {});
+    } catch (caught) {
+      error = caught instanceof Error ? caught.message : String(caught);
     }
     const parsed = parseOfficialMetadata(result);
     officialMetadataCache = {
