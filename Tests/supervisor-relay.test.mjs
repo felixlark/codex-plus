@@ -388,6 +388,35 @@ async function installFixture(cdp, {
     };
     const state = globalThis.__relayTest;
     globalThis.__relaySearchResults = ${JSON.stringify(searchResults)};
+    const generated = 'ddd11111-2222-4333-8444-555555555555';
+    const manager = {
+      sendRequest(method, params) {
+        state.officialPortRequests ??= [];
+        state.officialPortRequests.push({method, params});
+        let result = {};
+        if (method === 'project/list') {
+          result = {data: state.config.projects, nextCursor: null};
+        } else if (method === 'thread/read') {
+          result = {thread: state.config.thread};
+        }
+        return Promise.resolve(result);
+      },
+      dup() { return this; },
+      [Symbol.dispose]() {},
+    };
+    globalThis.appServices = {
+      appServerManagers: {
+        subscribe(hostId, callback) {
+          if (!${JSON.stringify(bridgeAvailable)}) return {unsubscribe() {}};
+          queueMicrotask(() => callback({
+            status: 'ready',
+            directPortGeneration: generated,
+            manager,
+          }));
+          return {unsubscribe() {}};
+        },
+      },
+    };
     const officialListener = event => {
       if (
         !${JSON.stringify(bridgeAvailable)} ||

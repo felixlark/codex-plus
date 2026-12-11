@@ -1,113 +1,108 @@
 ;(() => {
-  const VERSION = 1;
-  const SCHEMA = "codex-plus.app-server-adapter/v1";
+  const VERSION = 2;
+  const SCHEMA = "codex-plus.app-server-adapter/v2";
   const HOST_ID = "local";
-  const PORT_MESSAGE = "codex_desktop:connect-app-server-manager";
   const REQUEST_TIMEOUT_MS = 8_000;
-  const CONNECT_TIMEOUT_MS = 3_000;
+  const CONNECT_TIMEOUT_MS = 8_000;
 
   const old = globalThis.__codexPlusAppServerAdapter;
   old?.dispose?.();
 
   let disposed = false;
-  let generation = 0;
   let clientPromise = null;
-  let pendingSequence = 0;
-  const pending = new Map();
-
-  function isHostMessage(event) {
-    const expectedOrigin = globalThis.location?.origin;
-    return !expectedOrigin || !event.origin || event.origin === expectedOrigin;
-  }
+  let subscription = null;
+  let manager = null;
+  let directPortGeneration = "";
 
   function requestID(method) {
-    return `codex-plus-${method.replaceAll("/", "-")}-${Date.now()}-${++pendingSequence}`;
+    return `codex-plus-${method.replaceAll("/", "-")}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   }
 
-  function dispatchHostMessage(message) {
-    if (!message || typeof message !== "object") return;
-    let data = message.data ?? message.message ?? message;
-    if (typeof data === "string") {
-      try {
-        data = JSON.parse(data);
-      } catch {
-        return;
-      }
-    }
-    const id = data?.id ?? data?.message?.id;
-    if (id == null || !pending.has(String(id))) return;
-    const entry = pending.get(String(id));
-    pending.delete(String(id));
-    clearTimeout(entry.timer);
-    const error = data.error ?? data.message?.error;
-    if (error) {
-      entry.reject(new Error(error.message || String(error)));
-      return;
-    }
-    entry.resolve(data.result ?? data.message?.result ?? null);
-  }
-
-  function createHostClient(port) {
-    let sequence = 0;
-    return {
-      request(method, params, options = {}) {
-        const id = options.requestID ?? requestID(method);
-        return new Promise((resolve, reject) => {
-          const timer = setTimeout(() => {
-            pending.delete(id);
-            reject(new Error(`Codex 官方页面接口超时：${method}`));
-          }, REQUEST_TIMEOUT_MS);
-          pending.set(id, {resolve, reject, timer});
-          port.postMessage({
-            jsonrpc: "2.0",
-            id,
-            method,
-            params,
-          });
-        });
-      },
-      close() {
-        try {
-          port.close?.();
-        } catch {}
-      },
-    };
+  function validGeneration(value) {
+    return typeof value === "string" &&
+      value.length > 0 &&
+      value !== "0" &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(value);
   }
 
   function connectClient() {
     if (disposed) return Promise.reject(new Error("runtime_disposed"));
     if (clientPromise) return clientPromise;
     clientPromise = new Promise((resolve, reject) => {
-      if (
-        typeof window?.postMessage !== "function" ||
-        typeof MessageChannel !== "function"
-      ) {
-        reject(new Error("app_server_port_unavailable"));
+      const managers = window.appServices?.appServerManagers ??
+        globalThis.appServices?.appServerManagers ??
+        globalThis.__codexPlusAppServices?.appServerManagers;
+      if (!managers || typeof managers.subscribe !== "function") {
+        reject(new Error("app_server_manager_unavailable"));
         return;
       }
-      const channel = new MessageChannel();
-      channel.port1.onmessage = event => dispatchHostMessage(event.data);
-      channel.port1.start?.();
-      const client = createHostClient(channel.port1);
-      const hostOrigin = window.location?.origin || "*";
+      let settled = false;
+      let timer = null;
+      let handle = null;
+      const finish = (error, client) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (error) reject(error);
+        else resolve(client);
+      };
       try {
-        window.postMessage(
-          {
-            type: PORT_MESSAGE,
-            hostId: HOST_ID,
+        handle = managers.subscribe(HOST_ID, event => {
+          if (settled || disposed) return;
+          if (event?.status !== "ready") {
+            if (event?.status === "disconnected" || event?.status === "unavailable") {
+              finish(new Error(`app_server_manager_${event.status}`), null);
+            }
+            return;
+          }
+          const generation = event.directPortGeneration;
+          const source = event.manager;
+          if (
+            !validGeneration(generation) ||
+            !source ||
+            typeof source.sendRequest !== "function"
+          ) {
+            finish(new Error("app_server_manager_invalid"), null);
+            return;
+          }
+          let duplicated = source;
+          try {
+            duplicated = source.dup?.() ?? source;
+          } catch (error) {
+            finish(error, null);
+            return;
+          }
+          if (!duplicated || typeof duplicated.sendRequest !== "function") {
+            finish(new Error("app_server_manager_invalid"), null);
+            return;
+          }
+          directPortGeneration = generation;
+          manager = duplicated;
+          finish(null, {
             generation,
-            requestID: requestID("connect"),
-          },
-          hostOrigin,
-          [channel.port2],
+            request(method, params, options = {}) {
+              return duplicated.sendRequest(method, params, options);
+            },
+            close() {
+              try {
+                duplicated[Symbol.dispose]?.();
+              } catch {}
+            },
+          });
+        });
+        subscription = handle;
+        timer = setTimeout(
+          () => finish(new Error("app_server_manager_timeout"), null),
+          CONNECT_TIMEOUT_MS,
         );
-        resolve(client);
       } catch (error) {
-        channel.port1.close?.();
-        reject(error instanceof Error ? error : new Error(String(error)));
+        finish(error, null);
       }
     }).catch(error => {
       clientPromise = null;
+      subscription = null;
+      manager = null;
+      directPortGeneration = "";
       throw error;
     });
     return clientPromise;
@@ -124,23 +119,27 @@
       version: VERSION,
       installed: true,
       disposed,
-      connected: Boolean(clientPromise),
-      pending: pending.size,
+      connected: Boolean(manager && validGeneration(directPortGeneration)),
+      generation: directPortGeneration,
     };
   }
 
   function dispose() {
     disposed = true;
-    generation += 1;
-    for (const entry of pending.values()) {
-      clearTimeout(entry.timer);
-      entry.reject(new Error("runtime_disposed"));
-    }
-    pending.clear();
+    try {
+      subscription?.unsubscribe?.();
+    } catch {}
+    try {
+      manager?.[Symbol.dispose]?.();
+    } catch {}
+    subscription = null;
+    manager = null;
+    directPortGeneration = "";
     clientPromise = null;
   }
 
   const api = {status, connect: connectClient, request: sendRequest, dispose};
   globalThis.__codexPlusAppServerAdapter = api;
+  window.__codexPlusAppServerAdapter = api;
   return api;
 })();

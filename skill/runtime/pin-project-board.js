@@ -84,8 +84,17 @@
   }
 
   function metadataValue(metadata, name) {
-    const value = metadata?.[name] ?? metadata?.[`codex_plus_${name}`];
-    return typeof value === "string" ? value.trim() : "";
+    const aliases = {
+      managerBindingSource: ["managerBindingSource", "codex_plus_manager_binding_source"],
+      githubProjectOwner: ["githubProjectOwner", "codex_plus_github_project_owner"],
+      heartbeatAutomationID: ["heartbeatAutomationID", "automationId", "codex_plus_heartbeat_automation_id"],
+      heartbeatRrule: ["heartbeatRrule", "rrule", "codex_plus_heartbeat_rrule"],
+    };
+    for (const key of aliases[name] ?? [name, `codex_plus_${name}`]) {
+      const value = metadata?.[key];
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+    return "";
   }
 
   function officialMetadataValue(metadata, name) {
@@ -218,12 +227,18 @@
       metadata,
       "githubProjectOwner"
     );
-    const heartbeatMetadata = metadata.heartbeat ?? {};
-    const heartbeatAutomationID = metadataValue(heartbeatMetadata, "automationId") ||
-      metadataValue(heartbeatMetadata, "id") ||
-      metadataValue(metadata, "heartbeat.automationId");
-    const heartbeatRrule = metadataValue(heartbeatMetadata, "rrule") ||
-      metadataValue(metadata, "heartbeat.rrule");
+    const heartbeatMetadata = metadata.heartbeat ?? metadata.codex_plus_heartbeat ?? {};
+    const heartbeatAutomationID = typeof heartbeatMetadata === "string"
+      ? heartbeatMetadata
+      : metadataValue(heartbeatMetadata, "automationId") ||
+        metadataValue(heartbeatMetadata, "id") ||
+        metadataValue(metadata, "heartbeat.automationId") ||
+        metadataValue(metadata, "heartbeatAutomationID");
+    const heartbeatRrule = typeof heartbeatMetadata === "string"
+      ? ""
+      : metadataValue(heartbeatMetadata, "rrule") ||
+        metadataValue(metadata, "heartbeat.rrule") ||
+        metadataValue(metadata, "heartbeatRrule");
     const projectIssueRaw = metadataValue(
       metadata,
       "projectIssue"
