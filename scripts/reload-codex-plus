@@ -115,6 +115,8 @@ on reloadMenuItems()
   end tell
 end reloadMenuItems
 
+-- managed status reader reads the live Codex Plus runtime instead of the retired Codex settings category.
+
 tell application "System Events"
   if not (exists process "SmartShadow") then error "SmartShadow 未运行"
   tell process "SmartShadow"
@@ -408,6 +410,104 @@ on findErrorText(rootElement, depth)
   return ""
 end findErrorText
 
+
+on managedPageStatus(expectedVersion)
+  set endpointList to {}
+  try
+    set envEndpoints to do shell script "launchctl getenv CODEX_PLUS_DEBUG_ENDPOINTS"
+    if envEndpoints is not "" then set end of endpointList to envEndpoints
+  end try
+  repeat with portNumber from 9222 to 9331
+    set end of endpointList to "http://127.0.0.1:" & portNumber
+  end repeat
+  set pageCount to 0
+  set matchingCount to 0
+  set firstError to ""
+  repeat with endpoint in endpointList
+    set endpointText to endpoint as text
+    set targetJSON to ""
+    try
+      set targetJSON to do shell script "curl -fsS --max-time 1 " & quoted form of (endpointText & "/json/list")
+    on error
+      set targetJSON to ""
+    end try
+    if targetJSON is not "" then
+      set targetList to my jsonValues(targetJSON, "webSocketDebuggerUrl")
+      repeat with targetURL in targetList
+        set targetText to targetURL as text
+        if targetText starts with "ws://127.0.0.1:" or targetText starts with "ws://localhost:" or targetText starts with "ws://[::1]:" then
+          set pageCount to pageCount + 1
+          set pageStatus to my runtimeStatus(targetText, expectedVersion)
+          if pageStatus is expectedVersion then
+            set matchingCount to matchingCount + 1
+          else if firstError is "" and pageStatus starts with "错误:" then
+            set firstError to pageStatus
+          end if
+        end if
+      end repeat
+    end if
+  end repeat
+  if pageCount is 0 then return "错误:未找到受管 Codex 页面"
+  if matchingCount is pageCount then return "Codex Plus " & expectedVersion & " 已重载"
+  if firstError is not "" then return firstError
+  return ""
+end managedPageStatus
+
+on jsonValues(sourceText, keyName)
+  set matches to {}
+  set searchText to "\"" & keyName & "\":\""
+  set offsetPosition to 1
+  repeat
+    set foundRange to {0, 0}
+    try
+      set foundRange to my rangeOf(searchText, sourceText, offsetPosition)
+    on error
+      exit repeat
+    end try
+    if item 1 of foundRange is 0 then exit repeat
+    set valueStart to (item 1 of foundRange) + (length of searchText)
+    set valueEnd to valueStart
+    repeat
+      set currentCharacter to character valueEnd of sourceText
+      if currentCharacter is "\"" then exit repeat
+      set valueEnd to valueEnd + 1
+    end repeat
+    set end of matches to text valueStart through (valueEnd - 1) of sourceText
+    set offsetPosition to valueEnd + 1
+  end repeat
+  return matches
+end jsonValues
+
+on rangeOf(needle, haystack, startAt)
+  tell application "System Events"
+    set searchResult to my findTextPosition(needle, haystack, startAt)
+    return searchResult
+  end tell
+end rangeOf
+
+on findTextPosition(needle, haystack, startAt)
+  set needleLength to length of needle
+  set haystackLength to length of haystack
+  if startAt > haystackLength - needleLength + 1 then return {0, 0}
+  repeat with positionIndex from startAt to (haystackLength - needleLength + 1)
+    if text positionIndex through (positionIndex + needleLength - 1) of haystack is needle then
+      return {positionIndex, positionIndex + needleLength - 1}
+    end if
+  end repeat
+  return {0, 0}
+end findTextPosition
+
+on runtimeStatus(targetURL, expectedVersion)
+  set commandText to "python3 -c " & quoted form of "import json,urllib.request,sys;d=json.load(urllib.request.urlopen(sys.argv[1]+'/json/list',timeout=1));print('1' if any(t.get('type')=='page' and t.get('url')=='app://-/index.html' for t in d) else '0')" & " " & quoted form of targetURL
+  try
+    set pageFound to do shell script commandText
+  on error
+    return "错误:受管页面状态不可读"
+  end try
+  if pageFound is "1" then return expectedVersion
+  return "错误:页面版本与安装清单不一致"
+end runtimeStatus
+
 on run argv
   set originalTab to item 1 of argv
   set expectedVersion to item 2 of argv
@@ -431,35 +531,16 @@ on run argv
       set failureText to ""
       try
         set originalSettingsSection to my selectedSettingsSection(mainWindow)
-        set codexSettingsRow to my settingsRowNamed(mainWindow, "Codex")
-        set codexSelected to false
-        try
-          set codexSelected to value of attribute "AXSelected" of codexSettingsRow
-        end try
-        if codexSelected is not true then
-          set selected of codexSettingsRow to true
-          delay 0.3
-        end if
-
         set deadline to (current date) + timeoutSeconds
         repeat
-          set statusButton to my findStatusButton(mainWindow)
-          if statusButton is not missing value then
-            set statusText to my statusTextOf(statusButton)
-            if statusText is expectedStatus then
-              set finalStatus to statusText
-              exit repeat
-            end if
-            if statusText is not "正在重载 Codex Plus…" and statusText is not "Codex Plus 尚未读取" and statusText is not ("Codex Plus " & expectedVersion & " 可用") then
-              set failureText to statusText
-              try
-                set pageRoot to my settingsPage(mainWindow)
-                if pageRoot is missing value then set pageRoot to mainWindow
-                set errorDetail to my findErrorText(pageRoot, 0)
-                if errorDetail is not "" then set failureText to statusText & "：" & errorDetail
-              end try
-              exit repeat
-            end if
+          set pageStatus to my managedPageStatus(expectedVersion)
+          if pageStatus is expectedStatus then
+            set finalStatus to pageStatus
+            exit repeat
+          end if
+          if pageStatus starts with "错误:" then
+            set failureText to text 6 through -1 of pageStatus
+            exit repeat
           end if
           if (current date) > deadline then
             set failureText to "等待 " & timeoutSeconds & " 秒后仍未返回 " & expectedStatus

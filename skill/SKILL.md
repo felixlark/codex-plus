@@ -75,7 +75,7 @@ Codex 的空白新任务落地页本身不接受 `Command+T`；因此自动分�
 
 Unpin 是 heartbeat-only 任务：只允许把已登记唯一 heartbeat 从 ACTIVE 改为 PAUSED；已 PAUSED 时幂等 no-op。Unpin 任务不携带 Project、Issue、看板、登记回写、执行或列更新字段，并明确 `preserve.projectWrites=NONE`，不改五列、fields、views、workflow、cards、原 Issue 或评论。
 
-Pin/Unpin 幂等键按生命周期代次生成。当前转移保存在 `codex-plus.pin-board.v2.state.<projectGroupID>`，含 `generation`、`transitionID`、`factRevision`、`key`、完整 `message`/`task` 和最近 20 条 `history`；键为 `cp-pin-v2:<sha256(projectGroupID, supervisorThreadID, action, generation, factRevision)>`。同一状态和事实在刷新、重载、重复观察与失败重试时复用原 key、原正文和原 `observedAt`；action 或事实版本变化才递增 generation。`pin → unpin → pin → unpin` 得到四个互不冲突的 key。旧 `codex-plus.pin-board.v1.dispatch.*` 只读保留，送达记录可安全采纳，`queue`／`turn` 和未知回执保持 unknown，不洗成成功。
+Pin/Unpin 幂等键按生命周期代次生成。当前转移保存在 `codex-plus.pin-board.v2.state.<projectGroupID>`，含 `generation`、`transitionID`、`factRevision`、`key`、完整 `message`/`task` 和最近 20 条 `history`；键为 `cp-pin-v2:<sha256(projectGroupID, supervisorThreadID, action, generation, factRevision)>`。同一状态和事实在刷新、重载、重复观察与失败重试时复用原 key、原正文和原 `observedAt`；action 或事实版本变化才递增 generation。`pin → unpin → pin → unpin` 得到四个互不冲突的 key。非空 v2 state 先按原 generation、phase、receipt、task、message 和 history 完整迁移到 v3，再继续当前 Pin/Unpin；旧 `codex-plus.pin-board.v1.dispatch.*` 只读保留，送达记录可安全采纳，`queue`／`turn` 和未知回执保持 unknown，不洗成成功。
 
 投递统一调用 `globalThis.__codexPlusSupervisorRelay.deliver(payload)`；正式路径不调用 `thread/queue/add`、`thread/resume` 或 `turn/start`。Pin 传 `targetProjectGroupID`，让 relay 再核对准确项目组、主管、仓库和 cwd。只有 marker 与现场恢复都读回才写 `sent`；发送或读回不确定保留 `unknown`，重试复用同一正文。`globalThis.__codexPlusPinProjectBoard.status()` 可读回观察、coverage、generation 和 receipt。
 

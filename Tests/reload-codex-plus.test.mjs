@@ -98,8 +98,9 @@ test('reload-codex-plus uses the stable menu entry and settings status', () => {
   assert.match(source, /selectedSettingsSection/u);
   assert.match(source, /originalSettingsSection/u);
   assert.match(source, /restoreOriginalView/u);
-  assert.match(source, /set selected of codexSettingsRow to true/u);
-  assert.match(source, /set selected of originalSettingsRow to true/u);
+  assert.match(source, /managedPageStatus/u);
+  assert.match(source, /managed status reader/u);
+  assert.doesNotMatch(source, /未找到 SmartShadow 设置分类：Codex/u);
   assert.match(source, /发现多个“重载 Codex Plus”菜单项，拒绝猜测/u);
   assert.match(source, /发现多个 Codex Plus 状态按钮，拒绝猜测/u);
   assert.doesNotMatch(source, /collectReloadButtons/u);
