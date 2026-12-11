@@ -146,7 +146,18 @@ class CDP {
 
 async function launchPage(t) {
   assert.equal(existsSync(CHROME), true, `Chrome missing: ${CHROME}`);
-  const server = http.createServer((_, response) => {
+  const runtimeModule = `export const __webpack_require__ = id => {
+    if (id !== 'GaA7') return undefined;
+    return globalThis.__relayModuleFactory
+      ? {appServices: globalThis.__relayModuleFactory()}
+      : undefined;
+  };`;
+  const server = http.createServer((request, response) => {
+    if (request.url === '/runtime.mjs') {
+      response.writeHead(200, {'content-type': 'text/javascript; charset=utf-8'});
+      response.end(runtimeModule);
+      return;
+    }
     response.writeHead(200, {'content-type': 'text/html; charset=utf-8'});
     response.end('<!doctype html><html><head></head><body></body></html>');
   });
@@ -208,6 +219,7 @@ async function launchPage(t) {
       Boolean(document.body)`,
   ));
   cdp.pageURL = pageURL;
+  cdp.runtimeModuleURL = new URL('/runtime.mjs', pageURL).href;
   return cdp;
 }
 
@@ -406,24 +418,20 @@ async function installFixture(cdp, {
     };
     const script = document.createElement('script');
     script.type = 'module';
-    script.src = 'app://-/index.html';
-    script.__codexPlusWebpackRequire = id => id === 'GaA7'
-      ? {
-          appServices: {
-            appServerManagers: {
-              subscribe(hostId, callback) {
-                if (!${JSON.stringify(bridgeAvailable)}) return {unsubscribe() {}};
-                queueMicrotask(() => callback({
-                  status: 'ready',
-                  directPortGeneration: generated,
-                  manager,
-                }));
-                return {unsubscribe() {}};
-              },
-            },
-          },
-        }
-      : undefined;
+    script.src = ${JSON.stringify(cdp.runtimeModuleURL)};
+    globalThis.__relayModuleFactory = () => ({
+      appServerManagers: {
+        subscribe(hostId, callback) {
+          if (!${JSON.stringify(bridgeAvailable)}) return {unsubscribe() {}};
+          queueMicrotask(() => callback({
+            status: 'ready',
+            directPortGeneration: generated,
+            manager,
+          }));
+          return {unsubscribe() {}};
+        },
+      },
+    });
     document.head.append(script);
     const officialListener = event => {
       if (

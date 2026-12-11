@@ -30,7 +30,7 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 - `runtime/managed-codex-window.js`：Smart Shadow 设置、收尾检查开关、消息日期时间、`Command+T` 分屏和主管/专员排序。
 - `runtime/codex-plus.js`：设置入口复用、项目新任务自动分屏和贪吃蛇。
 - `runtime/project-order.js`：Projects 区项目组按待决、进行中、仅有未读、其余排序，同级按最近更新时间；同时覆盖旧侧栏和新版 Projects 表格。
-- `runtime/app-server-adapter.js`：从宿主当前 module runtime 的 `GaA7.appServices.appServerManagers` 取得现有 app-server manager，并用 `ready` 事件里的真实 generation 与 `manager.sendRequest` 供 `project/list`、`thread/read` 和 relay 身份核验共享；不预置 `appServices` 全局，不启动第二 app-server，`mcp-request` 不再承担正式 Pin/Unpin 路径。
+- `runtime/app-server-adapter.js`：对当前受管页面真实的 `script[type=module][src]` 做受控 `await import()`，只接受模块导出的函数型 `__webpack_require__`，再以 `GaA7.appServices.appServerManagers` 和 `ready` 事件里的真实 generation、`manager.sendRequest` 供 `project/list`、`thread/read` 与 relay 身份核验共享；不依赖 DOM 自定义属性或预置全局，不执行脚本文本，不启动第二 app-server，`mcp-request` 不再承担正式 Pin/Unpin 路径。
 - `runtime/supervisor-relay.js`：提供 `globalThis.__codexPlusSupervisorRelay.deliver(payload)`，在现有受管页面内完成精确身份核对、原生侧栏导航、composer 注入、原生发送、marker 读回和现场恢复。
 - `runtime/pin-project-board.js`：观察项目组主管进入或离开 Pinned 区，按项目组 metadata 的精确主管 thread ID 生成结构化任务，并调用上述统一投递入口；不持有 GitHub token，不直接改 automation 文件。
 - `runtime/codex-plus.bundle.js`：由脚本生成，是 Smart Shadow 实际读取的 runtime。

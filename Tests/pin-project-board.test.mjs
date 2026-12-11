@@ -166,7 +166,19 @@ class CDP {
 
 async function launchRuntime(t) {
   assert.equal(existsSync(CHROME), true, `Chrome missing: ${CHROME}`);
-  const server = http.createServer((_, response) => {
+  const runtimeModule = `export const __webpack_require__ = id => {
+    globalThis.__pinTestModuleId = id;
+    if (id !== 'GaA7') return undefined;
+    return globalThis.__pinTestModuleFactory
+      ? {appServices: globalThis.__pinTestModuleFactory()}
+      : undefined;
+  };`;
+  const server = http.createServer((request, response) => {
+    if (request.url === '/runtime.mjs') {
+      response.writeHead(200, {'content-type': 'text/javascript; charset=utf-8'});
+      response.end(runtimeModule);
+      return;
+    }
     response.writeHead(200, {'content-type': 'text/html; charset=utf-8'});
     response.end('<!doctype html><html><head></head><body></body></html>');
   });
@@ -229,6 +241,7 @@ async function launchRuntime(t) {
   ));
   cdp.pageURL = url;
   cdp.debugPort = port;
+  cdp.runtimeModuleURL = new URL('/runtime.mjs', url).href;
   return cdp;
 }
 
@@ -340,19 +353,16 @@ async function installFixture(cdp, {
       },
     };
     globalThis.__pinTestModuleId = null;
+    globalThis.__pinTestModuleFactory = null;
     if (${JSON.stringify(exposeAppServices)}) {
       globalThis.appServices = {appServerManagers};
     }
     if (${JSON.stringify(moduleRuntime)}) {
-      const moduleId = 'GaA7';
       const script = document.createElement('script');
       script.type = 'module';
-      script.src = 'app://-/index.html';
-      script.__codexPlusWebpackRequire = id => {
-        globalThis.__pinTestModuleId = id;
-        return id === moduleId ? {appServices: {appServerManagers}} : undefined;
-      };
+      script.src = ${JSON.stringify(cdp.runtimeModuleURL)};
       document.head.append(script);
+      globalThis.__pinTestModuleFactory = () => ({appServerManagers});
     }
     globalThis.__codexPlusSupervisorRelay = {
       async deliver(payload) {
@@ -1862,11 +1872,8 @@ test('mcp-request failure resolves app services from module runtime and delivers
     };
     const script = document.createElement('script');
     script.type = 'module';
-    script.src = 'app://-/index.html';
-    script.__codexPlusWebpackRequire = id => {
-      globalThis.__pinTestModuleId = id;
-      return id === 'GaA7' ? {appServices: {appServerManagers}} : undefined;
-    };
+    script.src = ${JSON.stringify(cdp.runtimeModuleURL)};
+    globalThis.__pinTestModuleFactory = () => ({appServerManagers});
     document.head.append(script);
     globalThis.__codexPlusOfficialThread = {
       id: ${JSON.stringify(THREAD_ID)},
@@ -1962,11 +1969,8 @@ test('registry source alone binds the supervisor and module runtime is required'
     };
     const script = document.createElement('script');
     script.type = 'module';
-    script.src = 'app://-/index.html';
-    script.__codexPlusWebpackRequire = id => {
-      globalThis.__pinTestModuleId = id;
-      return id === 'GaA7' ? {appServices: {appServerManagers}} : undefined;
-    };
+    script.src = ${JSON.stringify(cdp.runtimeModuleURL)};
+    globalThis.__pinTestModuleFactory = () => ({appServerManagers});
     document.head.append(script);
     globalThis.__codexPlusOfficialThread = {
       id: ${JSON.stringify(THREAD_ID)},

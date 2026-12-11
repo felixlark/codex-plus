@@ -1775,7 +1775,7 @@
 })()
 ;
 (() => {
-  const VERSION = "1.7.7";
+  const VERSION = "1.7.8";
   const old = globalThis.__codexPlusSkill;
   old?.dispose?.();
   try {
@@ -5936,7 +5936,7 @@
 ;
 ;(() => {
   const VERSION = 2;
-  const SCHEMA = "codex-plus.app-server-adapter/v3";
+  const SCHEMA = "codex-plus.app-server-adapter/v4";
   const HOST_ID = "local";
   const REQUEST_TIMEOUT_MS = 8_000;
   const CONNECT_TIMEOUT_MS = 8_000;
@@ -5973,22 +5973,31 @@
     return null;
   }
 
-  function managerRuntime() {
+  function managersFromNamespace(namespace) {
+    const webpackRequire = namespace?.__webpack_require__;
+    if (typeof webpackRequire !== "function") return null;
+    try {
+      const loaded = webpackRequire("GaA7");
+      const appServices = loaded?.appServices ??
+        loaded?.default?.appServices ??
+        loaded?.exports?.appServices;
+      return appServices?.appServerManagers ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function managerRuntime() {
     const direct = directAppServices();
     if (direct) return direct;
     const scripts = [...document.querySelectorAll("script[type=module][src]")];
     for (const script of scripts.reverse()) {
-      const webpackRequire = script?.__codexPlusWebpackRequire ??
-        globalThis.__codexPlusWebpackRequire;
-      if (typeof webpackRequire !== "function") continue;
+      const source = script.src;
+      if (!source) continue;
       try {
-        const module = webpackRequire("GaA7");
-        const appServices = module?.appServices ??
-          module?.default?.appServices ??
-          module?.exports?.appServices;
-        if (appServices?.appServerManagers) {
-          return appServices.appServerManagers;
-        }
+        const namespace = await import(/* webpackIgnore: true */ source);
+        const managers = managersFromNamespace(namespace);
+        if (managers) return managers;
       } catch {}
     }
     return null;
@@ -5997,12 +6006,12 @@
   function connectClient() {
     if (disposed) return Promise.reject(new Error("runtime_disposed"));
     if (clientPromise) return clientPromise;
-    clientPromise = new Promise((resolve, reject) => {
-      const managers = managerRuntime();
+    clientPromise = (async () => {
+      const managers = await managerRuntime();
       if (!managers || typeof managers.subscribe !== "function") {
-        reject(new Error("app_server_manager_unavailable"));
-        return;
+        throw new Error("app_server_manager_unavailable");
       }
+      return await new Promise((resolve, reject) => {
       let settled = false;
       let timer = null;
       let handle = null;
@@ -6065,7 +6074,8 @@
       } catch (error) {
         finish(error, null);
       }
-    }).catch(error => {
+      });
+    })().catch(error => {
       clientPromise = null;
       subscription = null;
       manager = null;
