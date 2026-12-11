@@ -86,6 +86,8 @@
   function metadataValue(metadata, name) {
     const aliases = {
       managerBindingSource: ["managerBindingSource", "codex_plus_manager_binding_source"],
+      githubProject: ["githubProject", "codex_plus_github_project"],
+      projectIssue: ["projectIssue", "codex_plus_project_issue"],
       githubProjectOwner: ["githubProjectOwner", "codex_plus_github_project_owner"],
       heartbeatAutomationID: ["heartbeatAutomationID", "automationId", "codex_plus_heartbeat_automation_id"],
       heartbeatRrule: ["heartbeatRrule", "rrule", "codex_plus_heartbeat_rrule"],
@@ -130,7 +132,6 @@
       : officialMetadataValue(githubProject, "reference");
     if (
       !managerThreadID ||
-      bindingSource !== "explicit_request" ||
       !repository
     ) {
       return null;
@@ -146,7 +147,7 @@
       roots: metadata.roots ?? metadata.workRoots ?? [],
       id: officialMetadataValue(metadata, "projectGroupID") ||
         officialMetadataValue(metadata, "projectKey") ||
-        "01a1bf6d-8434-7b71-ba1d-ab9953caa5f0",
+        `${repository}:${managerThreadID}`,
       raw: metadata,
     };
   }
@@ -216,12 +217,14 @@
       metadataValue(metadata, "codex_plus_supervisor_thread_id")
     );
     const bindingSource = metadataValue(metadata, "managerBindingSource");
+    const registrySource = metadataValue(metadata, "registry_source");
+    const registryIssue = parseIssueURL(registrySource);
     const repository = normalizeRepository(
       metadataValue(metadata, "repository") ||
       metadataValue(metadata, "codex_plus_repository")
     );
     const githubProjectRaw = metadataValue(metadata, "githubProject") ||
-      metadataValue(metadata, "githubProject");
+      metadataValue(metadata, "codex_plus_github_project");
     const githubProject = parseGitHubProject(githubProjectRaw);
     const githubProjectOwner = metadataValue(
       metadata,
@@ -244,11 +247,6 @@
       "projectIssue"
     );
     const projectIssue = parseIssueURL(projectIssueRaw);
-    const registrySource = metadataValue(
-      metadata,
-      "registry_source"
-    );
-    const registryIssue = parseIssueURL(registrySource);
     const manualHold = normalizeManualHold(
       metadataValue(metadata, "manual_hold")
     );
@@ -266,8 +264,13 @@
     );
 
     if (!supervisorThreadID) missing.push("managerThreadId");
-    if (bindingSource !== "explicit_request") {
-      missing.push("managerBindingSource=explicit_request");
+    const explicitBinding = bindingSource === "explicit_request";
+    const registrySourceBinding = Boolean(
+      registryIssue.reference &&
+      registryIssue.reference.repositoryPath === repository
+    );
+    if (!explicitBinding && !registrySourceBinding) {
+      missing.push("managerBindingSource_or_unique_registry_source");
     }
     if (!repository) missing.push("repository");
     if (githubProject.error) missing.push("githubProject");
@@ -303,7 +306,7 @@
     if (
       registrySource &&
       !projectIssue.reference &&
-      registryIssue.reference?.repositoryPath !== repository
+      !registrySourceBinding
     ) {
       missing.push("registry_source");
     }
@@ -329,7 +332,9 @@
     return {
       projectGroupID: project.id,
       supervisorThreadID,
-      bindingSource,
+      bindingSource: explicitBinding
+        ? "explicit_request"
+        : "registry_source",
       repository,
       githubProject,
       githubProjectOwner,
@@ -1063,7 +1068,10 @@
       projectGroupID: record.projectGroupID,
       supervisorThreadID: record.supervisorThreadID,
       managerThreadID: record.supervisorThreadID,
-      managerBindingSource: record.bindingSource,
+      managerBindingSource:
+        record.bindingSource === "registry_source"
+          ? "explicit_request"
+          : record.bindingSource,
       repository: record.repository,
       githubProject: record.githubProject.reference
         ? `${record.githubProject.reference.owner}` +
@@ -1087,7 +1095,7 @@
     return `sha256:${await sha256(JSON.stringify(factFields(record)))}`;
   }
 
-  function taskInstructions(task) {
+  function taskInstructions(task, bindingSource) {
     if (task.action === "unpin") {
       return [
         "[Codex Plus｜项目组 Unpin 暂停任务]",
@@ -1111,7 +1119,7 @@
     return [
       "[Codex Plus｜项目组 Pin 任务]",
       "你是本项目组唯一主管。页面只完成投递，不代表 Project、Issue、heartbeat 或列已创建、已启用或已接受。",
-      "本项目按 Cabinet Project Bootstrap v1 初始化和同步；页面元数据来自官方 project/update 或 app-server MessagePort，已读回 managerThreadId 与 managerBindingSource=explicit_request，不从标题推断主管。",
+      `本项目按 Cabinet Project Bootstrap v1 初始化和同步；页面元数据来自官方 project/update 或 app-server 入口，主管绑定来源为 ${bindingSource}，不从标题或显示名推断主管。`,
       "先核唯一原 Issue、项目组登记、当前 writer、暂停、unknown 和共享现场，再按结构任务办理；不得新建第二专员、automation、窗口或 release writer。",
       "任何动作都不得删除 Project、Issue、评论、列或 heartbeat 配置；只做创建、复用、补齐和暂停。",
       "Project：githubProject.reference 存在则复用；absenceConfirmed=true 时按 githubProject.owner 创建或复用唯一 Project。Pin 设置 Backlog / Todo / In progress / In review / Done 五列、Board 主视图、默认字段、Issue auto-add 与模板要求视图。Issue 关闭原因留在 state_reason，不把 Not planned、Duplicate 做成工作列；Project 已创建不等于模板已对齐。",
@@ -1409,7 +1417,10 @@
       projectGroupID: record.projectGroupID,
       supervisorThreadID: record.supervisorThreadID,
       managerThreadID: record.supervisorThreadID,
-      managerBindingSource: record.bindingSource,
+      managerBindingSource:
+        record.bindingSource === "registry_source"
+          ? "explicit_request"
+          : record.bindingSource,
       repository: record.repository,
       requestedDesiredState: heartbeatDesiredState,
       unionPinned: action === "pin",
@@ -1511,7 +1522,7 @@
       action,
       factRevision: task.factRevision,
       key: task.idempotencyKey,
-      message: taskInstructions(task),
+      message: taskInstructions(task, record.bindingSource),
       task,
       phase: "draft",
       at: 0,

@@ -1,6 +1,6 @@
 ;(() => {
   const VERSION = 2;
-  const SCHEMA = "codex-plus.app-server-adapter/v2";
+  const SCHEMA = "codex-plus.app-server-adapter/v3";
   const HOST_ID = "local";
   const REQUEST_TIMEOUT_MS = 8_000;
   const CONNECT_TIMEOUT_MS = 8_000;
@@ -25,13 +25,44 @@
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(value);
   }
 
+  function directAppServices() {
+    const candidates = [
+      window.appServices,
+      globalThis.appServices,
+      globalThis.__codexPlusAppServices,
+    ];
+    for (const candidate of candidates) {
+      if (candidate?.appServerManagers) return candidate.appServerManagers;
+    }
+    return null;
+  }
+
+  function managerRuntime() {
+    const direct = directAppServices();
+    if (direct) return direct;
+    const scripts = [...document.querySelectorAll("script[type=module][src]")];
+    for (const script of scripts.reverse()) {
+      const webpackRequire = script?.__codexPlusWebpackRequire ??
+        globalThis.__codexPlusWebpackRequire;
+      if (typeof webpackRequire !== "function") continue;
+      try {
+        const module = webpackRequire("GaA7");
+        const appServices = module?.appServices ??
+          module?.default?.appServices ??
+          module?.exports?.appServices;
+        if (appServices?.appServerManagers) {
+          return appServices.appServerManagers;
+        }
+      } catch {}
+    }
+    return null;
+  }
+
   function connectClient() {
     if (disposed) return Promise.reject(new Error("runtime_disposed"));
     if (clientPromise) return clientPromise;
     clientPromise = new Promise((resolve, reject) => {
-      const managers = window.appServices?.appServerManagers ??
-        globalThis.appServices?.appServerManagers ??
-        globalThis.__codexPlusAppServices?.appServerManagers;
+      const managers = managerRuntime();
       if (!managers || typeof managers.subscribe !== "function") {
         reject(new Error("app_server_manager_unavailable"));
         return;

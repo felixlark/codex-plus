@@ -256,6 +256,8 @@ async function installFixture(cdp, {
   collapsed = false,
   projectData = project(),
   projects = null,
+  exposeAppServices = true,
+  moduleRuntime = null,
   threadData = thread(),
   failProjectList = false,
   failTurnStart = false,
@@ -274,6 +276,11 @@ async function installFixture(cdp, {
 } = {}) {
   await cdp.evaluate(`(() => {
     globalThis.__pinTestCleanupOfficial?.();
+    globalThis.__codexPlusAppServerAdapter?.dispose?.();
+    delete globalThis.__codexPlusAppServerAdapter;
+    delete window.__codexPlusAppServerAdapter;
+    delete globalThis.appServices;
+    delete globalThis.__codexPlusAppServices;
     const controller = new AbortController();
     globalThis.__pinTestCleanupOfficial = () => controller.abort();
     if (${JSON.stringify(resetStorage)}) localStorage.clear();
@@ -322,18 +329,31 @@ async function installFixture(cdp, {
       dup() { return this; },
       [Symbol.dispose]() {},
     };
-    globalThis.appServices = {
-      appServerManagers: {
-        subscribe(hostId, callback) {
-          queueMicrotask(() => callback({
-            status: 'ready',
-            directPortGeneration: generated,
-            manager,
-          }));
-          return {unsubscribe() {}};
-        },
+    const appServerManagers = {
+      subscribe(hostId, callback) {
+        queueMicrotask(() => callback({
+          status: 'ready',
+          directPortGeneration: generated,
+          manager,
+        }));
+        return {unsubscribe() {}};
       },
     };
+    globalThis.__pinTestModuleId = null;
+    if (${JSON.stringify(exposeAppServices)}) {
+      globalThis.appServices = {appServerManagers};
+    }
+    if (${JSON.stringify(moduleRuntime)}) {
+      const moduleId = 'GaA7';
+      const script = document.createElement('script');
+      script.type = 'module';
+      script.src = 'app://-/index.html';
+      script.__codexPlusWebpackRequire = id => {
+        globalThis.__pinTestModuleId = id;
+        return id === moduleId ? {appServices: {appServerManagers}} : undefined;
+      };
+      document.head.append(script);
+    }
     globalThis.__codexPlusSupervisorRelay = {
       async deliver(payload) {
         const state = globalThis.__pinTest;
@@ -478,8 +498,8 @@ async function installFixture(cdp, {
       }
     })()`);
   }
-  await cdp.evaluate(RUNTIME);
   await cdp.evaluate(ADAPTER_RUNTIME);
+  await cdp.evaluate(RUNTIME);
   await waitFor(async () => {
     const status = await cdp.evaluate(
       'globalThis.__codexPlusPinProjectBoard?.status?.()',
@@ -526,10 +546,9 @@ function taskRequests(list) {
 test('Pin sends one structured task and duplicate refresh does not resend', async t => {
   const cdp = await launchRuntime(t);
   await installFixture(cdp);
-  await waitFor(async () => {
-    const status = await state(cdp);
-    return status.projects?.[0]?.dispatch?.phase === 'sent';
-  });
+  await waitFor(async () =>
+    (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
+  );
 
   let list = await requests(cdp);
   let starts = dispatchRequests(list);
@@ -1788,10 +1807,10 @@ test('Pin carries Project Bootstrap v1 manager and layered outcome fields', asyn
   );
 });
 
-test('mcp-request failure uses the official app-server manager RPC', async t => {
+test('mcp-request failure resolves app services from module runtime and delivers from real registry source', async t => {
   const cdp = await launchRuntime(t);
-  await cdp.evaluate(RUNTIME);
   await cdp.evaluate(ADAPTER_RUNTIME);
+  await cdp.evaluate(RUNTIME);
   await cdp.evaluate(`(() => {
     document.body.innerHTML = ${JSON.stringify(pinnedDOM(true, false))};
     sessionStorage.setItem('codex-plus.pin-board.window-id.v1', 'current-window');
@@ -1812,7 +1831,6 @@ test('mcp-request failure uses the official app-server manager RPC', async t => 
               codex_plus_supervisor_thread_id: ${JSON.stringify(THREAD_ID)},
               codex_plus_repository: ${JSON.stringify(REPOSITORY)},
               codex_plus_github_project: 'smart-shadow#15',
-              codex_plus_manager_binding_source: 'explicit_request',
               codex_plus_github_project_owner: 'smart-shadow',
               codex_plus_project_issue: 'https://github.com/felixlark/codex-plus/issues/91',
               codex_plus_heartbeat_automation_id: 'codex-plus',
@@ -1827,19 +1845,29 @@ test('mcp-request failure uses the official app-server manager RPC', async t => 
       dup() { return this; },
       [Symbol.dispose]() {},
     };
-    globalThis.appServices = {
-      appServerManagers: {
-        subscribe(hostId, callback) {
-          globalThis.__pinTest.officialMessages.push({type: 'subscribe', hostId});
-          queueMicrotask(() => callback({
-            status: 'ready',
-            directPortGeneration: generated,
-            manager,
-          }));
-          return {unsubscribe() {}};
-        },
+    const appServerManagers = {
+      subscribe(hostId, callback) {
+        globalThis.__pinTest.officialMessages.push({type: 'subscribe', hostId});
+        queueMicrotask(() => callback({
+          status: 'ready',
+          directPortGeneration: generated,
+          manager,
+        }));
+        return {unsubscribe() {}};
       },
     };
+    globalThis.__pinTestGlobals = {
+      direct: globalThis.appServices ?? null,
+      injected: globalThis.__codexPlusAppServices ?? null,
+    };
+    const script = document.createElement('script');
+    script.type = 'module';
+    script.src = 'app://-/index.html';
+    script.__codexPlusWebpackRequire = id => {
+      globalThis.__pinTestModuleId = id;
+      return id === 'GaA7' ? {appServices: {appServerManagers}} : undefined;
+    };
+    document.head.append(script);
     globalThis.__codexPlusOfficialThread = {
       id: ${JSON.stringify(THREAD_ID)},
       cwd: ${JSON.stringify(ROOT)},
@@ -1850,7 +1878,7 @@ test('mcp-request failure uses the official app-server manager RPC', async t => 
     };
     globalThis.__codexPlusSupervisorRelay = {
       async deliver(payload) {
-        globalThis.__pinTest.requests.push({method: 'relay/deliver', params: payload});
+        globalThis.__pinTest.requests.push({method: 'relay/deliver', params: payload, input: [{type: 'text', text: payload.message}]});
         return {status: 'delivered', error: '', receipt: {
           kind: 'managed-page-cdp-ui',
           messageReadback: true,
@@ -1865,12 +1893,128 @@ test('mcp-request failure uses the official app-server manager RPC', async t => 
   const evidence = await cdp.evaluate(`(() => ({
     messages: globalThis.__pinTest.officialMessages,
     deliveries: globalThis.__pinTest.requests.map(item => item.method),
+    payload: globalThis.__pinTest.requests[0]?.params ?? null,
+    globals: globalThis.__pinTestGlobals ?? {appServices: null, injected: null},
+    directGlobal: globalThis.appServices ?? null,
+    injectedGlobal: globalThis.__codexPlusAppServices ?? null,
+    moduleId: globalThis.__pinTestModuleId ?? null,
     adapter: globalThis.__codexPlusAppServerAdapter.status(),
   }))()`);
   assert.deepEqual(evidence.messages[0], {type: 'subscribe', hostId: 'local'});
   assert.equal(evidence.messages[1]?.method, 'project/list');
   assert.equal(evidence.adapter.generation, '11111111-2222-4333-8444-555555555555');
   assert.ok(evidence.deliveries.includes('relay/deliver'));
+  assert.equal(evidence.directGlobal, null);
+  assert.equal(evidence.injectedGlobal, null);
+  assert.equal(evidence.moduleId, 'GaA7');
+  const typedTask = JSON.parse(
+    /```json\n([\s\S]*?)\n```/u.exec(evidence.payload.message)[1],
+  );
+  assert.equal(typedTask.managerBindingSource, 'explicit_request');
+  assert.ok((await state(cdp)).projects[0].dispatch.phase !== 'unknown');
+});
+
+test('registry source alone binds the supervisor and module runtime is required', async t => {
+  const cdp = await launchRuntime(t);
+  await cdp.evaluate(ADAPTER_RUNTIME);
+  await cdp.evaluate(RUNTIME);
+  await cdp.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(pinnedDOM(true, false))};
+    sessionStorage.setItem('codex-plus.pin-board.window-id.v1', 'current-window');
+    globalThis.__pinTest = {requests: [], officialMessages: []};
+    globalThis.electronBridge = {sendMessageFromView: async () => {
+      throw new Error('"mcp-request" is not implemented in Electron');
+    }};
+    const manager = {
+      sendRequest(method) {
+        globalThis.__pinTest.officialMessages.push({method});
+        return Promise.resolve({
+          data: [{
+            id: ${JSON.stringify(PROJECT_ID)},
+            name: 'codex-plus',
+            roots: [{path: ${JSON.stringify(ROOT)}}],
+            metadata: {
+              codex_plus_supervisor_thread_id: ${JSON.stringify(THREAD_ID)},
+              codex_plus_repository: ${JSON.stringify(REPOSITORY)},
+              codex_plus_github_project: 'smart-shadow#15',
+              codex_plus_github_project_owner: 'smart-shadow',
+              codex_plus_heartbeat_automation_id: 'codex-plus',
+              codex_plus_heartbeat_rrule: 'FREQ=HOURLY;BYMINUTE=0,30;BYSECOND=0',
+              codex_plus_registry_source: 'https://github.com/felixlark/codex-plus/issues/91',
+              codex_plus_manual_hold: 'false',
+            },
+          }],
+          nextCursor: null,
+        });
+      },
+      dup() { return this; },
+      [Symbol.dispose]() {},
+    };
+    const appServerManagers = {
+      subscribe(hostId, callback) {
+        queueMicrotask(() => callback({
+          status: 'ready',
+          directPortGeneration: '22222222-2222-4333-8444-555555555555',
+          manager,
+        }));
+        return {unsubscribe() {}};
+      },
+    };
+    const script = document.createElement('script');
+    script.type = 'module';
+    script.src = 'app://-/index.html';
+    script.__codexPlusWebpackRequire = id => {
+      globalThis.__pinTestModuleId = id;
+      return id === 'GaA7' ? {appServices: {appServerManagers}} : undefined;
+    };
+    document.head.append(script);
+    globalThis.__codexPlusOfficialThread = {
+      id: ${JSON.stringify(THREAD_ID)},
+      cwd: ${JSON.stringify(ROOT)},
+      gitInfo: {originUrl: 'git@github.com:felixlark/codex-plus.git'},
+      section: {name: 'Pinned', id: 'pinned-section', appearance: null},
+      status: {type: 'idle'},
+      canAcceptDirectInput: true,
+    };
+    globalThis.__codexPlusSupervisorRelay = {
+      async deliver(payload) {
+        globalThis.__pinTest.requests.push({method: 'relay/deliver', params: payload, input: [{type: 'text', text: payload.message}]});
+        return {status: 'delivered', error: '', receipt: {
+          kind: 'managed-page-cdp-ui',
+          messageReadback: true,
+          marker: '[[codex-plus-supervisor-relay/test]]',
+        }};
+      },
+    };
+    return true;
+  })()`);
+  await cdp.evaluate('globalThis.__codexPlusPinProjectBoard.refresh({force:true})');
+  await waitFor(async () =>
+    (await cdp.evaluate('globalThis.__pinTest.requests.length')) > 0,
+  );
+  const delivery = await cdp.evaluate(
+    'globalThis.__pinTest.requests[0]',
+  );
+  const payload = delivery.params;
+  const typedTask = JSON.parse(/```json\n([\s\S]*?)\n```/u.exec(delivery.input[0].text)[1]);
+  assert.equal(typedTask.managerBindingSource, 'explicit_request');
+  assert.ok(delivery.input[0].text.includes('registry_source'));
+  assert.equal(
+    await cdp.evaluate('globalThis.__pinTestModuleId'),
+    'GaA7',
+  );
+});
+
+test('without a real module runtime or globals the adapter fails closed', async t => {
+  const cdp = await launchRuntime(t);
+  await cdp.evaluate('document.body.innerHTML = ""');
+  await cdp.evaluate(ADAPTER_RUNTIME);
+  const result = await cdp.evaluate(`globalThis.__codexPlusAppServerAdapter
+    .request('project/list', {})
+    .then(value => ({ok: true, value}))
+    .catch(error => ({ok: false, error: error.message}))`);
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'app_server_manager_unavailable');
 });
 
 test('busy target keeps the same key and waits before retry', async t => {

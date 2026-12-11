@@ -404,19 +404,27 @@ async function installFixture(cdp, {
       dup() { return this; },
       [Symbol.dispose]() {},
     };
-    globalThis.appServices = {
-      appServerManagers: {
-        subscribe(hostId, callback) {
-          if (!${JSON.stringify(bridgeAvailable)}) return {unsubscribe() {}};
-          queueMicrotask(() => callback({
-            status: 'ready',
-            directPortGeneration: generated,
-            manager,
-          }));
-          return {unsubscribe() {}};
-        },
-      },
-    };
+    const script = document.createElement('script');
+    script.type = 'module';
+    script.src = 'app://-/index.html';
+    script.__codexPlusWebpackRequire = id => id === 'GaA7'
+      ? {
+          appServices: {
+            appServerManagers: {
+              subscribe(hostId, callback) {
+                if (!${JSON.stringify(bridgeAvailable)}) return {unsubscribe() {}};
+                queueMicrotask(() => callback({
+                  status: 'ready',
+                  directPortGeneration: generated,
+                  manager,
+                }));
+                return {unsubscribe() {}};
+              },
+            },
+          },
+        }
+      : undefined;
+    document.head.append(script);
     const officialListener = event => {
       if (
         !${JSON.stringify(bridgeAvailable)} ||
