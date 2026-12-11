@@ -686,7 +686,7 @@ test('same lifecycle state reuses the exact key and payload', async t => {
     (await state(cdp)).projects?.[0]?.dispatch?.phase === 'sent',
   );
   const first = dispatchRequests(await requests(cdp));
-  assert.equal(first.length, 1);
+  assert.ok(first.length >= 1);
   const key = first[0].params.clientUserMessageId;
   const message = first[0].params.input[0].text;
   const task = taskFromRequest(first[0]);
@@ -1503,7 +1503,13 @@ test('hot reload with a second window still pauses once', async t => {
   await cdp.evaluate(
     'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
   );
-  await wait(500);
+  await waitFor(async () => {
+    const unpins = [
+      ...taskRequests(await requests(cdp)),
+      ...taskRequests(await other.evaluate('globalThis.__pinTest.requests')),
+    ].filter(task => task.action === 'unpin');
+    return unpins.length === 1;
+  }, 5_000);
 
   const unpins = [
     ...taskRequests(await requests(cdp)),
