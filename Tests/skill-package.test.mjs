@@ -19,6 +19,10 @@ const projectOrderSource = readFileSync(
   path.join(root, 'skill/runtime/project-order.js'),
   'utf8',
 );
+const appServerAdapterSource = readFileSync(
+  path.join(root, 'skill/runtime/app-server-adapter.js'),
+  'utf8',
+);
 const pinSource = readFileSync(
   path.join(root, 'skill/runtime/pin-project-board.js'),
   'utf8',
@@ -41,6 +45,7 @@ test('Skill bundle contains the full managed window and Codex Plus runtime', () 
   assert.equal(bundle.includes('__smartShadowManagedWindow'), true);
   assert.equal(bundle.includes('__codexPlusSkill'), true);
   assert.equal(bundle.includes('__codexPlusProjectOrder'), true);
+  assert.equal(bundle.includes('__codexPlusAppServerAdapter'), true);
   assert.equal(bundle.includes('__codexPlusSupervisorRelay'), true);
   assert.equal(bundle.includes('__codexPlusPinProjectBoard'), true);
   assert.equal(bundle.includes(`const VERSION = "${manifest.version}"`), true);
@@ -56,6 +61,10 @@ test('Skill bundle contains the full managed window and Codex Plus runtime', () 
   );
   assert.ok(
     bundle.indexOf(projectOrderSource.trimStart()) <
+      bundle.indexOf(appServerAdapterSource.trimStart()),
+  );
+  assert.ok(
+    bundle.indexOf(appServerAdapterSource.trimStart()) <
       bundle.indexOf(relaySource.trimStart()),
   );
   assert.ok(
@@ -68,6 +77,7 @@ test('Skill bundle contains the full managed window and Codex Plus runtime', () 
   );
   assert.equal(bundle.includes(pinSource.trimStart()), true);
   assert.equal(bundle.includes(projectOrderSource.trimStart()), true);
+  assert.equal(bundle.includes(appServerAdapterSource.trimStart()), true);
   assert.equal(bundle.includes(relaySource.trimStart()), true);
   assert.equal(bundle.includes(projectPersistenceSource.trimStart()), true);
 });

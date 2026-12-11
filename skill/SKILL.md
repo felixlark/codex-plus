@@ -30,6 +30,7 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 - `runtime/managed-codex-window.js`：Smart Shadow 设置、收尾检查开关、消息日期时间、`Command+T` 分屏和主管/专员排序。
 - `runtime/codex-plus.js`：设置入口复用、项目新任务自动分屏和贪吃蛇。
 - `runtime/project-order.js`：Projects 区项目组按待决、进行中、仅有未读、其余排序，同级按最近更新时间；同时覆盖旧侧栏和新版 Projects 表格。
+- `runtime/app-server-adapter.js`：对当前受管页面真实的 `script[type=module][src]` 做受控 `await import()`，只接受模块导出的函数型 `__webpack_require__`，再以 `GaA7.appServices.appServerManagers` 和 `ready` 事件里的真实 generation、`manager.sendRequest` 供 `project/list`、`thread/read` 与 relay 身份核验共享；不依赖 DOM 自定义属性或预置全局，不执行脚本文本，不启动第二 app-server，`mcp-request` 不再承担正式 Pin/Unpin 路径。
 - `runtime/supervisor-relay.js`：提供 `globalThis.__codexPlusSupervisorRelay.deliver(payload)`，在现有受管页面内完成精确身份核对、原生侧栏导航、composer 注入、原生发送、marker 读回和现场恢复。
 - `runtime/pin-project-board.js`：观察项目组主管进入或离开 Pinned 区，按项目组 metadata 的精确主管 thread ID 生成结构化任务，并调用上述统一投递入口；不持有 GitHub token，不直接改 automation 文件。
 - `runtime/codex-plus.bundle.js`：由脚本生成，是 Smart Shadow 实际读取的 runtime。
@@ -77,6 +78,8 @@ Unpin 是 heartbeat-only 任务：只允许把已登记唯一 heartbeat 从 ACTI
 Pin/Unpin 幂等键按生命周期代次生成。当前转移保存在 `codex-plus.pin-board.v2.state.<projectGroupID>`，含 `generation`、`transitionID`、`factRevision`、`key`、完整 `message`/`task` 和最近 20 条 `history`；键为 `cp-pin-v2:<sha256(projectGroupID, supervisorThreadID, action, generation, factRevision)>`。同一状态和事实在刷新、重载、重复观察与失败重试时复用原 key、原正文和原 `observedAt`；action 或事实版本变化才递增 generation。`pin → unpin → pin → unpin` 得到四个互不冲突的 key。旧 `codex-plus.pin-board.v1.dispatch.*` 只读保留，送达记录可安全采纳，`queue`／`turn` 和未知回执保持 unknown，不洗成成功。
 
 投递统一调用 `globalThis.__codexPlusSupervisorRelay.deliver(payload)`；正式路径不调用 `thread/queue/add`、`thread/resume` 或 `turn/start`。Pin 传 `targetProjectGroupID`，让 relay 再核对准确项目组、主管、仓库和 cwd。只有 marker 与现场恢复都读回才写 `sent`；发送或读回不确定保留 `unknown`，重试复用同一正文。`globalThis.__codexPlusPinProjectBoard.status()` 可读回观察、coverage、generation 和 receipt。
+
+Project Bootstrap v1 的项目绑定从宿主现有 app-server manager 或 `project/update` 暴露的元数据读取，接受显式 `managerBindingSource=explicit_request`，或同仓且唯一匹配主管 thread ID 的 `codex_plus_registry_source`；重复身份、标题和显示名推断都失败关闭。页面通过 relay 只投递结构化 Bootstrap 任务，由主管经官方 GitHub/automation 入口创建或复用唯一对象并分层读回；页面不持有 token，不直接写 Repo、Project、heartbeat 或 automation 文件。目标主管忙碌、无 composer 时保存 `busy-target` waiting 状态，在安全窗口按原幂等键续办，不清账、不重建、不换键重投。
 
 当目标主管行因 Unpin 从侧栏消失时，relay 回退到 Codex 原生 UI Search：只接受唯一按线程 ID 匹配的结果，打开后必须用 composer 的 `data-above-composer-conversation-id` 再次核验准确主管；无结果、多结果或身份不符失败关闭。恢复原任务、标签、草稿、附件、侧栏展开和滚动后，才完成投递回执。
 

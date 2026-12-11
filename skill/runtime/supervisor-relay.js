@@ -227,6 +227,14 @@
     if (disposed) {
       return Promise.reject(new Error("runtime_disposed"));
     }
+    const adapter = globalThis.__codexPlusAppServerAdapter;
+    if (typeof adapter?.request === "function") {
+      return adapter.request(method, params, {
+        requestID:
+          `codex-plus-relay-${method.replaceAll("/", "-")}-` +
+          `${Date.now()}-${++appServerRequestSequence}`,
+      });
+    }
     const bridge = globalThis.electronBridge;
     if (typeof bridge?.sendMessageFromView !== "function") {
       return Promise.reject(new Error("app_server_bridge_unavailable"));
