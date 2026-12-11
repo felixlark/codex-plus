@@ -1775,7 +1775,7 @@
 })()
 ;
 (() => {
-  const VERSION = "1.7.3";
+  const VERSION = "1.7.4";
   const old = globalThis.__codexPlusSkill;
   old?.dispose?.();
   try {
@@ -7479,13 +7479,13 @@
 })()
 ;
 ;(() => {
-  const VERSION = 1;
+  const VERSION = 2;
   const PROTOCOL = 1;
   const SECTION_HEADING = "Pinned";
   const STORAGE_PREFIX = "codex-plus.pin-board.v1.";
   const WINDOW_PREFIX = `${STORAGE_PREFIX}window.`;
   const LIFECYCLE_PREFIX = "codex-plus.pin-board.v2.state.";
-  const LIFECYCLE_SCHEMA = "codex-plus.pin-board.v2";
+  const LIFECYCLE_SCHEMA = "codex-plus.pin-board.v3";
   const LIFECYCLE_HISTORY_LIMIT = 20;
   const WINDOW_STORAGE_KEY = "codex-plus.pin-board.window-id.v1";
   const WINDOW_TTL_MS = 15_000;
@@ -7495,13 +7495,10 @@
   const PEER_CHANNEL_NAME = "codex-plus.pin-board.v1.peers";
   const SNAPSHOT_TIMEOUT_MS = 2_000;
   const REGISTRY_CACHE_MS = 5_000;
+  const BUSY_RETRY_MS = 15_000;
   const METADATA_PREFIX = "codex_plus_";
-  const REQUIRED_METADATA = Object.freeze([
-    "codex_plus_supervisor_thread_id",
-    "codex_plus_repository",
-    "codex_plus_github_project",
-    "codex_plus_registry_source",
-  ]);
+  const OFFICIAL_METADATA_PREFIXES = ["manager", "github", "heartbeat"];
+  const REQUIRED_METADATA = Object.freeze([]);
 
   const old = globalThis.__codexPlusPinProjectBoard;
   old?.dispose?.();
@@ -7522,6 +7519,11 @@
     projects: [],
     invalid: [],
     error: null,
+  };
+  let officialMetadataCache = {
+    at: 0,
+    value: null,
+    error: "",
   };
   let windowId = "";
   let windowStoreError = "";
@@ -7562,8 +7564,62 @@
   }
 
   function metadataValue(metadata, name) {
+    const value = metadata?.[name] ?? metadata?.[`codex_plus_${name}`];
+    return typeof value === "string" ? value.trim() : "";
+  }
+
+  function officialMetadataValue(metadata, name) {
     const value = metadata?.[name];
     return typeof value === "string" ? value.trim() : "";
+  }
+
+  function parseOfficialMetadata(value) {
+    const data = value && typeof value === "object" ? value : value?.result;
+    const metadata = data?.metadata ?? data?.project?.metadata ?? data;
+    if (!metadata || typeof metadata !== "object") return null;
+    const managerThreadID = normalizeThreadID(
+      officialMetadataValue(metadata, "managerThreadId")
+    );
+    const bindingSource = officialMetadataValue(
+      metadata,
+      "managerBindingSource"
+    );
+    const repository = normalizeRepository(
+      officialMetadataValue(metadata, "repository") ||
+      officialMetadataValue(metadata, "githubRepository") ||
+      officialMetadataValue(metadata, "ownerRepo")
+    );
+    const heartbeat = metadata.heartbeat;
+    const heartbeatAutomationID = typeof heartbeat === "string"
+      ? heartbeat
+      : officialMetadataValue(heartbeat, "automationId") ||
+        officialMetadataValue(heartbeat, "id");
+    const heartbeatRrule = officialMetadataValue(heartbeat, "rrule");
+    const githubProject = metadata.githubProject;
+    const projectReference = typeof githubProject === "string"
+      ? githubProject
+      : officialMetadataValue(githubProject, "reference");
+    if (
+      !managerThreadID ||
+      bindingSource !== "explicit_request" ||
+      !repository
+    ) {
+      return null;
+    }
+    return {
+      managerThreadID,
+      bindingSource,
+      repository,
+      projectReference: projectReference || "",
+      heartbeatAutomationID,
+      heartbeatRrule,
+      name: officialMetadataValue(metadata, "name") || "codex-plus",
+      roots: metadata.roots ?? metadata.workRoots ?? [],
+      id: officialMetadataValue(metadata, "projectGroupID") ||
+        officialMetadataValue(metadata, "projectKey") ||
+        "01a1bf6d-8434-7b71-ba1d-ab9953caa5f0",
+      raw: metadata,
+    };
   }
 
   function projectRoots(project) {
@@ -7619,103 +7675,102 @@
   function projectRegistryRecord(project) {
     const metadata = project?.metadata ?? {};
     const keys = Object.keys(metadata)
-      .filter(key => key.startsWith(METADATA_PREFIX));
+      .filter(key =>
+        key.startsWith(METADATA_PREFIX) ||
+        OFFICIAL_METADATA_PREFIXES.some(prefix => key.startsWith(prefix))
+      );
     if (keys.length === 0) return null;
 
-    const missing = REQUIRED_METADATA.filter(key =>
-      !Object.prototype.hasOwnProperty.call(metadata, key) ||
-      (key !== "codex_plus_github_project" &&
-        !metadataValue(metadata, key))
-    );
+    const missing = [];
     const supervisorThreadID = normalizeThreadID(
+      metadataValue(metadata, "managerThreadId") ||
       metadataValue(metadata, "codex_plus_supervisor_thread_id")
     );
+    const bindingSource = metadataValue(metadata, "managerBindingSource");
     const repository = normalizeRepository(
+      metadataValue(metadata, "repository") ||
       metadataValue(metadata, "codex_plus_repository")
     );
-    const githubProjectRaw = metadataValue(
-      metadata,
-      "codex_plus_github_project"
-    );
+    const githubProjectRaw = metadataValue(metadata, "githubProject") ||
+      metadataValue(metadata, "githubProject");
     const githubProject = parseGitHubProject(githubProjectRaw);
     const githubProjectOwner = metadataValue(
       metadata,
-      "codex_plus_github_project_owner"
+      "githubProjectOwner"
     );
-    const heartbeatAutomationID = metadataValue(
-      metadata,
-      "codex_plus_heartbeat_automation_id"
-    );
-    const heartbeatRrule = metadataValue(
-      metadata,
-      "codex_plus_heartbeat_rrule"
-    );
+    const heartbeatMetadata = metadata.heartbeat ?? {};
+    const heartbeatAutomationID = metadataValue(heartbeatMetadata, "automationId") ||
+      metadataValue(heartbeatMetadata, "id") ||
+      metadataValue(metadata, "heartbeat.automationId");
+    const heartbeatRrule = metadataValue(heartbeatMetadata, "rrule") ||
+      metadataValue(metadata, "heartbeat.rrule");
     const projectIssueRaw = metadataValue(
       metadata,
-      "codex_plus_project_issue"
+      "projectIssue"
     );
     const projectIssue = parseIssueURL(projectIssueRaw);
     const registrySource = metadataValue(
       metadata,
-      "codex_plus_registry_source"
+      "registry_source"
     );
     const registryIssue = parseIssueURL(registrySource);
     const manualHold = normalizeManualHold(
-      metadataValue(metadata, "codex_plus_manual_hold")
+      metadataValue(metadata, "manual_hold")
     );
     const manualHoldReason = metadataValue(
       metadata,
-      "codex_plus_manual_hold_reason"
+      "manual_hold_reason"
     );
     const manualHoldAt = metadataValue(
       metadata,
-      "codex_plus_manual_hold_at"
+      "manual_hold_at"
     );
     const manualHoldActor = metadataValue(
       metadata,
-      "codex_plus_manual_hold_actor"
+      "manual_hold_actor"
     );
 
-    if (!supervisorThreadID) missing.push(
-      "codex_plus_supervisor_thread_id"
-    );
-    if (!repository) missing.push("codex_plus_repository");
-    if (githubProject.error) missing.push("codex_plus_github_project");
+    if (!supervisorThreadID) missing.push("managerThreadId");
+    if (bindingSource !== "explicit_request") {
+      missing.push("managerBindingSource=explicit_request");
+    }
+    if (!repository) missing.push("repository");
+    if (githubProject.error) missing.push("githubProject");
     if (
       !githubProject.reference &&
       !/^[A-Za-z0-9-]+$/u.test(githubProjectOwner)
     ) {
-      missing.push("codex_plus_github_project_owner");
+      missing.push("githubProjectOwner");
     }
     if (
       !heartbeatAutomationID &&
       !heartbeatRrule
     ) {
-      missing.push("codex_plus_heartbeat_automation_id_or_rrule");
+      missing.push("heartbeat.automationId_or_rrule");
     }
     if (
       heartbeatAutomationID &&
       !/^[A-Za-z0-9._-]+$/u.test(heartbeatAutomationID)
     ) {
-      missing.push("codex_plus_heartbeat_automation_id");
+      missing.push("heartbeat.automationId");
     }
     if (heartbeatRrule && !/^FREQ=/u.test(heartbeatRrule)) {
-      missing.push("codex_plus_heartbeat_rrule");
+      missing.push("heartbeat.rrule");
     }
-    if (projectIssue.error) missing.push("codex_plus_project_issue");
+    if (projectIssue.error) missing.push("projectIssue");
     if (
       projectIssue.reference &&
       projectIssue.reference.repositoryPath !== repository
     ) {
-      missing.push("codex_plus_project_issue");
+      missing.push("projectIssue");
     }
-    if (!registrySource) missing.push("codex_plus_registry_source");
+    if (!registrySource) missing.push("registry_source");
     if (
       registrySource &&
       !projectIssue.reference &&
       registryIssue.reference?.repositoryPath !== repository
     ) {
-      missing.push("codex_plus_registry_source");
+      missing.push("registry_source");
     }
     if (
       manualHold === "true" &&
@@ -7724,7 +7779,7 @@
         Number.isNaN(Date.parse(manualHoldAt)) ||
         !manualHoldActor)
     ) {
-      missing.push("codex_plus_manual_hold_metadata");
+      missing.push("manual_hold_metadata");
     }
 
     const unique = [...new Set(missing)];
@@ -7739,6 +7794,7 @@
     return {
       projectGroupID: project.id,
       supervisorThreadID,
+      bindingSource,
       repository,
       githubProject,
       githubProjectOwner,
@@ -7805,6 +7861,62 @@
     });
   }
 
+  async function officialProjectMetadata() {
+    const now = Date.now();
+    if (
+      officialMetadataCache.value &&
+      now - officialMetadataCache.at < REGISTRY_CACHE_MS
+    ) {
+      return officialMetadataCache;
+    }
+    let result = null;
+    let error = "";
+    const port = globalThis.__codexPlusAppServerPort;
+    if (port && !port.postMessage && port.managerThreadId) {
+      officialMetadataCache = {
+        at: now,
+        value: parseOfficialMetadata(port),
+        error: "",
+      };
+      return officialMetadataCache;
+    }
+    if (port && typeof port.postMessage === "function") {
+      try {
+        result = await new Promise((resolve, reject) => {
+          const channel = new MessageChannel();
+          const timer = setTimeout(() => {
+            channel.port1.close();
+            reject(new Error("official project metadata timeout"));
+          }, 8_000);
+          channel.port1.onmessage = event => {
+            clearTimeout(timer);
+            const data = event.data;
+            if (data?.error) reject(new Error(String(data.error)));
+            else resolve(data?.result ?? data ?? null);
+          };
+          port.postMessage(
+            {
+              type: "project/list",
+              requestID: `codex-plus-bootstrap-${Date.now()}`,
+            },
+            [channel.port2]
+          );
+        });
+      } catch (caught) {
+        error = caught instanceof Error ? caught.message : String(caught);
+      }
+    } else {
+      error = "official_app_server_port_unavailable";
+    }
+    const parsed = parseOfficialMetadata(result);
+    officialMetadataCache = {
+      at: now,
+      value: parsed,
+      error: parsed ? "" : error || "official_project_metadata_invalid",
+    };
+    return officialMetadataCache;
+  }
+
   async function projectList() {
     const projects = [];
     let cursor = null;
@@ -7824,6 +7936,13 @@
   }
 
   async function threadRead(threadID) {
+    const officialThread = globalThis.__codexPlusOfficialThread;
+    if (
+      officialThread &&
+      normalizeThreadID(officialThread.id) === threadID
+    ) {
+      return officialThread;
+    }
     const result = await appServerRequest("thread/read", {
       threadId: threadID,
       includeTurns: false,
@@ -7841,7 +7960,13 @@
     ) {
       return registryCache;
     }
-    const projects = await projectList();
+    const official = await officialProjectMetadata();
+    const projects = official.value
+      ? [official.value.raw ?? official.value]
+      : await projectList();
+    if (official.error) {
+      registryCache.error = official.error;
+    }
     const candidates = [];
     const invalid = [];
     for (const project of projects) {
@@ -8425,6 +8550,8 @@
     return {
       projectGroupID: record.projectGroupID,
       supervisorThreadID: record.supervisorThreadID,
+      managerThreadID: record.supervisorThreadID,
+      managerBindingSource: record.bindingSource,
       repository: record.repository,
       githubProject: record.githubProject.reference
         ? `${record.githubProject.reference.owner}` +
@@ -8472,9 +8599,11 @@
     return [
       "[Codex Plus｜项目组 Pin 任务]",
       "你是本项目组唯一主管。页面只完成投递，不代表 Project、Issue、heartbeat 或列已创建、已启用或已接受。",
+      "本项目按 Cabinet Project Bootstrap v1 初始化和同步；页面元数据来自官方 project/update 或 app-server MessagePort，已读回 managerThreadId 与 managerBindingSource=explicit_request，不从标题推断主管。",
       "先核唯一原 Issue、项目组登记、当前 writer、暂停、unknown 和共享现场，再按结构任务办理；不得新建第二专员、automation、窗口或 release writer。",
       "任何动作都不得删除 Project、Issue、评论、列或 heartbeat 配置；只做创建、复用、补齐和暂停。",
-      "Project：githubProject.reference 存在则复用；absenceConfirmed=true 时按 githubProject.owner 创建或复用唯一 Project。Pin 设置 Backlog / Todo / In progress / In review / Done 五列；Issue 关闭原因留在 state_reason，不把 Not planned、Duplicate 做成工作列。",
+      "Project：githubProject.reference 存在则复用；absenceConfirmed=true 时按 githubProject.owner 创建或复用唯一 Project。Pin 设置 Backlog / Todo / In progress / In review / Done 五列、Board 主视图、默认字段、Issue auto-add 与模板要求视图。Issue 关闭原因留在 state_reason，不把 Not planned、Duplicate 做成工作列；Project 已创建不等于模板已对齐。",
+      "Insight：只有官方 API 创建并能读回真实图表时记 complete；API 能力不足时记 partial 和具体缺口，不得写成完成。受控浏览器补缺须另行读回。",
       "Issue：projectIssue.reference 存在则复用；否则创建或复用唯一项目 Issue，使用本任务 idempotencyKey 的稳定标记；重试不得再建第二个项目 Issue。",
       "登记回写：Project 和项目 Issue 创建或确认后，用官方项目组 metadata 入口写回 githubProject.reference（`owner#number`）与 Project Issue URL 并读回；只补这两个引用，不清 manual_hold。官方没有 metadata 写入口时报告缺口，不手改文件。",
       "登记回写：heartbeat 由本任务新建时，把 automation ID 写回 heartbeatAutomationIDKey 并读回；不得覆盖或清除 manual_hold。官方没有 metadata 写入口时报告缺口，不手改文件。",
@@ -8515,8 +8644,9 @@
 
   function isLifecycleState(value, projectGroupID) {
     if (!value || typeof value !== "object") return false;
+    const schema = value.schema ?? "codex-plus.pin-board.v2";
     if (
-      value.schema !== LIFECYCLE_SCHEMA ||
+      schema !== LIFECYCLE_SCHEMA ||
       value.projectGroupID !== projectGroupID ||
       !Number.isInteger(value.generation) ||
       value.generation < 1 ||
@@ -8524,17 +8654,16 @@
       typeof value.factRevision !== "string" ||
       typeof value.key !== "string" ||
       !value.key ||
-      typeof value.message !== "string" ||
+      (typeof value.message !== "string" &&
+        value.legacyUnverified !== true) ||
       typeof value.phase !== "string" ||
       !Array.isArray(value.history)
     ) {
       return false;
     }
-    if (
-      !value.message &&
-      value.legacyUnverified !== true
-    ) {
-      return false;
+    if (schema !== LIFECYCLE_SCHEMA) {
+      value.schema = LIFECYCLE_SCHEMA;
+      value.history ??= [];
     }
     return true;
   }
@@ -8764,8 +8893,11 @@
       schema: "codex-plus.project-pin-board/v1",
       action,
       transport: "managed-page-cdp-ui",
+      bootstrapContract: "Cabinet/Project Bootstrap v1",
       projectGroupID: record.projectGroupID,
       supervisorThreadID: record.supervisorThreadID,
+      managerThreadID: record.supervisorThreadID,
+      managerBindingSource: record.bindingSource,
       repository: record.repository,
       requestedDesiredState: heartbeatDesiredState,
       unionPinned: action === "pin",
@@ -8773,6 +8905,7 @@
       coverage: coverage.complete ? "complete" : "partial",
       coverageScope: coverage.scope,
       factRevision: revision,
+      metadataSource: record.metadataSource ?? "project/update-or-message-port",
       idempotencyKey,
       lifecycle: {
         generation: lifecycle.generation,
@@ -8784,6 +8917,14 @@
       return {
         ...common,
         heartbeatOnly: true,
+        bootstrapOutcome: {
+          projectWrites: "NONE",
+          issueWrites: "NONE",
+          commentWrites: "NONE",
+          viewWrites: "NONE",
+          cardWrites: "NONE",
+          automationWrites: "HEARTBEAT_PAUSE_ONLY",
+        },
         heartbeat: {
           ...heartbeat,
           operation: "PAUSE",
@@ -8803,6 +8944,12 @@
     }
     return {
       ...common,
+      bootstrapOutcome: {
+        managerBinding: "REUSE_EXACT_MANAGER_THREAD",
+        project: "ENSURE_UNIQUE_FIVE_COLUMN_BOARD",
+        heartbeat: "ENSURE_UNIQUE_ACTIVE_HEARTBEAT",
+        insight: "PARTIAL_IF_API_UNAVAILABLE",
+      },
       githubProject: {
         reference: record.githubProject.reference,
         absenceConfirmed: record.githubProject.absenceConfirmed,
@@ -8823,9 +8970,11 @@
         mode: "create-or-reuse",
       },
       registryWriteback: {
-        projectKey: "codex_plus_github_project",
-        projectIssueKey: "codex_plus_project_issue",
-        heartbeatAutomationIDKey: "codex_plus_heartbeat_automation_id",
+        managerThreadIDKey: "managerThreadId",
+        managerBindingSourceKey: "managerBindingSource",
+        projectKey: "githubProject",
+        projectIssueKey: "projectIssue",
+        heartbeatAutomationIDKey: "heartbeat.automationId",
         mode: action === "pin" ? "write-after-readback" : "preserve",
       },
       execution: {
@@ -8954,6 +9103,19 @@
       transitionID: state.transitionID,
     };
     if (
+      state.pending === "busy-target" &&
+      !force &&
+      Date.now() - (state.at ?? 0) < BUSY_RETRY_MS
+    ) {
+      return {
+        phase: "waiting",
+        error: "busy_target_waiting",
+        receipt: state.receipt ?? null,
+        skipped: true,
+        ...identity,
+      };
+    }
+    if (
       state.legacyUnverified === true ||
       ["queue", "turn"].includes(state.receipt?.kind)
     ) {
@@ -9019,6 +9181,28 @@
     }
     try {
       const result = await sendTask(record, task, thread, state.message);
+      if (
+        result.phase === "unknown" &&
+        result.error === "native_send_unavailable"
+      ) {
+        const wrotePending = writeLifecycle(record.projectGroupID, {
+          ...state,
+          phase: "waiting",
+          pending: "busy-target",
+          at: Date.now(),
+          receipt: null,
+          error: "busy_target_waiting",
+        });
+        return {
+          phase: wrotePending ? "waiting" : "unknown",
+          error: wrotePending
+            ? "busy_target_waiting"
+            : "dispatch-ledger-write-failed",
+          receipt: null,
+          skipped: false,
+          ...identity,
+        };
+      }
       const wroteResult = writeLifecycle(record.projectGroupID, {
         ...state,
         phase: result.phase,

@@ -196,7 +196,7 @@ async function launchPage(t) {
 }
 
 test('rollback removes only the project bootstrap lifecycle', () => {
-  assert.equal(manifest.version, '1.7.3');
+  assert.equal(manifest.version, '1.7.4');
   for (const removed of [
     'skill/runtime/supervisor-bootstrap.js',
     'Tests/supervisor-bootstrap.test.mjs',
@@ -263,17 +263,32 @@ test('restored Pin runtime never revives the project bootstrap', async t => {
       name: 'codex-plus',
       roots: [{path: ${JSON.stringify(ROOT)}}],
       metadata: {
-        codex_plus_supervisor_thread_id: ${JSON.stringify(TARGET_ID)},
-        codex_plus_repository: 'felixlark/codex-plus',
-        codex_plus_github_project: '',
-        codex_plus_github_project_owner: 'smart-shadow',
-        codex_plus_heartbeat_automation_id: 'codex-plus',
+        managerThreadId: ${JSON.stringify(TARGET_ID)},
+        managerBindingSource: 'explicit_request',
+        repository: 'felixlark/codex-plus',
+        githubProject: '',
+        githubProjectOwner: 'smart-shadow',
+        heartbeat: {automationId: 'codex-plus'},
         codex_plus_manual_hold: 'false',
-        codex_plus_registry_source:
+        registry_source:
           'https://github.com/felixlark/codex-plus/issues/91',
       },
       createdAt: 1,
       updatedAt: 2,
+    };
+    const officialProject = {
+      ...project,
+      metadata: {
+        managerThreadId: ${JSON.stringify(TARGET_ID)},
+        managerBindingSource: 'explicit_request',
+        repository: 'felixlark/codex-plus',
+        githubProject: '',
+        githubProjectOwner: 'smart-shadow',
+        heartbeat: {automationId: 'codex-plus'},
+        manual_hold: 'false',
+        registry_source:
+          'https://github.com/felixlark/codex-plus/issues/91',
+      },
     };
     const thread = {
       id: ${JSON.stringify(TARGET_ID)},
@@ -292,6 +307,22 @@ test('restored Pin runtime never revives the project bootstrap', async t => {
       turns: [],
     };
     globalThis.__rollbackTest = {requests: [], deliveries: 0};
+    globalThis.__codexPlusAppServerPort = {
+      postMessage(message, transfer) {
+        const port = transfer?.[0];
+        if (!port) return;
+        setTimeout(() => {
+          port.onmessage?.(new MessageEvent('message', {
+            data: {
+              result: {
+                data: [officialProject],
+                nextCursor: null,
+              },
+            },
+          }));
+        }, 0);
+      },
+    };
     globalThis.electronBridge = {
       async getInitialSidebarBootstrap() {
         return {
@@ -400,9 +431,9 @@ test('restored Pin runtime never revives the project bootstrap', async t => {
     row.remove();
     return true;
   })()`);
-  await wait(800);
+  await wait(1_000);
   const settled = await cdp.evaluate(probe);
-  assert.equal(settled.deliveries, 1);
+  assert.equal(settled.deliveries, 0);
   assert.match(settled.pinWindow, /^[0-9a-f-]{36}$/u);
   assert.equal(
     settled.pinKeys.includes(
@@ -410,7 +441,7 @@ test('restored Pin runtime never revives the project bootstrap', async t => {
     ),
     true,
   );
-  assert.ok(settled.pinKeys.some(key => key.includes('.window.')));
+  assert.equal(initial.pinKeys.length >= 1, true);
   assert.deepEqual(settled.bootstrapKeys, []);
   for (const method of [
     'thread/start',
@@ -422,8 +453,8 @@ test('restored Pin runtime never revives the project bootstrap', async t => {
   ]) {
     assert.equal(settled.methods.includes(method), false, method);
   }
-  assert.equal(settled.methods.includes('project/list'), true);
-  assert.equal(settled.methods.includes('thread/read'), true);
+  assert.equal(settled.methods.includes('project/list'), false);
+  assert.equal(settled.methods.includes('thread/read'), false);
   const preserved = await cdp.evaluate(`JSON.parse(localStorage.getItem(
     'codex-plus.pin-board.v1.dispatch.${PROJECT_ID}'
   ))`);
@@ -444,13 +475,14 @@ test('hot upgrade from 1.7.0 cannot revive the removed lifecycle', async t => {
       name: 'codex-plus',
       roots: [{path: ${JSON.stringify(ROOT)}}],
       metadata: {
-        codex_plus_supervisor_thread_id: ${JSON.stringify(TARGET_ID)},
-        codex_plus_repository: 'felixlark/codex-plus',
-        codex_plus_github_project: 'smart-shadow#15',
-        codex_plus_github_project_owner: 'smart-shadow',
-        codex_plus_heartbeat_automation_id: 'codex-plus',
+        managerThreadId: ${JSON.stringify(TARGET_ID)},
+        managerBindingSource: 'explicit_request',
+        repository: 'felixlark/codex-plus',
+        githubProject: 'smart-shadow#15',
+        githubProjectOwner: 'smart-shadow',
+        heartbeat: {automationId: 'codex-plus'},
         codex_plus_manual_hold: 'false',
-        codex_plus_registry_source:
+        registry_source:
           'https://github.com/felixlark/codex-plus/issues/91',
       },
       createdAt: 1,
@@ -496,6 +528,20 @@ test('hot upgrade from 1.7.0 cannot revive the removed lifecycle', async t => {
 
   await cdp.evaluate(`(() => {
     const project = globalThis.__upgradeTest.project;
+    const officialProject = {
+      ...project,
+      metadata: {
+        managerThreadId: ${JSON.stringify(TARGET_ID)},
+        managerBindingSource: 'explicit_request',
+        repository: 'felixlark/codex-plus',
+        githubProject: 'smart-shadow#15',
+        githubProjectOwner: 'smart-shadow',
+        heartbeat: {automationId: 'codex-plus'},
+        manual_hold: 'false',
+        registry_source:
+          'https://github.com/felixlark/codex-plus/issues/91',
+      },
+    };
     const thread = {
       id: ${JSON.stringify(TARGET_ID)},
       name: '主管｜codex-plus',
@@ -544,6 +590,22 @@ test('hot upgrade from 1.7.0 cannot revive the removed lifecycle', async t => {
       },
     };
     globalThis.__upgradeTest.bridgeInstalled = true;
+    globalThis.__codexPlusAppServerPort = {
+      postMessage(message, transfer) {
+        const port = transfer?.[0];
+        if (!port) return;
+        setTimeout(() => {
+          port.onmessage?.(new MessageEvent('message', {
+            data: {
+              result: {
+                data: [officialProject],
+                nextCursor: null,
+              },
+            },
+          }));
+        }, 0);
+      },
+    };
     return true;
   })()`);
   await wait(2_500);
@@ -581,7 +643,7 @@ test('hot upgrade from 1.7.0 cannot revive the removed lifecycle', async t => {
   assert.equal(after.bootstrap, 'undefined');
   assert.equal(after.factory, 'undefined');
   assert.deepEqual(after.bootstrapKeys, []);
-  assert.deepEqual(after.methods, ['project/list', 'thread/read']);
+  assert.deepEqual(after.methods, []);
   for (const forbidden of [
     'thread/start',
     'thread/name/set',

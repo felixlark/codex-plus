@@ -1,6 +1,6 @@
 # 主管 CDP 投递入口
 
-状态：Codex Plus 1.7.3 实现合同。对应 [Issue #95](https://github.com/felixlark/codex-plus/issues/95) 与 [Issue #91](https://github.com/felixlark/codex-plus/issues/91)。
+状态：Codex Plus 1.7.4 实现合同。对应 [Issue #95](https://github.com/felixlark/codex-plus/issues/95) 与 [Issue #91](https://github.com/felixlark/codex-plus/issues/91)。
 
 ## 结果
 
