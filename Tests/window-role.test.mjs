@@ -385,6 +385,52 @@ function addProjectRow(page) {
   return page.projectFixture;
 }
 
+function addSideChatTab(page) {
+  let closed = false;
+  const closeButton = {
+    click() {
+      closed = true;
+      page.state.sideChatCount = 0;
+    },
+  };
+  const tab = {
+    isConnected: true,
+    parentElement: {
+      querySelector(selector) {
+        if (selector ===
+            '[data-app-shell-tab-close-button="true"]' +
+            '[aria-label^="Close Side chat"]') {
+          return closeButton;
+        }
+        return null;
+      },
+    },
+    getBoundingClientRect: () => ({
+      x: 0,
+      y: 0,
+      width: 200,
+      height: 28,
+    }),
+  };
+  page.state.sideChatCount = 1;
+  const originalQuerySelectorAll = page.document.querySelectorAll;
+  page.document.querySelectorAll = selector => {
+    if (selector === '[role="tab"][aria-label^="Side chat"]') {
+      return closed ? [] : [tab];
+    }
+    return originalQuerySelectorAll(selector);
+  };
+  page.globals.getComputedStyle = () => ({
+    display: 'block',
+    visibility: 'visible',
+  });
+  return {
+    tab,
+    closeButton,
+    isClosed: () => closed,
+  };
+}
+
 function installRoleTask(page, {withBinding = true} = {}) {
   const threadId = '00000000-0000-4000-8000-000000000112';
   page.document.title = '专员 #112｜双窗口角色适配';
@@ -587,6 +633,39 @@ test('supervisor baseline fills an incomplete saved section snapshot', async () 
       project: {},
     },
   );
+});
+
+test('secretary first binding closes existing side chats once', async () => {
+  const page = roleWindow('secretary-layout');
+  const sideChat = addSideChatTab(page);
+  page.values.set(
+    'smart-shadow.initial-layout.secretary-office',
+    'no-side-pane',
+  );
+  page.globals.__smartShadowCodexWindowRole = {
+    schemaVersion: 1,
+    roleId: 'secretary-office',
+    windowBindingId: 'binding-secretary-layout',
+  };
+
+  execute(page);
+  await waitFor(() =>
+    roleStatus(page).initialization?.status === 'initialized',
+  );
+
+  assert.equal(sideChat.isClosed(), true);
+  assert.equal(page.state.sideChatCount, 0);
+  assert.deepEqual(roleStatus(page).initialization, {
+    status: 'initialized',
+    sidePane: 0,
+  });
+  const profile = JSON.parse(
+    page.values.get('codex-plus.window-role.v1'),
+  );
+  assert.deepEqual(profile.roles['secretary-office'].layout, {
+    initialized: true,
+    sidePane: 0,
+  });
 });
 
 test('project row isolation leaves row actions to the native menu', async () => {

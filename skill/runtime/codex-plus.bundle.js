@@ -1775,7 +1775,7 @@
 })()
 ;
 (() => {
-  const VERSION = "1.8.2";
+  const VERSION = "1.8.3";
   const WINDOW_ROLE_SCHEMA = 1;
   const WINDOW_ROLE_IDS = Object.freeze({
     "secretary-office": {label: "秘书办公室", glyph: "密"},
@@ -1851,6 +1851,7 @@
   let sectionGuardGeneration = 0;
   let sectionRestoreDepth = 0;
   let supervisorRetryPending = false;
+  let secretaryInitializationPending = false;
   const roleSectionSnapshots = new Map();
   let localHomeDirectoryPromise = null;
   let appServerRequestSequence = 0;
@@ -2460,6 +2461,70 @@
     };
   }
 
+  async function initializeSecretaryLayout() {
+    if (secretaryInitializationPending) return;
+    secretaryInitializationPending = true;
+    try {
+      const state = roleLayoutState();
+      if (state.initialized) {
+        windowRoleInitialization = {
+          status: "restored",
+          sidePane: state.sidePane ?? null,
+        };
+        return;
+      }
+      let marker = null;
+      try {
+        marker = globalThis.localStorage?.getItem(
+          "smart-shadow.initial-layout.secretary-office"
+        );
+      } catch {}
+      if (marker && marker !== "no-side-pane") {
+        windowRoleInitialization = {
+          status: "blocked",
+          reason: "secretary-layout-conflict",
+        };
+        return;
+      }
+      windowRoleInitialization = {
+        status: "initializing",
+        sidePane: sideChatCount(),
+      };
+      for (let attempt = 0; attempt < 8 && sideChatCount() > 0; attempt += 1) {
+        const tab = sideChatTabs()[0];
+        const close = tab?.parentElement?.querySelector?.(
+          '[data-app-shell-tab-close-button="true"]' +
+          '[aria-label^="Close Side chat"]'
+        );
+        if (!close) {
+          windowRoleInitialization = {
+            status: "blocked",
+            reason: "side-chat-close-unavailable",
+          };
+          return;
+        }
+        close.click();
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      if (disposed || !windowRole ||
+          windowRole.roleId !== "secretary-office") return;
+      if (sideChatCount() > 0) {
+        windowRoleInitialization = {
+          status: "blocked",
+          reason: "side-chat-close-unconfirmed",
+        };
+        return;
+      }
+      rememberRoleLayout({initialized: true, sidePane: 0});
+      windowRoleInitialization = {
+        status: "initialized",
+        sidePane: 0,
+      };
+    } finally {
+      secretaryInitializationPending = false;
+    }
+  }
+
   async function initializeSupervisorLayout() {
     const state = roleLayoutState();
     if (state.initialized) {
@@ -2576,7 +2641,10 @@
     windowRoleSequence += 1;
     const sequence = windowRoleSequence;
     if (next.roleId === "secretary-office") {
-      windowRoleInitialization = {status: "not-required"};
+      void initializeSecretaryLayout().then(() => {
+        if (disposed || sequence !== windowRoleSequence) return;
+        schedule();
+      });
       return;
     }
     if (!changed && !sequenceChanged) return;
