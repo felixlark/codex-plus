@@ -134,7 +134,7 @@ test('managed CDP status helper validates host record and evaluates the sole man
   const base = mkdtempSync(path.join(os.tmpdir(), 'codex-plus-cdp-status-'));
   t.after(() => rmSync(base, {recursive: true, force: true}));
   const helper = path.join(root, 'scripts/codex-plus-reload-status.py');
-  const fixture = path.join(root, 'tests/fixtures/cdp-status-server.py');
+  const fixture = path.join(root, 'Tests/Fixtures/cdp-status-server.py');
   const home = path.join(base, 'home');
   const hostDir = path.join(home, 'Library/Application Support/SmartShadow/codex-window');
   mkdirSync(hostDir, {recursive: true});
