@@ -58,6 +58,46 @@ printf 'OK:%s\\n' "$FAKE_STATUS"
   };
 }
 
+function runStatusFixture(t, mode, expectedVersion = '9.8.7') {
+  const base = mkdtempSync(path.join(os.tmpdir(), 'codex-plus-cdp-mode-'));
+  t.after(() => rmSync(base, {recursive: true, force: true}));
+  const helper = path.join(root, 'scripts/codex-plus-reload-status.py');
+  const fixture = path.join(root, 'Tests/Fixtures/cdp-status-server.py');
+  const home = path.join(base, 'home');
+  const hostDir = path.join(
+    home,
+    'Library/Application Support/SmartShadow/codex-window',
+  );
+  mkdirSync(hostDir, {recursive: true});
+  const portFile = path.join(base, 'port');
+  const fixtureProcess = spawn('python3', [fixture, portFile], {
+    stdio: ['ignore', 'ignore', 'pipe'],
+    env: {...process.env, CDP_STATUS_TARGET_MODE: mode},
+  });
+  t.after(() => fixtureProcess.kill('SIGTERM'));
+  const deadline = Date.now() + 5000;
+  while (!existsSync(portFile) && Date.now() < deadline) {
+    spawnSync('sleep', ['0.05']);
+  }
+  assert.equal(existsSync(portFile), true, 'CDP fixture did not start');
+  const httpPort = Number(
+    readFileSync(portFile, 'utf8').trim().split(':')[0],
+  );
+  writeFileSync(
+    path.join(hostDir, 'host.json'),
+    JSON.stringify({
+      schema: 'smart-shadow.managed-codex-host/v1',
+      port: httpPort,
+      endpoint: `ws://127.0.0.1:${httpPort}/devtools/browser/test`,
+      nonce: 'fixture-managed-nonce',
+    }),
+  );
+  return spawnSync('python3', [helper, expectedVersion], {
+    encoding: 'utf8',
+    env: {...process.env, HOME: home},
+  });
+}
+
 test('reload-codex-plus clicks and waits for the installed version', t => {
   const fixture = makeFixture();
   t.after(() => rmSync(fixture.base, {recursive: true, force: true}));
@@ -130,7 +170,7 @@ test('reload-codex-plus AppleScript blocks compile', t => {
   }
 });
 
-test('managed CDP status helper validates host record and evaluates the sole managed page', t => {
+test('managed CDP status helper validates host record and both role pages', t => {
   const base = mkdtempSync(path.join(os.tmpdir(), 'codex-plus-cdp-status-'));
   t.after(() => rmSync(base, {recursive: true, force: true}));
   const helper = path.join(root, 'scripts/codex-plus-reload-status.py');
@@ -155,6 +195,7 @@ test('managed CDP status helper validates host record and evaluates the sole man
       schema: 'smart-shadow.managed-codex-host/v1',
       port: httpPort,
       endpoint: `ws://127.0.0.1:${httpPort}/devtools/browser/test`,
+      nonce: 'fixture-managed-nonce',
     }),
   );
   process.env.CODEX_PLUS_TEST_WEBSOCKET_PORT = String(websocketPort);
@@ -185,7 +226,8 @@ test('managed CDP status helper fails closed for malformed host records', t => {
     [{schema: 'wrong', port: 1234, endpoint: 'ws://127.0.0.1:1234/devtools/browser/x'}, /schema/],
     [{schema: 'smart-shadow.managed-codex-host/v1', port: 1234, endpoint: 'ws://example.com:1234'}, /endpoint/],
     [{schema: 'smart-shadow.managed-codex-host/v1', port: 1234, endpoint: 'ws://127.0.0.1:9999/devtools/browser/x'}, /不一致/],
-    [{schema: 'smart-shadow.managed-codex-host/v1', port: 1234, endpoint: 'ws://127.0.0.1:1234/devtools/browser/x'}, /target/],
+    [{schema: 'smart-shadow.managed-codex-host/v1', port: 1234, endpoint: 'ws://127.0.0.1:1234/devtools/browser/x'}, /nonce/],
+    [{schema: 'smart-shadow.managed-codex-host/v1', port: 1234, endpoint: 'ws://127.0.0.1:1234/devtools/browser/x', nonce: 'test-nonce'}, /target/],
   ];
   for (const [record, expected] of cases) {
     writeFileSync(path.join(hostDir, 'host.json'), JSON.stringify(record));
@@ -194,6 +236,19 @@ test('managed CDP status helper fails closed for malformed host records', t => {
       env: {...process.env, HOME: home},
     });
     assert.equal(result.status, 1);
+    assert.match(result.stderr, expected);
+  }
+});
+
+test('managed CDP status helper fails closed for incomplete or conflicting role pages', t => {
+  const cases = [
+    ['single', /必须恰好为 2 个/u],
+    ['duplicate', /角色重复: secretary-office/u],
+    ['wrong_nonce', /角色或 nonce 参数无效/u],
+  ];
+  for (const [mode, expected] of cases) {
+    const result = runStatusFixture(t, mode);
+    assert.equal(result.status, 1, `${mode}: ${result.stdout}`);
     assert.match(result.stderr, expected);
   }
 });

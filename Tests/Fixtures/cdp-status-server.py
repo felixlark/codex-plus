@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 import json
+import os
 import socket
 import struct
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import ThreadingTCPServer
+
+NONCE = "fixture-managed-nonce"
 
 
 class WebSocketHandler(socketserver.BaseRequestHandler if False else object):
@@ -17,30 +20,50 @@ class ManagedHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/json/list":
-            body = json.dumps(
-                [
-                    {
-                        "type": "page",
-                        "url": "https://github.com/",
-                        "webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/page/other",
-                    },
-                    {
-                        "type": "page",
-                        "url": "app://-/index.html",
-                        "webSocketDebuggerUrl": (
-                            f"ws://localhost:{self.server.server_address[1]}"
-                            "/devtools/page/managed"
-                        ),
-                    },
-                ]
-            ).encode()
+            mode = os.environ.get("CDP_STATUS_TARGET_MODE", "valid")
+
+            def page(role, nonce=NONCE):
+                return {
+                    "type": "page",
+                    "url": (
+                        "app://-/index.html?"
+                        f"smart-shadow.managed-codex-role={role}"
+                        "&smart-shadow.managed-codex-nonce="
+                        f"{nonce}"
+                    ),
+                    "webSocketDebuggerUrl": (
+                        f"ws://localhost:{self.server.server_address[1]}"
+                        f"/devtools/page/{role}"
+                    ),
+                }
+
+            managed_pages = [page("secretary-office")]
+            if mode == "duplicate":
+                managed_pages.append(page("secretary-office"))
+            elif mode == "wrong_nonce":
+                managed_pages.append(
+                    page("supervisor-specialist", "wrong-nonce")
+                )
+            elif mode != "single":
+                managed_pages.append(page("supervisor-specialist"))
+            body = json.dumps([
+                {
+                    "type": "page",
+                    "url": "https://github.com/",
+                    "webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/page/other",
+                },
+                *managed_pages,
+            ]).encode()
             self.send_response(200)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
             return
-        if self.path == "/devtools/page/managed":
+        if self.path in {
+            "/devtools/page/secretary-office",
+            "/devtools/page/supervisor-specialist",
+        }:
             self._upgrade_to_websocket()
             return
         self.send_error(404)
@@ -92,7 +115,20 @@ class ManagedHandler(BaseHTTPRequestHandler):
                     {
                         "id": 1,
                         "result": {
-                            "result": {"value": {"installed": True, "version": "9.8.7"}}
+                            "result": {
+                                "value": {
+                                    "installed": True,
+                                    "version": "9.8.7",
+                                    "windowRole": {
+                                        "roleId": self.path.rsplit("/", 1)[-1],
+                                        "windowBindingId": (
+                                            NONCE
+                                            + "-"
+                                            + self.path.rsplit("/", 1)[-1]
+                                        ),
+                                    },
+                                }
+                            }
                         },
                     }
                 ).encode()
