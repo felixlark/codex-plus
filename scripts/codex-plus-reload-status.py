@@ -39,7 +39,7 @@ def read_host():
     if not isinstance(endpoint, str):
         fail("受管宿主 endpoint 无效")
     parsed = urlparse(endpoint)
-    if parsed.scheme != "ws" or parsed.hostname not in {"127.0.0.1", "localhost", "[::1]"}:
+    if parsed.scheme != "ws" or parsed.hostname not in {"127.0.0.1", "localhost", "::1", "[::1]"}:
         fail("受管宿主 endpoint 不是本机 WebSocket")
     if parsed.port != port:
         fail("受管宿主 endpoint 与 port 不一致")
@@ -49,7 +49,7 @@ def read_host():
 def targets(port):
     try:
         with urllib.request.urlopen(
-            f"http://localhost:{port}/json/list", timeout=2
+            f"http://127.0.0.1:{port}/json/list", timeout=2
         ) as response:
             values = json.load(response)
     except Exception as error:
@@ -62,7 +62,14 @@ def targets(port):
     if len(main_pages) != 1:
         fail("受管主页面不唯一")
     websocket = main_pages[0].get("webSocketDebuggerUrl")
-    if not isinstance(websocket, str) or not websocket.startswith("ws://127.0.0.1:"):
+    if not isinstance(websocket, str):
+        fail("受管主页面 WebSocket 地址无效")
+    parsed = urlparse(websocket)
+    if (
+        parsed.scheme != "ws" or
+        parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or
+        parsed.port != port
+    ):
         fail("受管主页面 WebSocket 地址无效")
     return websocket
 
@@ -112,7 +119,8 @@ def recv_frame(socket):
 
 def evaluate(websocket, expression):
     parsed = urlparse(websocket)
-    socket = socket_module.create_connection((parsed.hostname, parsed.port), timeout=3)
+    host = "127.0.0.1" if parsed.hostname in {"localhost", "[::1]"} else parsed.hostname
+    socket = socket_module.create_connection((host, parsed.port), timeout=3)
     key = base64.b64encode(os.urandom(16)).decode("ascii")
     request = (
         f"GET {parsed.path} HTTP/1.1\r\n"

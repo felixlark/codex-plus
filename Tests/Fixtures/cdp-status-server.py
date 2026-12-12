@@ -1,34 +1,64 @@
 #!/usr/bin/env python3
-import base64
 import json
-import os
-import socketserver
+import socket
 import struct
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler
-import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import ThreadingTCPServer
 
 
-class WebSocketHandler(socketserver.BaseRequestHandler):
-    def handle(self):
+class WebSocketHandler(socketserver.BaseRequestHandler if False else object):
+    pass
+
+
+class ManagedHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        if self.path == "/json/list":
+            body = json.dumps(
+                [
+                    {
+                        "type": "page",
+                        "url": "https://github.com/",
+                        "webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/page/other",
+                    },
+                    {
+                        "type": "page",
+                        "url": "app://-/index.html",
+                        "webSocketDebuggerUrl": (
+                            f"ws://localhost:{self.server.server_address[1]}"
+                            "/devtools/page/managed"
+                        ),
+                    },
+                ]
+            ).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/devtools/page/managed":
+            self._upgrade_to_websocket()
+            return
+        self.send_error(404)
+
+    def _upgrade_to_websocket(self):
+        self.wfile.write(
+            b"HTTP/1.1 101 Switching Protocols\r\n"
+            b"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+        )
+        self.wfile.flush()
+        self.connection.settimeout(2)
         data = b""
         upgraded = False
         while True:
-            chunk = self.request.recv(4096)
+            chunk = self.connection.recv(4096)
             if not chunk:
                 return
             data += chunk
-            if not upgraded:
-                marker = data.find(b"\r\n\r\n")
-                if marker == -1:
-                    continue
-                data = data[marker + 4 :]
-                upgraded = True
-                self.request.sendall(
-                    b"HTTP/1.1 101 Switching Protocols\r\n"
-                    b"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
-                )
             while len(data) >= 2:
                 opcode = data[0] & 0x0F
                 masked = bool(data[1] & 0x80)
@@ -53,82 +83,46 @@ class WebSocketHandler(socketserver.BaseRequestHandler):
                 if len(data) < offset + length:
                     break
                 raw = data[offset : offset + length]
+                data = data[offset + length :]
                 if masked:
                     raw = bytes(byte ^ mask[index % 4] for index, byte in enumerate(raw))
-                data = data[offset + length :]
-                if opcode != 0x1:
-                    continue
-                payload = raw.decode("utf-8", "replace")
-                if "Runtime.evaluate" not in payload:
+                if opcode != 0x1 or b"Runtime.evaluate" not in raw:
                     continue
                 body = json.dumps(
                     {
                         "id": 1,
                         "result": {
-                            "result": {
-                                "value": {"installed": True, "version": "9.8.7"}
-                            }
+                            "result": {"value": {"installed": True, "version": "9.8.7"}}
                         },
                     }
                 ).encode()
-                if len(body) < 126:
-                    header = bytes([0x81, len(body)])
-                else:
-                    header = bytes([0x81, 126]) + struct.pack("!H", len(body))
-                self.request.sendall(header + body)
-
-
-class TargetsHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path != "/json/list":
-            self.send_error(404)
-            return
-        body = json.dumps(
-            [
-                {
-                    "type": "page",
-                    "url": "https://github.com/",
-                    "webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/page/other",
-                },
-                {
-                    "type": "page",
-                    "url": "app://-/index.html",
-                    "webSocketDebuggerUrl": (
-                        f"ws://127.0.0.1:{self.server.socket_server.server_address[1]}"
-                        "/devtools/page/managed"
-                    ),
-                },
-            ]
-        ).encode()
-        self.send_response(200)
-        self.send_header("content-type", "application/json")
-        self.send_header("content-length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+                header = (
+                    bytes([0x81, len(body)])
+                    if len(body) < 126
+                    else bytes([0x81, 126]) + struct.pack("!H", len(body))
+                )
+                self.wfile.write(header + body)
+                self.wfile.flush()
 
     def log_message(self, *args):
         return
 
 
-class ThreadingServer(socketserver.ThreadingTCPServer):
+class Server(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
 
 def main():
-    port_file = sys.argv[1]
-    server = ThreadingServer(("127.0.0.1", 0), TargetsHandler)
-    server.socket_server = ThreadingServer(("127.0.0.1", 0), WebSocketHandler)
-    with open(port_file, "w", encoding="utf-8") as handle:
-        handle.write(str(server.server_address[1]))
-    threading.Thread(target=server.socket_server.serve_forever, daemon=True).start()
+    server = Server(("127.0.0.1", 0), ManagedHandler)
+    with open(sys.argv[1], "w", encoding="utf-8") as handle:
+        handle.write(f"{server.server_address[1]}:{server.server_address[1]}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
-        server.socket_server.server_close()
 
 
 if __name__ == "__main__":

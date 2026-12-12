@@ -1775,7 +1775,7 @@
 })()
 ;
 (() => {
-  const VERSION = "1.7.10";
+  const VERSION = "1.7.11";
   const old = globalThis.__codexPlusSkill;
   old?.dispose?.();
   try {
