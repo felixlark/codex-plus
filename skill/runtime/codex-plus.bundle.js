@@ -1775,7 +1775,14 @@
 })()
 ;
 (() => {
-  const VERSION = "1.7.12";
+  const VERSION = "1.8.0";
+  const WINDOW_ROLE_SCHEMA = 1;
+  const WINDOW_ROLE_IDS = Object.freeze({
+    "secretary-office": {label: "秘书办公室", glyph: "密"},
+    "supervisor-specialist": {label: "主管与专员", glyph: "管"},
+  });
+  const WINDOW_ROLE_STORAGE_KEY = "codex-plus.window-role.v1";
+  const ROLE_SECTION_STORAGE_KEY = "codex-plus.window-role-sections.v1";
   const old = globalThis.__codexPlusSkill;
   old?.dispose?.();
   try {
@@ -1835,6 +1842,18 @@
   let issueNavigationState = null;
   let issueNavigationKey = null;
   let issueNavigationGeneration = 0;
+  let windowRole = null;
+  let windowRoleSequence = 0;
+  let windowRoleInitialization = null;
+  let windowRoleSectionListener = null;
+  let sectionGuardObserver = null;
+  let sectionGuardTimer = null;
+  let sectionGuardGeneration = 0;
+  let sectionRestoreDepth = 0;
+  let sectionOwnClickUntil = 0;
+  let sectionOwnClickSequence = 0;
+  let supervisorRetryPending = false;
+  const roleSectionSnapshots = new Map();
   let localHomeDirectoryPromise = null;
   let appServerRequestSequence = 0;
   let appServerMessageListener = null;
@@ -1895,6 +1914,614 @@
       notice?.remove();
       notice = null;
     }, 5000);
+  }
+
+  function readWindowRoleProfile() {
+    try {
+      const raw = globalThis.localStorage?.getItem(WINDOW_ROLE_STORAGE_KEY);
+      const value = raw ? JSON.parse(raw) : null;
+      return value && typeof value === "object" && !Array.isArray(value)
+        ? value
+        : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function writeWindowRoleProfile(profile) {
+    try {
+      globalThis.localStorage?.setItem(
+        WINDOW_ROLE_STORAGE_KEY,
+        JSON.stringify(profile)
+      );
+    } catch {}
+  }
+
+  function normalizeWindowRole(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const {schemaVersion, roleId, windowBindingId} = value;
+    if (schemaVersion !== WINDOW_ROLE_SCHEMA) return null;
+    if (!Object.hasOwn(WINDOW_ROLE_IDS, roleId)) return null;
+    if (typeof windowBindingId !== "string" || !windowBindingId.trim()) {
+      return null;
+    }
+    return {
+      schemaVersion: WINDOW_ROLE_SCHEMA,
+      roleId,
+      windowBindingId: windowBindingId.trim(),
+      label: WINDOW_ROLE_IDS[roleId].label,
+    };
+  }
+
+  function injectedWindowRole() {
+    for (const name of [
+      "__smartShadowCodexWindowRole",
+      "__smartShadowWindowRole",
+    ]) {
+      if (Object.hasOwn(globalThis, name)) {
+        return globalThis[name];
+      }
+    }
+    return null;
+  }
+
+  function roleSections(roleId) {
+    try {
+      const raw = globalThis.localStorage?.getItem(ROLE_SECTION_STORAGE_KEY);
+      const value = raw ? JSON.parse(raw) : null;
+      return value && typeof value === "object" && !Array.isArray(value)
+        ? (value[roleId] ?? {})
+        : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveRoleSections(roleId, values) {
+    if (!roleId || !values || typeof values !== "object") return;
+    let all = {};
+    try {
+      const raw = globalThis.localStorage?.getItem(ROLE_SECTION_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        all = parsed;
+      }
+    } catch {}
+    all[roleId] = {...values};
+    try {
+      globalThis.localStorage?.setItem(
+        ROLE_SECTION_STORAGE_KEY,
+        JSON.stringify(all)
+      );
+    } catch {}
+    roleSectionSnapshots.set(roleId, {...values});
+  }
+
+  function profileForWindowRole() {
+    return roleSections(windowRole?.roleId);
+  }
+
+  function roleMarker() {
+    return document.documentElement?.dataset?.codexPlusWindowRole ?? null;
+  }
+
+  function windowRoleStatus() {
+    return windowRole
+      ? {
+        status: "bound",
+        schemaVersion: windowRole.schemaVersion,
+        roleId: windowRole.roleId,
+        windowBindingId: windowRole.windowBindingId,
+        label: windowRole.label,
+        marker: roleMarker(),
+        sections: roleSections(windowRole.roleId),
+        initialization: windowRoleInitialization
+          ? {...windowRoleInitialization}
+          : null,
+      }
+      : {status: "invalid", schemaVersion: null, roleId: null,
+        windowBindingId: null, label: null, marker: roleMarker(),
+        sections: {}, initialization: null};
+  }
+
+  function mountWindowRoleBadge() {
+    document.documentElement.dataset.codexPlusWindowRole = windowRole.roleId;
+    let badge = document.querySelector?.(
+      '[data-codex-plus-window-role-badge="true"]'
+    );
+    if (!badge) {
+      badge = document.createElement("div");
+      badge.dataset.codexPlusWindowRoleBadge = "true";
+      badge.style.cssText =
+        "position:fixed;right:12px;top:12px;z-index:2147483646;" +
+        "width:28px;height:28px;border-radius:9px;display:flex;" +
+        "align-items:center;justify-content:center;font:600 13px system-ui;" +
+        "color:var(--color-text-primary,CanvasText);" +
+        "background:var(--color-surface,Canvas);" +
+        "border:1px solid var(--color-border-default,gray);";
+      badge.setAttribute("aria-hidden", "true");
+      (document.body ?? document.documentElement).append(badge);
+    }
+    badge.textContent = WINDOW_ROLE_IDS[windowRole.roleId].glyph;
+    badge.title = windowRole.label;
+    badge.setAttribute("aria-label", windowRole.label);
+  }
+
+  function sectionSnapshot() {
+    const sections = [...document.querySelectorAll?.(
+      "[data-app-action-sidebar-section]"
+    ) ?? []];
+    const builtin = {};
+    const sectionHeadingToKey = {
+      Pinned: "pinned",
+      Departments: "departments",
+      Projects: "projects",
+      Recents: "recents",
+    };
+    for (const section of sections) {
+      const heading = section.getAttribute(
+        "data-app-action-sidebar-section-heading"
+      )?.trim();
+      const key = sectionHeadingToKey[heading];
+      if (!key) continue;
+      const toggle = section.querySelector?.(
+        "[data-app-action-sidebar-section-toggle]"
+      );
+      const collapsed = section.getAttribute(
+        "data-app-action-sidebar-section-collapsed"
+      );
+      const expanded = toggle?.getAttribute?.("aria-expanded");
+      const visible = [...section.querySelectorAll?.('[role="list"]') ?? []]
+        .some(list => visibleHeight(list) > 0);
+      if (visible) builtin[key] = false;
+      else if (expanded === "false" || collapsed === "true") builtin[key] = true;
+      else if (expanded === "true" || collapsed === "false") builtin[key] = false;
+    }
+    const project = {};
+    for (const container of document.querySelectorAll?.(
+      "[data-app-action-sidebar-project-row][data-app-action-sidebar-project-id]"
+    ) ?? []) {
+      const id = container.getAttribute("data-app-action-sidebar-project-id");
+      if (!id) continue;
+      const list = document.querySelector?.(
+        `[data-app-action-sidebar-project-list-id="${id}"]`
+      );
+      const visible = list ? visibleHeight(list) > 0 : null;
+      if (visible !== null) project[id] = visible;
+      else if (container.getAttribute("aria-expanded") === "false") project[id] = false;
+      else if (container.getAttribute("aria-expanded") === "true") project[id] = true;
+    }
+    return {builtin, project};
+  }
+
+  function contentVisibleForSection(section) {
+    if (!section) return null;
+    const collapsed = section.getAttribute(
+      "data-app-action-sidebar-section-collapsed"
+    ) === "true";
+    if (collapsed) return false;
+    for (const list of section.querySelectorAll?.('[role="list"]') ?? []) {
+      if (visibleHeight(list) > 0) return true;
+    }
+    return visibleHeight(section) > 0;
+  }
+
+  function contentVisibleForProject(row) {
+    if (!row) return null;
+    const id = row.getAttribute("data-app-action-sidebar-project-id");
+    if (!id) return null;
+    const list = document.querySelector?.(
+      `[data-app-action-sidebar-project-list-id="${id}"]`
+    );
+    if (!list) return null;
+    return visibleHeight(list) > 0;
+  }
+
+  function sectionListForHeading(heading, key) {
+    const sections = [...document.querySelectorAll?.(
+      "[data-app-action-sidebar-section]"
+    ) ?? []].filter(section =>
+      section.getAttribute(
+        "data-app-action-sidebar-section-heading"
+      )?.trim() === heading
+    );
+    if (sections.length !== 1) return {section: null, reason: `ambiguous-${key}`};
+    return {section: sections[0], reason: ""};
+  }
+
+  function visibleHeight(element) {
+    if (!element?.isConnected && element !== document.body) return 0;
+    const rect = element?.getBoundingClientRect?.();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return 0;
+    const style = getComputedStyle(element);
+    if (style.display === "none" || style.visibility === "hidden" ||
+        style.visibility === "collapse" ||
+        Number.parseFloat(style.opacity) === 0) return 0;
+    return rect.height;
+  }
+
+  function sectionContentVisible(section) {
+    const heading = section?.getAttribute?.(
+      "data-app-action-sidebar-section-heading"
+    )?.trim();
+    if (!section || !heading) return null;
+    const keyByHeading = {
+      Pinned: "pinned",
+      Departments: "departments",
+      Projects: "projects",
+      Recents: "recents",
+    };
+    const key = keyByHeading[heading];
+    if (!key) return null;
+    const target = sectionSnapshot().builtin[key];
+    if (typeof target !== "boolean") return null;
+    return target ? 0 : visibleHeight(section);
+  }
+
+  function applyRoleSectionSnapshot() {
+    if (!windowRole) return;
+    const saved = roleSections(windowRole.roleId);
+    sectionRestoreDepth += 1;
+    const headingToKey = {
+      Pinned: "pinned",
+      Departments: "departments",
+      Projects: "projects",
+      Recents: "recents",
+    };
+    for (const section of document.querySelectorAll?.(
+      "[data-app-action-sidebar-section]"
+    ) ?? []) {
+      const heading = section.getAttribute(
+        "data-app-action-sidebar-section-heading"
+      )?.trim();
+      const key = headingToKey[heading];
+      const collapsed = saved.builtin?.[key];
+      if (!key || typeof collapsed !== "boolean") continue;
+      const listed = sectionListForHeading(heading, key);
+      if (!listed.section) continue;
+      const state = listed.section.getAttribute(
+        "data-app-action-sidebar-section-collapsed"
+      );
+      if (state !== String(collapsed)) {
+        listed.section.setAttribute(
+          "data-app-action-sidebar-section-collapsed",
+          String(collapsed)
+        );
+      }
+      const toggle = section.querySelector?.(
+        "[data-app-action-sidebar-section-toggle]"
+      );
+      const expanded = String(!collapsed);
+      if (toggle?.getAttribute?.("aria-expanded") !== expanded) {
+        toggle?.setAttribute?.("aria-expanded", expanded);
+      }
+      for (const list of listed.section.querySelectorAll?.('[role="list"]') ?? []) {
+        list.dataset.codexPlusRoleCollapsed = String(collapsed);
+        list.setAttribute("aria-hidden", String(collapsed));
+        list.style.setProperty(
+          "display",
+          collapsed ? "none" : "",
+          "important"
+        );
+      }
+    }
+    for (const container of document.querySelectorAll?.(
+      "[data-sidebar-project-container-id]"
+    ) ?? []) {
+      const key = container.getAttribute("data-sidebar-project-container-id");
+      const id = String(key ?? "").replace(/^project:/u, "");
+      const expanded = saved.project?.[id] ?? saved.project?.[key];
+      if (typeof expanded !== "boolean") continue;
+      const row = container.querySelector?.(
+        "[data-app-action-sidebar-project-row][data-app-action-sidebar-project-id]"
+      );
+      row?.setAttribute("aria-expanded", String(expanded));
+      row?.setAttribute(
+        "data-app-action-sidebar-project-collapsed",
+        String(!expanded)
+      );
+      const list = document.querySelector?.(
+        `[data-app-action-sidebar-project-list-id="${id}"]`
+      );
+      if (!list) continue;
+      list.setAttribute("aria-hidden", String(!expanded));
+      list.style.setProperty(
+        "display",
+        expanded ? "" : "none",
+        "important"
+      );
+    }
+    sectionRestoreDepth -= 1;
+  }
+
+  function handleSidebarClick(event) {
+    if (!windowRole) return;
+    const toggle = event.target?.closest?.(
+      "[data-app-action-sidebar-section-toggle]"
+    );
+    const row = event.target?.closest?.(
+      "[data-app-action-sidebar-project-row][data-app-action-sidebar-project-id]"
+    );
+    if (toggle) {
+      const clickSequence = ++sectionOwnClickSequence;
+      sectionOwnClickUntil = Number.POSITIVE_INFINITY;
+      queueMicrotask(() => {
+        const section = toggle.closest("[data-app-action-sidebar-section]");
+        const heading = section?.getAttribute?.(
+          "data-app-action-sidebar-section-heading"
+        )?.trim();
+        const key = {
+          Pinned: "pinned",
+          Departments: "departments",
+          Projects: "projects",
+          Recents: "recents",
+        }[heading];
+        const values = sectionSnapshot();
+        if (key && section) {
+          const contentVisible = contentVisibleForSection(section);
+          if (contentVisible !== null) values.builtin[key] = !contentVisible;
+        }
+        saveRoleSections(windowRole.roleId, values);
+        releaseSectionOwnClick(clickSequence);
+      });
+      return;
+    }
+    if (row) {
+      const clickSequence = ++sectionOwnClickSequence;
+      sectionOwnClickUntil = Number.POSITIVE_INFINITY;
+      queueMicrotask(() => {
+        const values = sectionSnapshot();
+        const id = row.getAttribute("data-app-action-sidebar-project-id");
+        const visible = contentVisibleForProject(row);
+        if (id && visible !== null) values.project[id] = visible;
+        saveRoleSections(windowRole.roleId, values);
+        releaseSectionOwnClick(clickSequence);
+      });
+    }
+  }
+
+  function releaseSectionOwnClick(clickSequence = sectionOwnClickSequence) {
+    if (clickSequence !== sectionOwnClickSequence) return;
+    sectionOwnClickUntil = 0;
+  }
+
+  function installRoleSectionIsolation() {
+    if (windowRoleSectionListener) return;
+    windowRoleSectionListener = handleSidebarClick;
+    document.addEventListener(
+      "click",
+      windowRoleSectionListener,
+      true
+    );
+    if (typeof MutationObserver === "function" && sectionGuardObserver === null) {
+      sectionGuardObserver = new MutationObserver(() => {
+        if (!windowRole || sectionRestoreDepth > 0 ||
+            Date.now() < sectionOwnClickUntil) return;
+        clearTimeout(sectionGuardTimer);
+        sectionGuardTimer = setTimeout(() => {
+          sectionGuardTimer = null;
+          if (!windowRole || sectionRestoreDepth > 0 ||
+              Date.now() < sectionOwnClickUntil) return;
+          const expected = roleSections(windowRole.roleId);
+          const actual = sectionSnapshot();
+          if (JSON.stringify(expected) === JSON.stringify(actual)) return;
+          sectionGuardGeneration += 1;
+          applyRoleSectionSnapshot();
+        }, 0);
+      });
+      sectionGuardObserver.observe(document.documentElement, {
+        subtree: true,
+        attributes: true,
+        attributeFilter: [
+          "data-app-action-sidebar-section-collapsed",
+          "aria-expanded",
+          "aria-hidden",
+          "data-app-action-sidebar-project-collapsed",
+          "data-codex-plus-role-collapsed",
+          "data-codex-plus-role-expanded",
+        ],
+        childList: true,
+      });
+    }
+  }
+
+  function roleLayoutState() {
+    const profile = readWindowRoleProfile();
+    return profile.roles?.[windowRole.roleId]?.layout ?? {};
+  }
+
+  function rememberRoleLayout(patch) {
+    const profile = readWindowRoleProfile();
+    const roles = profile.roles && typeof profile.roles === "object"
+      ? profile.roles
+      : {};
+    const role = roles[windowRole.roleId] ?? {};
+    roles[windowRole.roleId] = {
+      ...role,
+      layout: {...(role.layout ?? {}), ...patch},
+    };
+    writeWindowRoleProfile({...profile, roles});
+  }
+
+  function clearOwnedWindowRoleBadges() {
+    for (const badge of document.querySelectorAll?.(
+      '[data-codex-plus-window-role-badge="true"]'
+    ) ?? []) {
+      badge.remove();
+    }
+  }
+
+  function sideChatCount() {
+    return sideChatTabs().length;
+  }
+
+  function triggerSidePane() {
+    window.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "t",
+      code: "KeyT",
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    }));
+  }
+
+  function currentTaskIdentityForRole() {
+    const title = document.title.trim();
+    const ids = visibleMainThreadIDs();
+    if (ids.length > 1) return null;
+    const threadId = ids[0] ?? currentActivityThreadID(title);
+    if (!threadId) return null;
+    return {title, threadId};
+  }
+
+  async function resolveRoleIssueTarget(identity) {
+    const binding = await issueBindingForThread(
+      identity.threadId,
+      identity.title,
+      true
+    );
+    if (!binding.target) return binding;
+    const target = binding.target;
+    return {
+      target: {
+        role: "specialist",
+        kind: "issue",
+        source: "window-role-title-binding",
+        subject: `Issue #${target.issueNumber}`,
+        repositoryPath: target.repositoryPath,
+        issueNumber: target.issueNumber,
+        targetURL: target.url,
+        url: target.url,
+        tabLabel: null,
+      },
+      reason: null,
+    };
+  }
+
+  async function initializeSupervisorLayout() {
+    const state = roleLayoutState();
+    if (state.initialized) {
+      windowRoleInitialization = {
+        status: "restored",
+        sidePane: state.sidePane ?? null,
+        issue: state.issueURL ?? null,
+      };
+      return;
+    }
+    if (sideChatCount() > 0) {
+      rememberRoleLayout({initialized: true, sidePane: "existing"});
+      windowRoleInitialization = {status: "preserved", sidePane: "existing", issue: null};
+      return;
+    }
+    const identity = currentTaskIdentityForRole();
+    if (!identity) {
+      windowRoleInitialization = {status: "waiting", reason: "thread-binding-ambiguous"};
+      return;
+    }
+    const resolution = await resolveRoleIssueTarget(identity);
+    if (!resolution.target) {
+      windowRoleInitialization = {
+        status: "blocked",
+        reason: resolution.reason,
+        threadId: identity.threadId,
+      };
+      return;
+    }
+    const opened = await ensureIssueTabForRole(resolution.target, identity);
+    if (!opened) {
+      windowRoleInitialization = {
+        status: "blocked",
+        reason: "layout-readback-failed",
+        threadId: identity.threadId,
+      };
+      return;
+    }
+    rememberRoleLayout({
+      initialized: true,
+      sidePane: 1,
+      issueURL: resolution.target.targetURL,
+      windowBindingId: windowRole.windowBindingId,
+    });
+    windowRoleInitialization = {
+      status: "initialized",
+      sidePane: 1,
+      issue: resolution.target.targetURL,
+    };
+    return;
+  }
+
+  async function ensureIssueTabForRole(target, identity) {
+    triggerSidePane();
+    const task = {
+      ...target,
+      taskTitle: identity.title,
+      threadId: identity.threadId,
+      phase: "pending",
+      lastResult: null,
+    };
+    issueNavigationKey = `${identity.threadId}\n${identity.title}`;
+    issueNavigationTask = task;
+    issueNavigationState = task;
+    await ensureIssueTab(task);
+    if (disposed || issueNavigationTask !== task || task.phase !== "opened") {
+      return false;
+    }
+    const matches = issueTabCandidateState(task).matches;
+    return matches.length === 1 && sideChatCount() === 1;
+  }
+
+  function retryPendingSupervisorLayout() {
+    if (!windowRole || windowRole.roleId !== "supervisor-specialist") return;
+    if (roleLayoutState().initialized) return;
+    if (!["waiting", "blocked"].includes(
+      windowRoleInitialization?.status
+    )) return;
+    const identity = currentTaskIdentityForRole();
+    if (!identity || !visibleMainThreadIDs().includes(identity.threadId)) return;
+    if (supervisorRetryPending) return;
+    supervisorRetryPending = true;
+    setTimeout(() => {
+      supervisorRetryPending = false;
+      if (!windowRole || roleLayoutState().initialized) return;
+      const current = currentTaskIdentityForRole();
+      if (!current || current.threadId !== identity.threadId) return;
+      void initializeSupervisorLayout();
+    }, 50);
+  }
+
+  function applyWindowRole(announce = true) {
+    const next = normalizeWindowRole(injectedWindowRole());
+    const previous = windowRole;
+    if (!next) {
+      windowRole = null;
+      delete document.documentElement?.dataset?.codexPlusWindowRole;
+      clearOwnedWindowRoleBadges();
+      if (announce) notify("窗口角色无效：需要 Smart Shadow 注入严格角色对象");
+      return;
+    }
+    const changed = !previous ||
+      previous.roleId !== next.roleId ||
+      previous.windowBindingId !== next.windowBindingId;
+    const sequenceChanged = windowRoleSequence === 0 ||
+      roleLayoutState().initialized === true;
+    windowRole = next;
+    mountWindowRoleBadge();
+    installRoleSectionIsolation();
+    if (Object.keys(roleSections(next.roleId)).length === 0) {
+      saveRoleSections(next.roleId, sectionSnapshot());
+    }
+    applyRoleSectionSnapshot();
+    windowRoleSequence += 1;
+    const sequence = windowRoleSequence;
+    if (next.roleId === "secretary-office") {
+      windowRoleInitialization = {status: "not-required"};
+      return;
+    }
+    if (!changed && !sequenceChanged) return;
+    void initializeSupervisorLayout().then(() => {
+      if (disposed || sequence !== windowRoleSequence) return;
+      schedule();
+    });
   }
 
   function openSettings() {
@@ -2320,6 +2947,9 @@
   }
 
   function visibleMainThreadIDs() {
+    if (typeof globalThis.__codexPlusVisibleMainThreadIDs === "function") {
+      return globalThis.__codexPlusVisibleMainThreadIDs();
+    }
     const mainIDs = [];
     const unclassifiedIDs = [];
     for (const host of [...document.querySelectorAll(
@@ -2829,13 +3459,15 @@
     return localHomeDirectoryPromise;
   }
 
-  async function issueBindingForThread(threadId, title) {
+  async function issueBindingForThread(threadId, title, useAdapter = false) {
     if (!threadID(threadId)) {
       return {target: null, reason: "thread-binding-invalid"};
     }
     let home;
     try {
-      home = await localHomeDirectory();
+      home = useAdapter
+        ? await roleLocalHomeDirectory()
+        : await localHomeDirectory();
     } catch {
       return {target: null, reason: "local-home-unavailable"};
     }
@@ -2844,11 +3476,17 @@
     }
     let result;
     try {
-      result = await appServerRequest("fs/readFile", {
+      result = await (useAdapter
+        ? appServerAdapterRequest("fs/readFile", {
+          path:
+            `${home}/Library/Application Support/codex-turn-close-hook/` +
+            `title-bindings/${threadId}.json`,
+        })
+        : appServerRequest("fs/readFile", {
         path:
           `${home}/Library/Application Support/codex-turn-close-hook/` +
           `title-bindings/${threadId}.json`,
-      });
+      }));
     } catch (error) {
       return {
         target: null,
@@ -2884,6 +3522,28 @@
     return target
       ? {target, reason: null}
       : {target: null, reason: "issue-binding-invalid"};
+  }
+
+  async function roleLocalHomeDirectory() {
+    const result = await appServerAdapterRequest("config/read", {
+      includeLayers: true,
+    });
+    const userLayer = result?.layers?.find(layer =>
+      layer?.name?.type === "user" &&
+      typeof layer.name.file === "string"
+    );
+    const match =
+      /^(\/(?:Users|home)\/[^/]+)\/\.codex\/config\.toml$/u
+        .exec(userLayer?.name?.file ?? "");
+    return match?.[1] ?? null;
+  }
+
+  function appServerAdapterRequest(method, params = {}) {
+    const adapter = globalThis.__codexPlusAppServerAdapter;
+    if (typeof adapter?.request !== "function") {
+      return Promise.reject(new Error("app_server_adapter_unavailable"));
+    }
+    return adapter.request(method, params, {hostId: "local"});
   }
 
   function listIssueTarget(role, source, subject, repositoryPath) {
@@ -4307,6 +4967,7 @@
   function schedule() {
     if (queued || disposed) return;
     queued = true;
+    retryPendingSupervisorLayout();
     queueMicrotask(mount);
   }
 
@@ -4399,6 +5060,7 @@
     issueNavigationState = null;
     issueNavigationKey = null;
     issueNavigationGeneration += 1;
+    clearOwnedWindowRoleBadges();
     localHomeDirectoryPromise = null;
     if (appServerMessageListener) {
       window.removeEventListener("message", appServerMessageListener);
@@ -4423,6 +5085,18 @@
     notice = null;
     window.removeEventListener("popstate", schedule);
     window.removeEventListener("codex-plus-route", schedule);
+    window.removeEventListener(
+      "codex-plus-window-role",
+      handleWindowRoleChange
+    );
+    if (windowRoleSectionListener) {
+      document.removeEventListener("click", windowRoleSectionListener, true);
+      windowRoleSectionListener = null;
+    }
+    sectionGuardObserver?.disconnect();
+    sectionGuardObserver = null;
+    clearTimeout(sectionGuardTimer);
+    sectionGuardTimer = null;
     if (globalThis.__codexPlusSkill === api) {
       delete globalThis.__codexPlusSkill;
     }
@@ -4439,8 +5113,17 @@
     schedule();
   }
 
+  function handleWindowRoleChange() {
+    applyWindowRole();
+    schedule();
+  }
+
   const api = {
     version: VERSION,
+    applyWindowRole() {
+      applyWindowRole();
+      return windowRoleStatus();
+    },
     status() {
       const phase = !settingsButton || !snakeButton
         ? "waiting-for-sidebar"
@@ -4477,14 +5160,34 @@
             ) ?? issueNavigationTask.tabLabel,
           }
           : issueNavigationState,
+        windowRole: windowRoleStatus(),
       };
     },
     dispose,
   };
   globalThis.__codexPlusSkill = api;
+  applyWindowRole(false);
+  globalThis.__codexPlusWindowRoleProfile = profileForWindowRole;
+  globalThis.__codexPlusRoleNavigationState = () => issueNavigationState;
+  globalThis.__codexPlusRoleSectionStatus = () => ({
+    sections: roleSections(windowRole?.roleId),
+    guardGeneration: sectionGuardGeneration,
+    restoreDepth: sectionRestoreDepth,
+    ownClickUntil: sectionOwnClickUntil,
+    status: windowRole ? windowRoleStatus() : {status: "invalid"},
+    adapter: {
+      nativeLayoutBridge: Boolean(globalThis.__codexPlusSidebarLayout),
+      productionFallback: true,
+      source: "codex-plus-skill/runtime/codex-plus.js",
+    },
+  });
   (document.head ?? document.documentElement).append(style);
   window.addEventListener("popstate", schedule);
   window.addEventListener("codex-plus-route", routeChanged);
+  window.addEventListener(
+    "codex-plus-window-role",
+    handleWindowRoleChange
+  );
   newTaskClickListener = handleNewTaskClick;
   document.addEventListener("click", newTaskClickListener, true);
   activityTaskClickListener = handleActivityTaskClick;

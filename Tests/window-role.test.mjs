@@ -1,0 +1,366 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+
+const root = path.resolve(import.meta.dirname, '..');
+const manifest = JSON.parse(
+  readFileSync(path.join(root, 'skill/manifest.json'), 'utf8'),
+);
+const RUNTIME = readFileSync(
+  path.join(root, 'skill/runtime/codex-plus.js'),
+  'utf8',
+).replaceAll('"__CODEX_PLUS_VERSION__"', JSON.stringify(manifest.version));
+const FIXTURE = `
+  <div data-sidebar-navigation-root="true">
+    <nav role="navigation"></nav>
+    <div class="relative z-20 shrink-0"><div class="flex items-center h-toolbar gap-2 px-row-x">
+      <div class="min-w-0 flex-1"><div class="flex min-w-0 flex-1 items-center gap-0 sidebar-item">
+        <div class="flex min-w-0 flex-1 justify-center">
+          <button type="button" aria-label="Open profile menu" aria-haspopup="menu" data-size="lg">
+            <span><img width="24" height="24"></span>
+          </button>
+        </div>
+      </div></div>
+      <div class="flex items-center empty:hidden gap-1 pe-row-x">
+        <button type="button" aria-label="Usage" aria-haspopup="menu"
+          data-color="secondary" data-variant="ghost" data-size="md">
+          <span><svg width="20" height="20"></svg></span>
+        </button>
+      </div>
+    </div></div>
+  </div>
+`;
+
+function roleWindow(name) {
+  const values = new Map();
+  const storage = {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: key => values.delete(key),
+  };
+  const state = {
+    name,
+    role: null,
+    sideChatCount: 0,
+    issueOpens: [],
+    bindings: {
+      '00000000-0000-4000-8000-000000000112': {
+        thread_id: '00000000-0000-4000-8000-000000000112',
+        title: '专员 #112｜双窗口角色适配',
+        issue: 'https://github.com/felixlark/codex-plus/issues/112',
+      },
+    },
+  };
+  const document = {
+    documentElement: {append() {}, dataset: {}},
+    head: {append() {}},
+    title: '专员 #112｜双窗口角色适配',
+    body: {append() {}},
+    addEventListener(type, listener) {
+      documentListeners[type] ??= [];
+      documentListeners[type].push(listener);
+    },
+    removeEventListener(type, listener) {
+      for (const item of documentListeners[type] ?? []) {
+        if (item === listener) documentListeners[type].splice(
+          documentListeners[type].indexOf(item), 1
+        );
+      }
+    },
+    querySelector: () => null,
+    querySelectorAll(selector) {
+      if (selector.includes('data-sidebar-navigation-root')) {
+        return [{querySelectorAll: () => []}];
+      }
+      return [];
+    },
+    addEventListener() {},
+    createElement(tag) {
+      return {
+        tag,
+        style: {},
+        dataset: {},
+        children: [],
+        attributes: {},
+        classList: {contains: () => false},
+        setAttribute(key, value) { this.attributes[key] = value; },
+        getAttribute(key) { return this.attributes[key] ?? null; },
+        append(...items) { this.children.push(...items); },
+        prepend(item) { this.children.unshift(item); },
+        after() {},
+        remove() {},
+        closest: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        getBoundingClientRect: () => ({x: 0, y: 0, width: 20, height: 20}),
+      };
+    },
+  };
+  const documentListeners = {};
+  document.addEventListener = (type, listener) => {
+    documentListeners[type] ??= [];
+    documentListeners[type].push(listener);
+  };
+  document.removeEventListener = (type, listener) => {
+    for (const item of documentListeners[type] ?? []) {
+      if (item === listener) documentListeners[type].splice(
+        documentListeners[type].indexOf(item), 1
+      );
+    }
+  };
+  const globals = {
+    crypto: {randomUUID: () => `${name}-${values.size + 1}`},
+    localStorage: storage,
+    sessionStorage: storage,
+    location: {href: 'http://localhost/'},
+    MutationObserver: class { observe() {} disconnect() {} },
+    navigator: {locks: null},
+    setTimeout,
+    clearTimeout,
+    queueMicrotask,
+    requestAnimationFrame: callback => setTimeout(callback, 0),
+    atob: globalThis.atob,
+    TextDecoder: globalThis.TextDecoder,
+    MessageEvent: globalThis.MessageEvent,
+    Event: globalThis.Event,
+    KeyboardEvent: class KeyboardEvent {
+      constructor(type, init = {}) {
+        this.type = type;
+        Object.assign(this, init);
+        this.defaultPrevented = false;
+      }
+      preventDefault() {
+        this.defaultPrevented = true;
+      }
+    },
+    Node: {ELEMENT_NODE: 1},
+    electronBridge: {
+      async sendMessageFromView(message) {
+        const request = message.request;
+        if (request.method === 'config/read') {
+          queueMicrotask(() => globals.dispatchEvent(new globals.MessageEvent('message', {
+            data: {
+              type: 'mcp-response',
+              hostId: 'local',
+              message: {
+                id: request.id,
+                result: {
+                  layers: [{name: {type: 'user', file: '/Users/test/.codex/config.toml'}}],
+                },
+              },
+            },
+          })));
+          return true;
+        }
+        const id = /([0-9a-f-]{36})\.json$/iu.exec(request.params?.path ?? '')?.[1] ?? '';
+        const binding = id ? state.bindings[id] : null;
+        const bytes = new TextEncoder().encode(JSON.stringify(binding ?? {}));
+        let binary = '';
+        for (const byte of bytes) binary += String.fromCharCode(byte);
+        queueMicrotask(() => globals.dispatchEvent(new globals.MessageEvent('message', {
+          data: {
+            type: 'mcp-response',
+            hostId: 'local',
+            message: {
+              id: request.id,
+              ...(binding ? {result: {dataBase64: btoa(binary)}} : {
+                error: {code: -32603, message: 'No such file or directory (os error 2)'},
+              }),
+            },
+          },
+        })));
+        return true;
+      },
+      getInitialSidebarBootstrap: async () => null,
+    },
+    dispatchEvent() {},
+    addEventListener(type, listener) {
+      globals.listeners ??= {};
+      (globals.listeners[type] ??= []).push(listener);
+    },
+    removeEventListener(type, listener) {
+      for (const item of globals.listeners?.[type] ?? []) {
+        if (item === listener) globals.listeners[type].splice(
+          globals.listeners[type].indexOf(item), 1
+        );
+      }
+    },
+    Event: globalThis.Event,
+    setInterval,
+    clearInterval,
+  };
+  globals.window = globals;
+  globals.document = document;
+  globals.globalThis = globals;
+  globals.__codexPlusAppServerAdapter = {
+    status: () => ({installed: true, connected: true}),
+    async request(method, params = {}) {
+      if (method === 'config/read') {
+        return {layers: [{name: {type: 'user', file: '/Users/test/.codex/config.toml'}}]};
+      }
+      if (method === 'fs/readFile') {
+        const id = /([0-9a-f-]{36})\.json$/iu.exec(params.path ?? '')?.[1] ?? '';
+        const entry = state.bindings[id];
+        if (!entry) throw Object.assign(Error('missing'), {code: -32603, message: 'No such file or directory (os error 2)'});
+        return {dataBase64: btoa(unescape(encodeURIComponent(JSON.stringify(entry))))};
+      }
+      throw new Error('unsupported');
+    },
+    dispose() {},
+  };
+  globals.dispatchDocument = event => {
+    for (const listener of documentListeners[event?.type] ?? []) listener(event);
+  };
+  globals.dispatchEvent = event => {
+    for (const listener of globals.listeners?.[event?.type] ?? []) {
+      listener(event);
+    }
+  };
+  return {globals, document, state, storage, values};
+}
+
+async function waitFor(probe, timeout = 2_000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (await probe()) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  throw new Error('timed out');
+}
+
+function installRoleTask(page, {withBinding = true} = {}) {
+  const threadId = '00000000-0000-4000-8000-000000000112';
+  page.document.title = '专员 #112｜双窗口角色适配';
+  page.globals.dispatchEvent = event => {
+    for (const listener of page.globals.listeners?.[event?.type] ?? []) {
+      listener(event);
+    }
+    if (event?.type === 'keydown') {
+      event.preventDefault();
+      page.state.sideChatCount += 1;
+    }
+  };
+  page.globals.addEventListener = (type, listener) => {
+    page.globals.listeners ??= {};
+    (page.globals.listeners[type] ??= []).push(listener);
+    if (type === 'keydown') page.state.keyListener = listener;
+  };
+  page.document.querySelectorAll = selector => {
+    if (selector.includes('data-sidebar-navigation-root')) {
+      return [{querySelectorAll: () => []}];
+    }
+    if (selector.includes('[role="tab"][aria-label^="Side chat"]')) {
+      return Array.from({length: page.state.sideChatCount}, (_, index) => ({
+        isConnected: true,
+        getAttribute: () => `side-chat-${index + 1}`,
+        getBoundingClientRect: () => ({x: 0, y: 0, width: 100, height: 30}),
+      }));
+    }
+    return [];
+  };
+  page.globals.__codexPlusVisibleMainThreadIDs = () => [threadId];
+  page.globals.getComputedStyle = () => ({
+    display: 'block',
+    visibility: 'visible',
+    contentVisibility: 'auto',
+    opacity: '1',
+  });
+  page.state.confirmNavigation = targetURL =>
+    page.globals.__codexPlusSkill?.applyWindowRole() &&
+    page.globals.__codexPlusRoleNavigationState?.()?.targetURL === targetURL;
+  page.state.triggerSidePane = () => {
+    page.state.keyListener?.({
+      key: 't', code: 'KeyT', metaKey: true,
+      bubbles: true, cancelable: true, defaultPrevented: false,
+      preventDefault() {},
+    });
+  };
+  if (!withBinding) delete page.state.bindings[threadId];
+}
+
+function execute(window) {
+  const original = globalThis.MutationObserver;
+  globalThis.MutationObserver = window.globals.MutationObserver;
+  try {
+  const keys = [
+    'globalThis', 'window', 'document', 'location',
+    'MutationObserver', 'KeyboardEvent', 'getComputedStyle',
+  ];
+    const values = [
+      window.globals,
+      window.globals,
+      window.document,
+      window.globals.location,
+      window.globals.MutationObserver,
+    window.globals.KeyboardEvent,
+    window.globals.getComputedStyle ?? (() => ({
+      display: 'block', visibility: 'visible',
+      contentVisibility: 'auto', opacity: '1',
+    })),
+    ];
+    const fn = new Function(...keys, `
+      ${RUNTIME}
+      return undefined;
+    `);
+    fn(...values);
+    return window.globals.__codexPlusSkill;
+  } finally {
+    globalThis.MutationObserver = original;
+  }
+}
+
+function setRole(window, value) {
+  window.globals.__smartShadowCodexWindowRole = value;
+  window.globals.dispatchEvent(new window.globals.Event('codex-plus-window-role'));
+}
+
+function roleStatus(window) {
+  const status = window.globals.__codexPlusSkill?.status();
+  if (!status) throw new Error('codexPlusSkill status missing');
+  return status.windowRole ?? null;
+}
+
+test('role protocol accepts only strict secretary and supervisor bindings', () => {
+  const secretary = roleWindow('secretary');
+  secretary.globals.__smartShadowCodexWindowRole = {
+    schemaVersion: 1,
+    roleId: 'secretary-office',
+    windowBindingId: 'binding-secretary',
+  };
+  const first = execute(secretary);
+  assert.equal(roleStatus(secretary).roleId, 'secretary-office');
+  assert.equal(roleStatus(secretary).status, 'bound');
+  assert.equal(secretary.document.documentElement.dataset.codexPlusWindowRole, 'secretary-office');
+
+  const supervisor = roleWindow('supervisor');
+  supervisor.globals.__smartShadowCodexWindowRole = {
+    schemaVersion: 1,
+    roleId: 'supervisor-specialist',
+    windowBindingId: 'binding-supervisor',
+  };
+  const second = execute(supervisor);
+  assert.equal(roleStatus(supervisor).roleId, 'supervisor-specialist');
+  assert.equal(roleStatus(supervisor).status, 'bound');
+  assert.equal(supervisor.document.documentElement.dataset.codexPlusWindowRole, 'supervisor-specialist');
+
+  for (const invalid of [
+    undefined,
+    null,
+    {schemaVersion: 1, roleId: 'secretary-office'},
+    {schemaVersion: 2, roleId: 'secretary-office', windowBindingId: 'b'},
+    {schemaVersion: 1, roleId: 'manager', windowBindingId: 'b'},
+    {schemaVersion: 1, roleId: 'secretary-office', windowBindingId: ''},
+  ]) {
+    const page = roleWindow('invalid');
+    page.globals.__smartShadowCodexWindowRole = invalid;
+    execute(page);
+    const status = roleStatus(page);
+    assert.equal(status.status, 'invalid', JSON.stringify(invalid));
+    assert.equal(status.roleId, null);
+    assert.equal(page.document.documentElement.dataset.codexPlusWindowRole, undefined);
+  }
+});
+
+
