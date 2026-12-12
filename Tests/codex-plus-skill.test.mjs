@@ -49,6 +49,47 @@ const FIXTURE_WITHOUT_SETTINGS = FIXTURE.replace(
   MANAGED_SETTINGS_BUTTON,
   '',
 );
+const CURRENT_FIXTURE = `
+  <div data-sidebar-navigation-root="true">
+    <nav role="navigation"></nav>
+    <div class="relative z-20 shrink-0"><div class="flex items-center h-toolbar gap-2 px-row-x">
+      <div class="min-w-0 flex-1">
+        <div class="flex min-w-0 flex-1 items-center gap-0 sidebar-item">
+          <div class="flex min-w-0 flex-1 justify-center">
+            <button type="button" aria-label="Open profile menu"
+              aria-haspopup="menu" data-size="lg">
+              <span><img width="24" height="24"></span>
+            </button>
+          </div>
+        </div>
+      </div>
+      <div class="flex items-center empty:hidden gap-1 pe-row-x">
+        <button type="button" aria-label="Usage" aria-haspopup="menu"
+          data-color="secondary" data-variant="ghost" data-size="md">
+          <span><svg width="20" height="20"></svg></span>
+        </button>
+      </div>
+    </div></div>
+  </div>
+`;
+
+const CURRENT_FIXTURE_WITHOUT_USAGE = `
+  <div data-sidebar-navigation-root="true">
+    <nav role="navigation"></nav>
+    <div class="relative z-20 shrink-0"><div class="flex items-center h-toolbar gap-2 px-row-x">
+      <div class="min-w-0 flex-1">
+        <div class="flex min-w-0 flex-1 items-center gap-0 sidebar-item">
+          <div class="flex min-w-0 flex-1 justify-center">
+            <button type="button" aria-label="Open profile menu"
+              aria-haspopup="menu" data-size="lg">
+              <span><img width="24" height="24"></span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div></div>
+  </div>
+`;
 
 function wait(milliseconds) {
   return new Promise(resolve => setTimeout(resolve, milliseconds));
@@ -831,6 +872,10 @@ test('Codex Plus Skill reuses one settings entry and disposes cleanly', async t 
     return true;
   })()`);
   await cdp.evaluate(RUNTIME);
+  await waitFor(async () => await cdp.evaluate(
+    `document.querySelectorAll('[data-codex-plus-entry="snake"]').length === 1`,
+  ));
+  await wait(120);
 
   const status = await cdp.evaluate(
     'JSON.stringify(globalThis.__codexPlusSkill.status())',
@@ -934,6 +979,137 @@ test('temporary settings fallback yields to the managed button', async t => {
     duplicate: 0,
     entries: ['settings', 'snake'],
   });
+});
+
+test('current sidebar mounts one visible settings entry and opens settings', async t => {
+  const {cdp} = await launchRuntime(t);
+  await cdp.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(CURRENT_FIXTURE)};
+    globalThis.__smartShadowManagedWindow = {
+      open() { globalThis.__settingsOpened = true; },
+    };
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+  await waitFor(async () => await cdp.evaluate(
+    `globalThis.__codexPlusSkill.status().phase === 'ready'`,
+  ));
+  await wait(120);
+  const status = JSON.parse(await cdp.evaluate(
+    'JSON.stringify(globalThis.__codexPlusSkill.status())',
+  ));
+  assert.equal(status.phase, 'ready');
+  assert.deepEqual(status.entries.sort(), ['settings', 'snake']);
+
+  const state = await cdp.evaluate(`(() => {
+      const settings = document.querySelector(
+        '[data-codex-plus-entry="settings"]'
+      );
+      const snake = document.querySelector('[data-codex-plus-entry="snake"]');
+      const buttonHost = document.querySelector(
+        '[data-sidebar-navigation-root="true"] button[aria-label="Usage"]'
+      ).parentElement;
+      globalThis.__settingsOpened = false;
+      settings.click();
+      return {
+        settingsCount: document.querySelectorAll(
+          '[data-codex-plus-entry="settings"],[data-smart-shadow-entry="settings"]'
+        ).length,
+        settingsInFooter: settings.parentElement === buttonHost,
+        snakeInFooter: snake.parentElement === buttonHost,
+        settingsFirst: buttonHost.firstElementChild === settings,
+        opened: globalThis.__settingsOpened === true,
+      };
+    })()`);
+  const usageButtons = await cdp.evaluate(
+    `(() => {
+      const row = document.querySelector(
+        '[data-sidebar-navigation-root="true"] .h-toolbar'
+      );
+      return row ? row.querySelectorAll('button').length : -1;
+    })()`,
+  );
+  assert.equal(usageButtons, 4);
+  assert.equal(state.settingsCount, 1);
+  assert.equal(state.settingsInFooter, true);
+  assert.equal(state.snakeInFooter, true);
+  assert.equal(state.settingsFirst, true);
+  assert.equal(state.opened, true);
+
+  const disposed = await cdp.evaluate(`(() => {
+    globalThis.__codexPlusSkill.dispose();
+    return {
+      runtime: Boolean(globalThis.__codexPlusSkill),
+      entries: document.querySelectorAll('[data-codex-plus-entry]').length,
+      managedSettings: document.querySelectorAll(
+        '[data-smart-shadow-entry="settings"]'
+      ).length,
+      style: Boolean(document.querySelector('style[data-codex-plus-skill]')),
+    };
+  })()`);
+  assert.deepEqual(disposed, {
+    runtime: false,
+    entries: 0,
+    managedSettings: 0,
+    style: false,
+  });
+});
+
+test('current sidebar leaves entries unmounted when profile footer is ambiguous', async t => {
+  const {cdp} = await launchRuntime(t);
+  await cdp.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(CURRENT_FIXTURE)};
+    const settings = document.createElement('div');
+    settings.innerHTML = ${JSON.stringify(MANAGED_SETTINGS_BUTTON)};
+    document.body.querySelector(
+      '[data-sidebar-navigation-root="true"]'
+    ).append(settings.firstElementChild);
+    const footer = document.querySelector(
+      '[data-sidebar-navigation-root="true"] .h-toolbar'
+    );
+    const secondUsage = document.createElement('button');
+    secondUsage.type = 'button';
+    secondUsage.setAttribute('aria-label', 'Usage');
+    secondUsage.setAttribute('aria-haspopup', 'menu');
+    secondUsage.innerHTML = '<span><svg width="20" height="20"></svg></span>';
+    document.querySelector(
+      '[data-sidebar-navigation-root="true"] button[aria-label="Usage"]'
+    ).parentElement.append(secondUsage);
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+
+  assert.deepEqual(
+    await cdp.evaluate(`globalThis.__codexPlusSkill.status().entries`),
+    [],
+  );
+  assert.equal(
+    await cdp.evaluate(
+      `document.querySelectorAll('[data-codex-plus-entry="settings"],` +
+      `[data-smart-shadow-entry="settings"]').length`,
+    ),
+    1,
+  );
+});
+
+test('current sidebar leaves entries unmounted without a unique usage control', async t => {
+  const {cdp} = await launchRuntime(t);
+  await cdp.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(CURRENT_FIXTURE_WITHOUT_USAGE)};
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+
+  assert.deepEqual(
+    await cdp.evaluate(`globalThis.__codexPlusSkill.status().entries`),
+    [],
+  );
+  assert.equal(
+    await cdp.evaluate(
+      `document.querySelectorAll('[data-codex-plus-entry]').length`,
+    ),
+    0,
+  );
 });
 
 test('project new task waits until a thread exists, then opens split', async t => {
