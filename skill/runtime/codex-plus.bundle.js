@@ -2039,7 +2039,7 @@
         "color:var(--color-text-primary,CanvasText);" +
         "background:var(--color-surface,Canvas);" +
         "border:1px solid var(--color-border-default,gray);";
-      badge.setAttribute("aria-hidden", "true");
+      badge.setAttribute("role", "img");
       (document.body ?? document.documentElement).append(badge);
     }
     badge.textContent = WINDOW_ROLE_IDS[windowRole.roleId].glyph;

@@ -39,6 +39,7 @@ function roleWindow(name) {
     setItem: (key, value) => values.set(key, String(value)),
     removeItem: key => values.delete(key),
   };
+  const createdElements = [];
   const state = {
     name,
     role: null,
@@ -77,7 +78,7 @@ function roleWindow(name) {
     },
     addEventListener() {},
     createElement(tag) {
-      return {
+      const element = {
         tag,
         style: {},
         dataset: {},
@@ -96,6 +97,8 @@ function roleWindow(name) {
         addEventListener() {},
         getBoundingClientRect: () => ({x: 0, y: 0, width: 20, height: 20}),
       };
+      createdElements.push(element);
+      return element;
     },
   };
   const documentListeners = {};
@@ -218,7 +221,7 @@ function roleWindow(name) {
       listener(event);
     }
   };
-  return {globals, document, state, storage, values};
+  return {globals, document, state, storage, values, createdElements};
 }
 
 async function waitFor(probe, timeout = 2_000) {
@@ -333,6 +336,12 @@ test('role protocol accepts only strict secretary and supervisor bindings', () =
   assert.equal(roleStatus(secretary).roleId, 'secretary-office');
   assert.equal(roleStatus(secretary).status, 'bound');
   assert.equal(secretary.document.documentElement.dataset.codexPlusWindowRole, 'secretary-office');
+  const secretaryBadge = secretary.createdElements.find(
+    element => element.dataset.codexPlusWindowRoleBadge === 'true',
+  );
+  assert.equal(secretaryBadge?.getAttribute('role'), 'img');
+  assert.equal(secretaryBadge?.getAttribute('aria-label'), '秘书办公室');
+  assert.equal(secretaryBadge?.getAttribute('aria-hidden'), null);
 
   const supervisor = roleWindow('supervisor');
   supervisor.globals.__smartShadowCodexWindowRole = {
@@ -362,5 +371,3 @@ test('role protocol accepts only strict secretary and supervisor bindings', () =
     assert.equal(page.document.documentElement.dataset.codexPlusWindowRole, undefined);
   }
 });
-
-
