@@ -10,9 +10,10 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 SCHEMA = "smart-shadow.managed-codex-host/v1"
+ROLES = ("secretary-office", "supervisor-specialist")
 HOST_RECORD = (
     Path.home()
     / "Library/Application Support/SmartShadow/codex-window/host.json"
@@ -43,10 +44,13 @@ def read_host():
         fail("受管宿主 endpoint 不是本机 WebSocket")
     if parsed.port != port:
         fail("受管宿主 endpoint 与 port 不一致")
-    return port
+    nonce = record.get("nonce")
+    if not isinstance(nonce, str) or not nonce.strip():
+        fail("受管宿主 nonce 无效")
+    return port, nonce.strip()
 
 
-def targets(port):
+def targets(port, nonce):
     try:
         with urllib.request.urlopen(
             f"http://127.0.0.1:{port}/json/list", timeout=2
@@ -57,21 +61,47 @@ def targets(port):
     main_pages = [
         item
         for item in values
-        if item.get("type") == "page" and item.get("url") == "app://-/index.html"
+        if item.get("type") == "page"
+        and isinstance(item.get("url"), str)
+        and item["url"].startswith("app://-/index.html")
     ]
-    if len(main_pages) != 1:
-        fail("受管主页面不唯一")
-    websocket = main_pages[0].get("webSocketDebuggerUrl")
-    if not isinstance(websocket, str):
-        fail("受管主页面 WebSocket 地址无效")
-    parsed = urlparse(websocket)
-    if (
-        parsed.scheme != "ws" or
-        parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or
-        parsed.port != port
-    ):
-        fail("受管主页面 WebSocket 地址无效")
-    return websocket
+    if len(main_pages) != len(ROLES):
+        fail(f"受管主页面必须恰好为 {len(ROLES)} 个")
+
+    by_role = {}
+    for item in main_pages:
+        page_url = urlparse(item["url"])
+        query = parse_qs(page_url.query)
+        role_values = query.get("smart-shadow.managed-codex-role", [])
+        nonce_values = query.get("smart-shadow.managed-codex-nonce", [])
+        if (
+            page_url.scheme != "app"
+            or page_url.netloc != "-"
+            or page_url.path != "/index.html"
+            or len(role_values) != 1
+            or role_values[0] not in ROLES
+            or nonce_values != [nonce]
+        ):
+            fail("受管主页面角色或 nonce 参数无效")
+        role = role_values[0]
+        if role in by_role:
+            fail(f"受管主页面角色重复: {role}")
+
+        websocket = item.get("webSocketDebuggerUrl")
+        if not isinstance(websocket, str):
+            fail(f"受管主页面 WebSocket 地址无效: {role}")
+        parsed = urlparse(websocket)
+        if (
+            parsed.scheme != "ws" or
+            parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or
+            parsed.port != port
+        ):
+            fail(f"受管主页面 WebSocket 地址无效: {role}")
+        by_role[role] = websocket
+
+    if set(by_role) != set(ROLES):
+        fail("受管主页面角色不完整")
+    return [(role, by_role[role]) for role in ROLES]
 
 
 def send_frame(socket, payload):
@@ -169,18 +199,32 @@ def main():
     expected = sys.argv[1]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", expected):
         fail("安装清单版本格式无效")
-    port = read_host()
-    websocket = targets(port)
-    status = evaluate(
-        websocket,
-        "globalThis.__codexPlusSkill?.status?.() ?? null",
-    )
-    if not isinstance(status, dict):
-        fail("受管页面未返回 Codex Plus 状态")
-    if status.get("installed") is not True:
-        fail("受管页面 Codex Plus 未安装")
-    if status.get("version") != expected:
-        fail("受管页面版本与安装清单不一致")
+    port, nonce = read_host()
+    role_pages = targets(port, nonce)
+    versions = {}
+    for role, websocket in role_pages:
+        status = evaluate(
+            websocket,
+            "globalThis.__codexPlusSkill?.status?.() ?? null",
+        )
+        if not isinstance(status, dict):
+            fail(f"{role} 页面未返回 Codex Plus 状态")
+        if status.get("installed") is not True:
+            fail(f"{role} 页面 Codex Plus 未安装")
+        window_role = status.get("windowRole")
+        if (
+            not isinstance(window_role, dict)
+            or window_role.get("roleId") != role
+            or window_role.get("windowBindingId") != f"{nonce}-{role}"
+        ):
+            fail(f"{role} 页面角色绑定不一致")
+        versions[role] = status.get("version")
+    if any(version != expected for version in versions.values()):
+        summary = ", ".join(
+            f"{role}={versions.get(role) or 'unknown'}"
+            for role in ROLES
+        )
+        fail(f"角色页面版本与安装清单不一致: {summary}")
     print(f"Codex Plus {expected} 已重载")
 
 

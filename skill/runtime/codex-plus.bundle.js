@@ -1775,7 +1775,7 @@
 })()
 ;
 (() => {
-  const VERSION = "1.8.1";
+  const VERSION = "1.8.2";
   const WINDOW_ROLE_SCHEMA = 1;
   const WINDOW_ROLE_IDS = Object.freeze({
     "secretary-office": {label: "秘书办公室", glyph: "密"},
