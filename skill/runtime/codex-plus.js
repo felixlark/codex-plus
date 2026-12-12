@@ -2321,14 +2321,126 @@
     return button;
   }
 
+  function commonAncestor(left, right) {
+    const ancestors = new Set();
+    for (let node = left; node; node = node.parentElement) ancestors.add(node);
+    for (let node = right; node; node = node.parentElement) {
+      if (ancestors.has(node)) return node;
+    }
+    return null;
+  }
+
+  function currentSidebarFooter() {
+    const roots = [...document.querySelectorAll(
+      '[data-sidebar-navigation-root="true"]'
+    )];
+    if (roots.length !== 1) return null;
+    const root = roots[0];
+    const navs = [...root.querySelectorAll('nav[role="navigation"]')];
+    if (navs.length !== 1) return null;
+    const accounts = [...root.querySelectorAll(
+      'button[aria-label="Open profile menu"]'
+    )];
+    if (accounts.length !== 1) return null;
+    const profile = accounts[0];
+    if (navs[0].contains(profile)) return null;
+    const usage = [...root.querySelectorAll(
+      'button[aria-label="Usage"]'
+    )];
+    if (usage.length !== 1 || usage[0] === profile) return null;
+    const row = commonAncestor(profile, usage[0]);
+    if (!row || row === root || row.contains(navs[0])) return null;
+    const profileGroup = [...row.children].find(child =>
+      child.contains(profile)
+    );
+    const usageGroup = [...row.children].find(child =>
+      child.contains(usage[0])
+    );
+    if (!profileGroup || !usageGroup || profileGroup === usageGroup) {
+      return null;
+    }
+    const otherGroups = [...row.children].filter(child =>
+      child !== profileGroup && child !== usageGroup
+    );
+    if (otherGroups.length !== 0) return null;
+    const template = usage[0];
+    if (!template.querySelector("svg") &&
+        !template.classList.contains("Button-LMbtD0")) {
+      return null;
+    }
+    return {host: usageGroup, template};
+  }
+
+  function applyEntryPresentation(button, template) {
+    applyPresentation(button, template);
+    const svg = button.querySelector("svg");
+    if (!svg) return;
+    svg.setAttribute("data-no-autosize", "true");
+    svg.setAttribute("width", "20");
+    svg.setAttribute("height", "20");
+    svg.style.width = "20px";
+    svg.style.height = "20px";
+    svg.setAttribute("stroke-width", "1.5");
+  }
+
+  function mountSidebarFooter(found) {
+    const managedSettings = document.querySelector(
+      '[data-smart-shadow-entry="settings"]'
+    );
+    if (managedSettings) {
+      if (ownsSettingsButton && settingsButton !== managedSettings) {
+        settingsButton?.remove();
+      }
+      settingsButton = managedSettings;
+      ownsSettingsButton = false;
+    } else if (!settingsButton?.isConnected) {
+      settingsButton = makeButton("settings", "Codex Plus", openSettings);
+      ownsSettingsButton = true;
+    }
+    if (!snakeButton?.isConnected) {
+      snakeButton = makeButton("snake", "贪吃蛇", () => {
+        if (game) {
+          game.focus();
+          return;
+        }
+        game = openSnakeDialog();
+      });
+    }
+    if (ownsSettingsButton) {
+      applyEntryPresentation(settingsButton, found.template);
+      if (found.host.firstElementChild !== settingsButton) {
+        found.host.prepend(settingsButton);
+      }
+    }
+    applyEntryPresentation(snakeButton, found.template);
+    if (snakeButton.parentElement !== found.host) {
+      found.host.append(snakeButton);
+    } else if (settingsButton?.nextElementSibling !== snakeButton &&
+               settingsButton?.parentElement === found.host) {
+      settingsButton.after(snakeButton);
+    }
+    if (!style.isConnected) {
+      (document.head ?? document.documentElement).append(style);
+    }
+    footer = found.host;
+    toolGroup = found.host;
+    observe();
+  }
+
   function mount() {
     queued = false;
     if (disposed) return;
     void checkIssueNavigation();
-    const rails = [
-      ...document.querySelectorAll('nav[data-app-navigation-rail="true"]')
+    const sidebarFooter = currentSidebarFooter();
+    if (sidebarFooter) {
+      mountSidebarFooter(sidebarFooter);
+      return;
+    }
+    const legacyRails = [
+      ...document.querySelectorAll('nav[data-app-navigation-rail="true"]'),
     ];
-    if (rails.length !== 1) {
+    if (legacyRails.length !== 1 ||
+        document.querySelector('[data-sidebar-navigation-root="true"]')) {
       if (ownsSettingsButton) settingsButton?.remove();
       snakeButton?.remove();
       settingsButton = null;
@@ -2338,7 +2450,7 @@
       toolGroup = null;
       return;
     }
-    const rail = rails[0];
+    const rail = legacyRails[0];
     const candidate = rail.lastElementChild?.firstElementChild;
     if (!candidate ||
         !candidate.classList.contains("flex-col") ||
@@ -2351,11 +2463,12 @@
     if (!projects?.firstElementChild || !projects.querySelector("svg")) {
       return;
     }
-    const avatar = candidate.querySelector(
-      'button[aria-haspopup="menu"] img'
-    );
-    const footerTemplate = avatar?.closest("button") ??
-      candidate.querySelector('button[aria-haspopup="menu"]');
+    const footerButtons = [
+      ...candidate.querySelectorAll('button[aria-haspopup="menu"]'),
+    ];
+    if (footerButtons.length !== 1) return;
+    const footerTemplate = footerButtons[0];
+    const avatar = footerTemplate.querySelector("img");
     const managedSettings = document.querySelector(
       '[data-smart-shadow-entry="settings"]'
     );
@@ -2382,7 +2495,11 @@
         game = openSnakeDialog();
       });
     }
-    applyPresentation(snakeButton, projects);
+    if (projects && projects !== footerTemplate) {
+      applyPresentation(snakeButton, projects);
+    } else {
+      applyPresentation(snakeButton, footerTemplate);
+    }
     const size = avatar?.getBoundingClientRect().width || 24;
     const svg = ownsSettingsButton ? settingsButton.querySelector("svg") : null;
     if (svg && footerTemplate) {
@@ -2399,14 +2516,15 @@
     if (ownsSettingsButton && candidate.firstElementChild !== settingsButton) {
       candidate.prepend(settingsButton);
     }
-    if (projects.nextElementSibling !== snakeButton) {
-      projects.after(snakeButton);
+    const buttonHost = projects?.parentElement ?? footerTemplate.parentElement;
+    if (buttonHost && buttonHost.lastElementChild !== snakeButton) {
+      buttonHost.append(snakeButton);
     }
     if (!style.isConnected) {
       (document.head ?? document.documentElement).append(style);
     }
     footer = candidate;
-    toolGroup = projects.parentElement;
+    toolGroup = buttonHost;
     observe();
   }
 
