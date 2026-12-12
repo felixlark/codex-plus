@@ -20,7 +20,7 @@ Codex Plus 继续使用已有的本地项目 `~/Projects/codex-plus` 和 GitHub 
 从 Development 的 Smart Shadow App 迁入：
 
 - `managed-codex-window.js`：设置面板、消息日期时间、`Command+T` 分屏和主管优先排序；
-- `codex-plus.js`：设置入口复用、项目新任务自动分屏和贪吃蛇；
+- `codex-plus.js`：设置入口复用、项目新任务自动分屏和窗口角色标识；
 - 对应 Node 测试；
 - 安装到 `~/.agents/skills/codex-plus` 的清单和说明。
 
@@ -34,7 +34,7 @@ Codex Plus 继续使用已有的本地项目 `~/Projects/codex-plus` 和 GitHub 
 
 只有宿主启动、窗口所有权、CDP 加载接口或 App 内展示需要变化时，才修改 Smart Shadow App。纯页面增强不再改 Development 源码，也不要求重装 Smart Shadow。
 
-旧独立 App 的 ASAR 结构测试和窗口所有权测试保留为历史源码，不再进入当前 Skill 的测试门。当前测试只覆盖实际安装的 bundle、窗口设置运行时、Codex Plus 运行时和贪吃蛇。
+旧独立 App 的 ASAR 结构测试和窗口所有权测试保留为历史源码，不再进入当前 Skill 的测试门。当前测试覆盖实际安装的 bundle、窗口设置运行时和 Codex Plus 运行时。
 
 ## 回退
 

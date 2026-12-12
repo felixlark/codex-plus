@@ -873,7 +873,9 @@ test('Codex Plus Skill reuses one settings entry and disposes cleanly', async t 
   })()`);
   await cdp.evaluate(RUNTIME);
   await waitFor(async () => await cdp.evaluate(
-    `document.querySelectorAll('[data-codex-plus-entry="snake"]').length === 1`,
+    `document.querySelectorAll(
+      '[data-codex-plus-entry="settings"],[data-smart-shadow-entry="settings"]'
+    ).length === 1`,
   ));
   await wait(120);
 
@@ -884,7 +886,7 @@ test('Codex Plus Skill reuses one settings entry and disposes cleanly', async t 
   assert.equal(parsed.installed, true);
   assert.equal(parsed.version, manifest.version);
   assert.equal(parsed.phase, 'ready');
-  assert.deepEqual(parsed.entries.sort(), ['settings', 'snake']);
+  assert.deepEqual(parsed.entries, ['settings']);
 
   const settings = await cdp.evaluate(`(() => ({
     total: document.querySelectorAll(
@@ -903,16 +905,6 @@ test('Codex Plus Skill reuses one settings entry and disposes cleanly', async t 
     duplicate: 0,
   });
 
-  const game = await cdp.evaluate(`(() => {
-    document.querySelector('[data-codex-plus-entry="snake"]').click();
-    return {
-      open: document.querySelector('#codex-plus-snake')?.open === true,
-      phase: globalThis.__codexPlusSkill.status().game?.phase,
-    };
-  })()`);
-  assert.equal(game.open, true);
-  assert.equal(game.phase, 'ready');
-
   const disposed = await cdp.evaluate(`(() => {
     globalThis.__codexPlusSkill.dispose();
     return {
@@ -921,7 +913,9 @@ test('Codex Plus Skill reuses one settings entry and disposes cleanly', async t 
       managedSettings: document.querySelectorAll(
         '[data-smart-shadow-entry="settings"]'
       ).length,
-      dialog: Boolean(document.querySelector('#codex-plus-snake')),
+      snake: document.querySelectorAll(
+        '[data-codex-plus-entry="snake"],#codex-plus-snake'
+      ).length,
       style: Boolean(document.querySelector('style[data-codex-plus-skill]')),
     };
   })()`);
@@ -929,7 +923,7 @@ test('Codex Plus Skill reuses one settings entry and disposes cleanly', async t 
     runtime: false,
     entries: 0,
     managedSettings: 1,
-    dialog: false,
+    snake: 0,
     style: false,
   });
 });
@@ -977,20 +971,29 @@ test('temporary settings fallback yields to the managed button', async t => {
   assert.deepEqual(result, {
     total: 1,
     duplicate: 0,
-    entries: ['settings', 'snake'],
+    entries: ['settings'],
   });
 });
 
-test('current sidebar mounts one visible settings entry and opens settings', async t => {
+test('current sidebar mounts settings and the secretary role badge in order', async t => {
   const {cdp} = await launchRuntime(t);
   await cdp.evaluate(`(() => {
-    document.body.innerHTML = ${JSON.stringify(CURRENT_FIXTURE)};
+    document.body.innerHTML = '';
+    globalThis.__smartShadowCodexWindowRole = {
+      schemaVersion: 1,
+      roleId: 'secretary-office',
+      windowBindingId: 'secretary-test-window',
+    };
     globalThis.__smartShadowManagedWindow = {
       open() { globalThis.__settingsOpened = true; },
     };
     return true;
   })()`);
   await cdp.evaluate(RUNTIME);
+  await cdp.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(CURRENT_FIXTURE)};
+    return true;
+  })()`);
   await waitFor(async () => await cdp.evaluate(
     `globalThis.__codexPlusSkill.status().phase === 'ready'`,
   ));
@@ -999,16 +1002,19 @@ test('current sidebar mounts one visible settings entry and opens settings', asy
     'JSON.stringify(globalThis.__codexPlusSkill.status())',
   ));
   assert.equal(status.phase, 'ready');
-  assert.deepEqual(status.entries.sort(), ['settings', 'snake']);
+  assert.deepEqual(status.entries, ['settings']);
 
   const state = await cdp.evaluate(`(() => {
       const settings = document.querySelector(
         '[data-codex-plus-entry="settings"]'
       );
-      const snake = document.querySelector('[data-codex-plus-entry="snake"]');
+      const badge = document.querySelector(
+        '[data-codex-plus-window-role-badge="true"]'
+      );
       const buttonHost = document.querySelector(
         '[data-sidebar-navigation-root="true"] button[aria-label="Usage"]'
       ).parentElement;
+      const computed = getComputedStyle(badge);
       globalThis.__settingsOpened = false;
       settings.click();
       return {
@@ -1016,8 +1022,21 @@ test('current sidebar mounts one visible settings entry and opens settings', asy
           '[data-codex-plus-entry="settings"],[data-smart-shadow-entry="settings"]'
         ).length,
         settingsInFooter: settings.parentElement === buttonHost,
-        snakeInFooter: snake.parentElement === buttonHost,
+        badgeCount: document.querySelectorAll(
+          '[data-codex-plus-window-role-badge="true"]'
+        ).length,
+        badgeText: badge.textContent,
+        badgeRoleId: badge.dataset.codexPlusWindowRoleId,
+        badgeInFooter: badge.parentElement === buttonHost,
         settingsFirst: buttonHost.firstElementChild === settings,
+        badgeAfterSettings: settings.nextElementSibling === badge,
+        badgeBeforeUsage: badge.nextElementSibling ===
+          buttonHost.querySelector('button[aria-label="Usage"]'),
+        badgePosition: computed.position,
+        badgeRadius: computed.borderRadius,
+        snakeCount: document.querySelectorAll(
+          '[data-codex-plus-entry="snake"],#codex-plus-snake'
+        ).length,
         opened: globalThis.__settingsOpened === true,
       };
     })()`);
@@ -1029,11 +1048,19 @@ test('current sidebar mounts one visible settings entry and opens settings', asy
       return row ? row.querySelectorAll('button').length : -1;
     })()`,
   );
-  assert.equal(usageButtons, 4);
+  assert.equal(usageButtons, 3);
   assert.equal(state.settingsCount, 1);
   assert.equal(state.settingsInFooter, true);
-  assert.equal(state.snakeInFooter, true);
+  assert.equal(state.badgeCount, 1);
+  assert.equal(state.badgeText, '秘');
+  assert.equal(state.badgeRoleId, 'secretary-office');
+  assert.equal(state.badgeInFooter, true);
   assert.equal(state.settingsFirst, true);
+  assert.equal(state.badgeAfterSettings, true);
+  assert.equal(state.badgeBeforeUsage, true);
+  assert.equal(state.badgePosition, 'static');
+  assert.equal(state.badgeRadius, '999px');
+  assert.equal(state.snakeCount, 0);
   assert.equal(state.opened, true);
 
   const disposed = await cdp.evaluate(`(() => {
@@ -1044,6 +1071,9 @@ test('current sidebar mounts one visible settings entry and opens settings', asy
       managedSettings: document.querySelectorAll(
         '[data-smart-shadow-entry="settings"]'
       ).length,
+      roleBadges: document.querySelectorAll(
+        '[data-codex-plus-window-role-badge="true"]'
+      ).length,
       style: Boolean(document.querySelector('style[data-codex-plus-skill]')),
     };
   })()`);
@@ -1051,6 +1081,7 @@ test('current sidebar mounts one visible settings entry and opens settings', asy
     runtime: false,
     entries: 0,
     managedSettings: 0,
+    roleBadges: 0,
     style: false,
   });
 });
