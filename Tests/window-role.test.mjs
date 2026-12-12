@@ -233,6 +233,158 @@ async function waitFor(probe, timeout = 2_000) {
   throw new Error('timed out');
 }
 
+function addRecentsSection(page) {
+  const list = {
+    isConnected: true,
+    dataset: {},
+    attributes: {role: 'list', 'aria-hidden': 'false'},
+    style: {
+      display: '',
+      setProperty(name, value) {
+        if (name === 'display') this.display = value;
+      },
+      removeProperty(name) {
+        if (name === 'display') this.display = '';
+      },
+    },
+    setAttribute(key, value) { this.attributes[key] = String(value); },
+    getAttribute(key) { return this.attributes[key] ?? null; },
+    getBoundingClientRect: () => ({
+      x: 0,
+      y: 0,
+      width: 200,
+      height: list.style.display === 'none' ? 0 : 100,
+    }),
+  };
+  const section = {
+    isConnected: true,
+    dataset: {},
+    attributes: {
+      'data-app-action-sidebar-section': '',
+      'data-app-action-sidebar-section-heading': 'Recents',
+      'data-app-action-sidebar-section-collapsed': 'false',
+    },
+    innerText: 'Recents',
+    setAttribute(key, value) { this.attributes[key] = String(value); },
+    getAttribute(key) { return this.attributes[key] ?? null; },
+    getBoundingClientRect: () => ({x: 0, y: 0, width: 200, height: 125}),
+    querySelector(selector) {
+      if (selector === '[data-app-action-sidebar-section-toggle]') {
+        return toggle;
+      }
+      return null;
+    },
+    querySelectorAll(selector) {
+      return selector === '[role="list"]' ? [list] : [];
+    },
+  };
+  const toggle = {
+    attributes: {
+      'data-app-action-sidebar-section-toggle': '',
+      'aria-expanded': 'true',
+    },
+    setAttribute(key, value) { this.attributes[key] = String(value); },
+    getAttribute(key) { return this.attributes[key] ?? null; },
+    closest(selector) {
+      if (selector === '[data-app-action-sidebar-section-toggle]') return this;
+      return selector === '[data-app-action-sidebar-section]' ? section : null;
+    },
+  };
+  const originalQuerySelectorAll = page.document.querySelectorAll;
+  page.document.querySelectorAll = selector => {
+    if (selector.includes('data-app-action-sidebar-section')) return [section];
+    return originalQuerySelectorAll(selector);
+  };
+  page.globals.getComputedStyle = element => ({
+    display: element.style?.display || 'block',
+    visibility: 'visible',
+    contentVisibility: 'auto',
+    opacity: '1',
+  });
+  page.sectionFixture = {section, toggle, list};
+  return page.sectionFixture;
+}
+
+function addProjectRow(page) {
+  const list = {
+    isConnected: true,
+    dataset: {},
+    attributes: {role: 'list', 'aria-hidden': 'false'},
+    style: {
+      display: '',
+      setProperty(name, value) {
+        if (name === 'display') this.display = value;
+      },
+      removeProperty(name) {
+        if (name === 'display') this.display = '';
+      },
+    },
+    setAttribute(key, value) { this.attributes[key] = String(value); },
+    getAttribute(key) { return this.attributes[key] ?? null; },
+    getBoundingClientRect: () => ({
+      x: 0,
+      y: 0,
+      width: 200,
+      height: list.style.display === 'none' ? 0 : 100,
+    }),
+  };
+  const row = {
+    isConnected: true,
+    dataset: {},
+    attributes: {
+      'data-app-action-sidebar-project-row': '',
+      'data-app-action-sidebar-project-id': 'project-section',
+      'data-app-action-sidebar-project-collapsed': 'false',
+      'aria-expanded': 'true',
+    },
+    setAttribute(key, value) { this.attributes[key] = String(value); },
+    getAttribute(key) { return this.attributes[key] ?? null; },
+    getBoundingClientRect: () => ({x: 0, y: 0, width: 200, height: 24}),
+    closest(selector) {
+      if (selector.includes('data-app-action-sidebar-project-row')) return this;
+      return null;
+    },
+  };
+  const action = {
+    disabled: false,
+    attributes: {
+      'aria-label': 'Project actions for project',
+    },
+    getAttribute(key) { return this.attributes[key] ?? null; },
+    closest(selector) {
+      if (selector === 'button[aria-label]') return this;
+      if (selector.startsWith('button, a, input')) return this;
+      if (selector.includes('data-app-action-sidebar-project-row')) return row;
+      return null;
+    },
+  };
+  const originalQuerySelector = page.document.querySelector;
+  page.document.querySelector = selector => {
+    if (selector ===
+        '[data-app-action-sidebar-project-list-id="project-section"]') {
+      return list;
+    }
+    return originalQuerySelector(selector);
+  };
+  const originalQuerySelectorAll = page.document.querySelectorAll;
+  page.document.querySelectorAll = selector => {
+    if (selector ===
+        '[data-app-action-sidebar-project-row]' +
+        '[data-app-action-sidebar-project-id]') {
+      return [row];
+    }
+    return originalQuerySelectorAll(selector);
+  };
+  page.globals.getComputedStyle = element => ({
+    display: element.style?.display || 'block',
+    visibility: 'visible',
+    contentVisibility: 'auto',
+    opacity: '1',
+  });
+  page.projectFixture = {row, list, action};
+  return page.projectFixture;
+}
+
 function installRoleTask(page, {withBinding = true} = {}) {
   const threadId = '00000000-0000-4000-8000-000000000112';
   page.document.title = '专员 #112｜双窗口角色适配';
@@ -370,4 +522,112 @@ test('role protocol accepts only strict secretary and supervisor bindings', () =
     assert.equal(status.roleId, null);
     assert.equal(page.document.documentElement.dataset.codexPlusWindowRole, undefined);
   }
+});
+
+test('role section click is local, intercepts native sharing, and persists', async () => {
+  const page = roleWindow('section');
+  const {section, toggle, list} = addRecentsSection(page);
+  page.globals.__smartShadowCodexWindowRole = {
+    schemaVersion: 1,
+    roleId: 'secretary-office',
+    windowBindingId: 'binding-section',
+  };
+  const skill = execute(page);
+  await waitFor(() => roleStatus(page).sections.builtin?.recents === false);
+
+  let prevented = false;
+  let stopped = false;
+  page.globals.dispatchDocument({
+    type: 'click',
+    target: toggle,
+    preventDefault() { prevented = true; },
+    stopImmediatePropagation() { stopped = true; },
+  });
+
+  assert.equal(prevented, true);
+  assert.equal(stopped, true);
+  assert.equal(
+    section.getAttribute('data-app-action-sidebar-section-collapsed'),
+    'true'
+  );
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(list.style.display, 'none');
+  assert.equal(roleStatus(page).sections.builtin.recents, true);
+  assert.equal(skill.status().windowRole.roleId, 'secretary-office');
+});
+
+test('supervisor baseline fills an incomplete saved section snapshot', async () => {
+  const page = roleWindow('supervisor-baseline');
+  addRecentsSection(page);
+  page.values.set(
+    'codex-plus.window-role-sections.v1',
+    JSON.stringify({
+      'supervisor-specialist': {
+        builtin: {},
+      },
+    }),
+  );
+  page.globals.__smartShadowCodexWindowRole = {
+    schemaVersion: 1,
+    roleId: 'supervisor-specialist',
+    windowBindingId: 'binding-supervisor-baseline',
+  };
+
+  execute(page);
+  await waitFor(() =>
+    roleStatus(page).sections.builtin?.recents === false,
+  );
+
+  assert.deepEqual(
+    JSON.parse(page.values.get('codex-plus.window-role-sections.v1'))[
+      'supervisor-specialist'
+    ],
+    {
+      builtin: {recents: false},
+      project: {},
+    },
+  );
+});
+
+test('project row isolation leaves row actions to the native menu', async () => {
+  const page = roleWindow('project');
+  const {row, list, action} = addProjectRow(page);
+  page.globals.__smartShadowCodexWindowRole = {
+    schemaVersion: 1,
+    roleId: 'secretary-office',
+    windowBindingId: 'binding-project',
+  };
+  execute(page);
+  await waitFor(() =>
+    roleStatus(page).sections.project?.['project-section'] === true,
+  );
+
+  let prevented = false;
+  let stopped = false;
+  page.globals.dispatchDocument({
+    type: 'click',
+    target: row,
+    preventDefault() { prevented = true; },
+    stopImmediatePropagation() { stopped = true; },
+  });
+
+  assert.equal(prevented, true);
+  assert.equal(stopped, true);
+  assert.equal(row.getAttribute('aria-expanded'), 'false');
+  assert.equal(list.style.display, 'none');
+  assert.equal(roleStatus(page).sections.project['project-section'], false);
+
+  prevented = false;
+  stopped = false;
+  page.globals.dispatchDocument({
+    type: 'click',
+    target: action,
+    preventDefault() { prevented = true; },
+    stopImmediatePropagation() { stopped = true; },
+  });
+
+  assert.equal(prevented, false);
+  assert.equal(stopped, false);
+  assert.equal(row.getAttribute('aria-expanded'), 'false');
+  assert.equal(list.style.display, 'none');
 });
