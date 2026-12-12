@@ -74,8 +74,6 @@
   let sectionGuardTimer = null;
   let sectionGuardGeneration = 0;
   let sectionRestoreDepth = 0;
-  let sectionOwnClickUntil = 0;
-  let sectionOwnClickSequence = 0;
   let supervisorRetryPending = false;
   const roleSectionSnapshots = new Map();
   let localHomeDirectoryPromise = null;
@@ -385,6 +383,25 @@
   function applyRoleSectionSnapshot() {
     if (!windowRole) return;
     const saved = roleSections(windowRole.roleId);
+    const actual = sectionSnapshot();
+    saved.builtin ??= {};
+    saved.project ??= {};
+    let merged = false;
+    for (const [key, value] of Object.entries(actual.builtin ?? {})) {
+      if (typeof saved.builtin[key] !== "boolean" &&
+          typeof value === "boolean") {
+        saved.builtin[key] = value;
+        merged = true;
+      }
+    }
+    for (const [id, value] of Object.entries(actual.project ?? {})) {
+      if (typeof saved.project[id] !== "boolean" &&
+          typeof value === "boolean") {
+        saved.project[id] = value;
+        merged = true;
+      }
+    }
+    if (merged) saveRoleSections(windowRole.roleId, saved);
     sectionRestoreDepth += 1;
     const headingToKey = {
       Pinned: "pinned",
@@ -403,31 +420,7 @@
       if (!key || typeof collapsed !== "boolean") continue;
       const listed = sectionListForHeading(heading, key);
       if (!listed.section) continue;
-      const state = listed.section.getAttribute(
-        "data-app-action-sidebar-section-collapsed"
-      );
-      if (state !== String(collapsed)) {
-        listed.section.setAttribute(
-          "data-app-action-sidebar-section-collapsed",
-          String(collapsed)
-        );
-      }
-      const toggle = section.querySelector?.(
-        "[data-app-action-sidebar-section-toggle]"
-      );
-      const expanded = String(!collapsed);
-      if (toggle?.getAttribute?.("aria-expanded") !== expanded) {
-        toggle?.setAttribute?.("aria-expanded", expanded);
-      }
-      for (const list of listed.section.querySelectorAll?.('[role="list"]') ?? []) {
-        list.dataset.codexPlusRoleCollapsed = String(collapsed);
-        list.setAttribute("aria-hidden", String(collapsed));
-        list.style.setProperty(
-          "display",
-          collapsed ? "none" : "",
-          "important"
-        );
-      }
+      applySectionState(listed.section, key, collapsed);
     }
     for (const container of document.querySelectorAll?.(
       "[data-sidebar-project-container-id]"
@@ -458,55 +451,126 @@
     sectionRestoreDepth -= 1;
   }
 
+  function savedSectionsMatchActual(saved, actual) {
+    for (const [key, value] of Object.entries(actual.builtin ?? {})) {
+      if (typeof value === "boolean" && saved.builtin?.[key] !== value) {
+        return false;
+      }
+    }
+    for (const [id, value] of Object.entries(actual.project ?? {})) {
+      if (typeof value === "boolean" && saved.project?.[id] !== value) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function applySectionState(section, key, collapsed) {
+    section.setAttribute(
+      "data-app-action-sidebar-section-collapsed",
+      String(collapsed)
+    );
+    const toggle = section.querySelector?.(
+      "[data-app-action-sidebar-section-toggle]"
+    );
+    toggle?.setAttribute?.("aria-expanded", String(!collapsed));
+    for (const list of section.querySelectorAll?.('[role="list"]') ?? []) {
+      list.dataset.codexPlusRoleCollapsed = String(collapsed);
+      list.setAttribute("aria-hidden", String(collapsed));
+      list.style.setProperty(
+        "display",
+        collapsed ? "none" : "",
+        "important"
+      );
+    }
+    section.dataset.codexPlusRoleSection = key;
+  }
+
+  function applyProjectState(row, list, expanded) {
+    row.setAttribute("aria-expanded", String(expanded));
+    row.setAttribute(
+      "data-app-action-sidebar-project-collapsed",
+      String(!expanded)
+    );
+    list.setAttribute("aria-hidden", String(!expanded));
+    list.style.setProperty(
+      "display",
+      expanded ? "" : "none",
+      "important"
+    );
+  }
+
   function handleSidebarClick(event) {
     if (!windowRole) return;
     const toggle = event.target?.closest?.(
       "[data-app-action-sidebar-section-toggle]"
     );
-    const row = event.target?.closest?.(
-      "[data-app-action-sidebar-project-row][data-app-action-sidebar-project-id]"
-    );
     if (toggle) {
-      const clickSequence = ++sectionOwnClickSequence;
-      sectionOwnClickUntil = Number.POSITIVE_INFINITY;
-      queueMicrotask(() => {
-        const section = toggle.closest("[data-app-action-sidebar-section]");
-        const heading = section?.getAttribute?.(
-          "data-app-action-sidebar-section-heading"
-        )?.trim();
-        const key = {
-          Pinned: "pinned",
-          Departments: "departments",
-          Projects: "projects",
-          Recents: "recents",
-        }[heading];
+      const section = toggle.closest("[data-app-action-sidebar-section]");
+      const heading = section?.getAttribute?.(
+        "data-app-action-sidebar-section-heading"
+      )?.trim();
+      const key = {
+        Pinned: "pinned",
+        Departments: "departments",
+        Projects: "projects",
+        Recents: "recents",
+      }[heading];
+      if (key && section) {
+        const contentVisible = contentVisibleForSection(section);
+        if (contentVisible === null) return;
+        event.preventDefault?.();
+        event.stopImmediatePropagation?.();
         const values = sectionSnapshot();
-        if (key && section) {
-          const contentVisible = contentVisibleForSection(section);
-          if (contentVisible !== null) values.builtin[key] = !contentVisible;
-        }
+        values.builtin = {
+          ...values.builtin,
+          ...roleSections(windowRole.roleId).builtin,
+          [key]: contentVisible,
+        };
+        values.project = {
+          ...values.project,
+          ...roleSections(windowRole.roleId).project,
+        };
         saveRoleSections(windowRole.roleId, values);
-        releaseSectionOwnClick(clickSequence);
-      });
+        applySectionState(section, key, contentVisible);
+      }
       return;
     }
+    const actionControl = event.target?.closest?.(
+      'button, a, input, select, textarea, [role="menuitem"]'
+    );
+    const row = actionControl
+      ? null
+      : event.target?.closest?.(
+        "[data-app-action-sidebar-project-row]" +
+        "[data-app-action-sidebar-project-id]"
+      );
     if (row) {
-      const clickSequence = ++sectionOwnClickSequence;
-      sectionOwnClickUntil = Number.POSITIVE_INFINITY;
-      queueMicrotask(() => {
-        const values = sectionSnapshot();
-        const id = row.getAttribute("data-app-action-sidebar-project-id");
-        const visible = contentVisibleForProject(row);
-        if (id && visible !== null) values.project[id] = visible;
-        saveRoleSections(windowRole.roleId, values);
-        releaseSectionOwnClick(clickSequence);
-      });
+      const id = row.getAttribute("data-app-action-sidebar-project-id");
+      const visible = contentVisibleForProject(row);
+      const list = id
+        ? document.querySelector?.(
+          `[data-app-action-sidebar-project-list-id="${id}"]`
+        )
+        : null;
+      if (!id || !list || visible === null) return;
+      event.preventDefault?.();
+      event.stopImmediatePropagation?.();
+      const expanded = !visible;
+      const values = sectionSnapshot();
+      values.builtin = {
+        ...values.builtin,
+        ...roleSections(windowRole.roleId).builtin,
+      };
+      values.project = {
+        ...values.project,
+        ...roleSections(windowRole.roleId).project,
+        [id]: expanded,
+      };
+      saveRoleSections(windowRole.roleId, values);
+      applyProjectState(row, list, expanded);
+      return;
     }
-  }
-
-  function releaseSectionOwnClick(clickSequence = sectionOwnClickSequence) {
-    if (clickSequence !== sectionOwnClickSequence) return;
-    sectionOwnClickUntil = 0;
   }
 
   function installRoleSectionIsolation() {
@@ -519,16 +583,14 @@
     );
     if (typeof MutationObserver === "function" && sectionGuardObserver === null) {
       sectionGuardObserver = new MutationObserver(() => {
-        if (!windowRole || sectionRestoreDepth > 0 ||
-            Date.now() < sectionOwnClickUntil) return;
+        if (!windowRole || sectionRestoreDepth > 0) return;
         clearTimeout(sectionGuardTimer);
         sectionGuardTimer = setTimeout(() => {
           sectionGuardTimer = null;
-          if (!windowRole || sectionRestoreDepth > 0 ||
-              Date.now() < sectionOwnClickUntil) return;
+          if (!windowRole || sectionRestoreDepth > 0) return;
           const expected = roleSections(windowRole.roleId);
           const actual = sectionSnapshot();
-          if (JSON.stringify(expected) === JSON.stringify(actual)) return;
+          if (savedSectionsMatchActual(expected, actual)) return;
           sectionGuardGeneration += 1;
           applyRoleSectionSnapshot();
         }, 0);
@@ -3397,7 +3459,6 @@
     sections: roleSections(windowRole?.roleId),
     guardGeneration: sectionGuardGeneration,
     restoreDepth: sectionRestoreDepth,
-    ownClickUntil: sectionOwnClickUntil,
     status: windowRole ? windowRoleStatus() : {status: "invalid"},
     adapter: {
       nativeLayoutBridge: Boolean(globalThis.__codexPlusSidebarLayout),
