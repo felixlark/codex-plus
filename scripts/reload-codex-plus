@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET="${CODEX_PLUS_SKILL_ROOT:-$HOME/.agents/skills/codex-plus}"
 MANIFEST="$TARGET/manifest.json"
 TIMEOUT="${CODEX_PLUS_RELOAD_TIMEOUT_SECONDS:-60}"
@@ -115,6 +116,8 @@ on reloadMenuItems()
   end tell
 end reloadMenuItems
 
+-- managed status reader reads the live Codex Plus runtime instead of the retired Codex settings category.
+
 tell application "System Events"
   if not (exists process "SmartShadow") then error "SmartShadow 未运行"
   tell process "SmartShadow"
@@ -147,7 +150,7 @@ if [[ "$ORIGINAL_TAB" != "dashboard-root-departments" &&
   exit 1
 fi
 
-wait_result="$(osascript - "$ORIGINAL_TAB" "$EXPECTED_VERSION" "$TIMEOUT" 2>&1 <<'APPLESCRIPT'
+wait_result="$(osascript - "$ORIGINAL_TAB" "$EXPECTED_VERSION" "$TIMEOUT" "$ROOT" 2>&1 <<'APPLESCRIPT'
 on toolbarElements(mainWindow)
   tell application "System Events"
     try
@@ -342,41 +345,8 @@ on settingsRowNamed(mainWindow, wanted)
   end tell
 end settingsRowNamed
 
-on selectedSettingsSection(mainWindow)
+on restoreOriginalView(originalTab)
   tell application "System Events"
-    set sidebarList to my settingsSidebarList(mainWindow)
-    if sidebarList is missing value then error "未找到 SmartShadow 设置边栏"
-    set selectedLabels to {}
-    repeat with rowElement in UI elements of sidebarList
-      try
-        if (role of rowElement as text) is "AXRow" then
-          set selectedValue to false
-          try
-            set selectedValue to value of attribute "AXSelected" of rowElement
-          end try
-          if selectedValue is true then
-            set rowLabel to my firstStaticTextValue(rowElement, 0)
-            if rowLabel is not "" then set end of selectedLabels to rowLabel
-          end if
-        end if
-      end try
-    end repeat
-    if (count of selectedLabels) is 0 then error "无法确认当前 SmartShadow 设置分类"
-    if (count of selectedLabels) is greater than 1 then error "发现多个选中的 SmartShadow 设置分类，拒绝猜测"
-    return item 1 of selectedLabels
-  end tell
-end selectedSettingsSection
-
-on restoreOriginalView(originalTab, originalSettingsSection)
-  tell application "System Events"
-    try
-      if originalSettingsSection is not "" and originalSettingsSection is not "Codex" then
-        set mainWindow to my findMainWindow()
-        set originalSettingsRow to my settingsRowNamed(mainWindow, originalSettingsSection)
-        set selected of originalSettingsRow to true
-        delay 0.2
-      end if
-    end try
     try
       if originalTab is not "dashboard-root-settings" then
         set mainWindow to my findMainWindow()
@@ -408,10 +378,22 @@ on findErrorText(rootElement, depth)
   return ""
 end findErrorText
 
+
+on managedPageStatus(expectedVersion, helperRoot)
+  set helperPath to helperRoot & "/scripts/codex-plus-reload-status.py"
+  try
+    set runtimeVersion to do shell script "python3 " & quoted form of helperPath & " " & quoted form of expectedVersion
+  on error errMsg
+    return "错误:" & errMsg
+  end try
+  return runtimeVersion
+end managedPageStatus
+
 on run argv
   set originalTab to item 1 of argv
   set expectedVersion to item 2 of argv
   set timeoutSeconds to (item 3 of argv) as integer
+  set helperRoot to item 4 of argv
   set expectedStatus to "Codex Plus " & expectedVersion & " 已重载"
   tell application "System Events"
     if not (exists process "SmartShadow") then error "SmartShadow 未运行"
@@ -426,43 +408,23 @@ on run argv
         set mainWindow to my findMainWindow()
       end if
 
-      set originalSettingsSection to ""
       set finalStatus to ""
       set failureText to ""
       try
-        set originalSettingsSection to my selectedSettingsSection(mainWindow)
-        set codexSettingsRow to my settingsRowNamed(mainWindow, "Codex")
-        set codexSelected to false
-        try
-          set codexSelected to value of attribute "AXSelected" of codexSettingsRow
-        end try
-        if codexSelected is not true then
-          set selected of codexSettingsRow to true
-          delay 0.3
-        end if
-
         set deadline to (current date) + timeoutSeconds
         repeat
-          set statusButton to my findStatusButton(mainWindow)
-          if statusButton is not missing value then
-            set statusText to my statusTextOf(statusButton)
-            if statusText is expectedStatus then
-              set finalStatus to statusText
-              exit repeat
-            end if
-            if statusText is not "正在重载 Codex Plus…" and statusText is not "Codex Plus 尚未读取" and statusText is not ("Codex Plus " & expectedVersion & " 可用") then
-              set failureText to statusText
-              try
-                set pageRoot to my settingsPage(mainWindow)
-                if pageRoot is missing value then set pageRoot to mainWindow
-                set errorDetail to my findErrorText(pageRoot, 0)
-                if errorDetail is not "" then set failureText to statusText & "：" & errorDetail
-              end try
-              exit repeat
-            end if
+          set pageStatus to my managedPageStatus(expectedVersion, helperRoot)
+          if pageStatus is expectedStatus then
+            set finalStatus to pageStatus
+            exit repeat
+          end if
+          if pageStatus starts with "错误:" then
+            set failureText to text 6 through -1 of pageStatus
+          else
+            set failureText to "受管页面版本尚未匹配"
           end if
           if (current date) > deadline then
-            set failureText to "等待 " & timeoutSeconds & " 秒后仍未返回 " & expectedStatus
+            set failureText to "等待 " & timeoutSeconds & " 秒后仍未返回 " & expectedStatus & "：" & failureText
             exit repeat
           end if
           delay 0.2
@@ -471,7 +433,7 @@ on run argv
         set failureText to errMsg
       end try
 
-      my restoreOriginalView(originalTab, originalSettingsSection)
+      my restoreOriginalView(originalTab)
       if finalStatus is not "" then return "OK:" & finalStatus
       if failureText is "" then set failureText to "Codex Plus 重载未返回结果"
       error failureText

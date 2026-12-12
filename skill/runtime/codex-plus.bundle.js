@@ -1775,7 +1775,7 @@
 })()
 ;
 (() => {
-  const VERSION = "1.7.8";
+  const VERSION = "1.7.11";
   const old = globalThis.__codexPlusSkill;
   old?.dispose?.();
   try {
@@ -8841,7 +8841,8 @@
     if (!value || typeof value !== "object") return false;
     const schema = value.schema ?? "codex-plus.pin-board.v2";
     if (
-      schema !== LIFECYCLE_SCHEMA ||
+      (schema !== LIFECYCLE_SCHEMA &&
+        schema !== "codex-plus.pin-board.v2") ||
       value.projectGroupID !== projectGroupID ||
       !Number.isInteger(value.generation) ||
       value.generation < 1 ||
@@ -8855,10 +8856,6 @@
       !Array.isArray(value.history)
     ) {
       return false;
-    }
-    if (schema !== LIFECYCLE_SCHEMA) {
-      value.schema = LIFECYCLE_SCHEMA;
-      value.history ??= [];
     }
     return true;
   }
@@ -8881,6 +8878,29 @@
     }
     if (!isLifecycleState(value, projectGroupID)) {
       return {value: null, error: "dispatch-state-invalid"};
+    }
+    if (value.schema !== LIFECYCLE_SCHEMA) {
+      const migrated = {
+        ...value,
+        schema: LIFECYCLE_SCHEMA,
+        history: Array.isArray(value.history) ? [...value.history] : [],
+        migratedFromV2: {
+          schema: value.schema,
+          generation: value.generation,
+          transitionID: value.transitionID ?? `g${value.generation}`,
+          action: value.action,
+          factRevision: value.factRevision,
+          key: value.key,
+          phase: value.phase,
+          at: Number.isFinite(value.at) ? value.at : null,
+          receipt: value.receipt ?? null,
+          error: value.error ?? "",
+        },
+      };
+      if (!writeLifecycle(projectGroupID, migrated)) {
+        return {value: null, error: "dispatch-ledger-unavailable"};
+      }
+      return {value: migrated, error: ""};
     }
     return {value, error: ""};
   }

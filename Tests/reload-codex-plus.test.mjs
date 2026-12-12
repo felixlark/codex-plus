@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -95,11 +96,12 @@ test('reload-codex-plus uses the stable menu entry and settings status', () => {
   assert.match(source, /当前错误/u);
   assert.match(source, /settingsRowNamed/u);
   assert.match(source, /settingsPage/u);
-  assert.match(source, /selectedSettingsSection/u);
-  assert.match(source, /originalSettingsSection/u);
+  assert.doesNotMatch(source, /selectedSettingsSection/u);
+  assert.doesNotMatch(source, /originalSettingsSection/u);
   assert.match(source, /restoreOriginalView/u);
-  assert.match(source, /set selected of codexSettingsRow to true/u);
-  assert.match(source, /set selected of originalSettingsRow to true/u);
+  assert.match(source, /managedPageStatus/u);
+  assert.match(source, /managed status reader/u);
+  assert.doesNotMatch(source, /未找到 SmartShadow 设置分类：Codex/u);
   assert.match(source, /发现多个“重载 Codex Plus”菜单项，拒绝猜测/u);
   assert.match(source, /发现多个 Codex Plus 状态按钮，拒绝猜测/u);
   assert.doesNotMatch(source, /collectReloadButtons/u);
@@ -126,4 +128,81 @@ test('reload-codex-plus AppleScript blocks compile', t => {
     );
     assert.equal(result.status, 0, result.stderr);
   }
+});
+
+test('managed CDP status helper validates host record and evaluates the sole managed page', t => {
+  const base = mkdtempSync(path.join(os.tmpdir(), 'codex-plus-cdp-status-'));
+  t.after(() => rmSync(base, {recursive: true, force: true}));
+  const helper = path.join(root, 'scripts/codex-plus-reload-status.py');
+  const fixture = path.join(root, 'Tests/Fixtures/cdp-status-server.py');
+  const home = path.join(base, 'home');
+  const hostDir = path.join(home, 'Library/Application Support/SmartShadow/codex-window');
+  mkdirSync(hostDir, {recursive: true});
+  const portFile = path.join(base, 'port');
+  const fixtureProcess = spawn('python3', [fixture, portFile], {
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  t.after(() => fixtureProcess.kill('SIGTERM'));
+  const deadline = Date.now() + 5000;
+  while (!existsSync(portFile) && Date.now() < deadline) {
+    spawnSync('sleep', ['0.05']);
+  }
+  assert.equal(existsSync(portFile), true, 'CDP fixture did not start');
+  const [httpPort, websocketPort] = readFileSync(portFile, 'utf8').trim().split(':').map(Number);
+  writeFileSync(
+    path.join(hostDir, 'host.json'),
+    JSON.stringify({
+      schema: 'smart-shadow.managed-codex-host/v1',
+      port: httpPort,
+      endpoint: `ws://127.0.0.1:${httpPort}/devtools/browser/test`,
+    }),
+  );
+  process.env.CODEX_PLUS_TEST_WEBSOCKET_PORT = String(websocketPort);
+
+  const ok = spawnSync('python3', [helper, '9.8.7'], {
+    encoding: 'utf8',
+    env: {...process.env, HOME: home},
+  });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /^Codex Plus 9\.8\.7 已重载$/m);
+
+  const mismatch = spawnSync('python3', [helper, '1.2.3'], {
+    encoding: 'utf8',
+    env: {...process.env, HOME: home},
+  });
+  assert.equal(mismatch.status, 1);
+  assert.match(mismatch.stderr, /版本与安装清单不一致/);
+});
+
+test('managed CDP status helper fails closed for malformed host records', t => {
+  const base = mkdtempSync(path.join(os.tmpdir(), 'codex-plus-cdp-fail-'));
+  t.after(() => rmSync(base, {recursive: true, force: true}));
+  const helper = path.join(root, 'scripts/codex-plus-reload-status.py');
+  const home = path.join(base, 'home');
+  const hostDir = path.join(home, 'Library/Application Support/SmartShadow/codex-window');
+  mkdirSync(hostDir, {recursive: true});
+  const cases = [
+    [{schema: 'wrong', port: 1234, endpoint: 'ws://127.0.0.1:1234/devtools/browser/x'}, /schema/],
+    [{schema: 'smart-shadow.managed-codex-host/v1', port: 1234, endpoint: 'ws://example.com:1234'}, /endpoint/],
+    [{schema: 'smart-shadow.managed-codex-host/v1', port: 1234, endpoint: 'ws://127.0.0.1:9999/devtools/browser/x'}, /不一致/],
+    [{schema: 'smart-shadow.managed-codex-host/v1', port: 1234, endpoint: 'ws://127.0.0.1:1234/devtools/browser/x'}, /target/],
+  ];
+  for (const [record, expected] of cases) {
+    writeFileSync(path.join(hostDir, 'host.json'), JSON.stringify(record));
+    const result = spawnSync('python3', [helper, '9.8.7'], {
+      encoding: 'utf8',
+      env: {...process.env, HOME: home},
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, expected);
+  }
+});
+
+test('reload wait keeps polling through transient helper errors and old versions', () => {
+  const source = readFileSync(reloadScript, 'utf8');
+  assert.match(source, /if pageStatus starts with "错误:" then\n\s+set failureText to text 6 through -1 of pageStatus\n\s+else\n\s+set failureText to "受管页面版本尚未匹配"/u);
+  assert.doesNotMatch(source, /if pageStatus starts with "错误:" then\n\s+set failureText[\s\S]{0,80}exit repeat/u);
+  assert.match(source, /set deadline to \(current date\) \+ timeoutSeconds/u);
+  assert.match(source, /if \(current date\) > deadline then/u);
+  assert.match(source, /error failureText/u);
 });
