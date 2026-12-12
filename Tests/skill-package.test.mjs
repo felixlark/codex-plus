@@ -96,3 +96,20 @@ test('Skill bundle ships no project bootstrap or retired delivery methods', () =
   assert.doesNotMatch(bundle, /\bthread\/queue\/add\b/u);
   assert.doesNotMatch(bundle, /\bthread\/resume\b/u);
 });
+
+test('Skill bundle replaces the snake with circular role badges', () => {
+  assert.doesNotMatch(bundle, /贪吃蛇|codex-plus-snake|__codexPlusSkillGame/u);
+  assert.doesNotMatch(bundle, /data-codex-plus-entry="snake"/u);
+  assert.match(
+    bundle,
+    /data-codex-plus-window-role-badge="true"[\s\S]*border-radius:\s*999px/u,
+  );
+  assert.match(
+    bundle,
+    /"secretary-office":\s*\{label:\s*"秘书办公室",\s*glyph:\s*"秘"\}/u,
+  );
+  assert.match(
+    bundle,
+    /"supervisor-specialist":\s*\{label:\s*"主管与专员",\s*glyph:\s*"管"\}/u,
+  );
+});

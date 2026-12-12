@@ -1775,10 +1775,10 @@
 })()
 ;
 (() => {
-  const VERSION = "1.8.3";
+  const VERSION = "1.8.4";
   const WINDOW_ROLE_SCHEMA = 1;
   const WINDOW_ROLE_IDS = Object.freeze({
-    "secretary-office": {label: "秘书办公室", glyph: "密"},
+    "secretary-office": {label: "秘书办公室", glyph: "秘"},
     "supervisor-specialist": {label: "主管与专员", glyph: "管"},
   });
   const WINDOW_ROLE_STORAGE_KEY = "codex-plus.window-role.v1";
@@ -1829,8 +1829,7 @@
   let toolGroup = null;
   let settingsButton = null;
   let ownsSettingsButton = false;
-  let snakeButton = null;
-  let game = null;
+  let windowRoleBadge = null;
   let notice = null;
   let noticeTimer = null;
   let newTaskClickListener = null;
@@ -1890,6 +1889,21 @@
   style.dataset.codexPlusSkill = "";
   style.textContent = `
     [data-codex-plus-entry] svg { pointer-events: none; }
+    [data-codex-plus-window-role-badge="true"] {
+      width: 28px;
+      height: 28px;
+      flex: 0 0 28px;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      box-sizing: border-box;
+      font: 600 13px/1 system-ui, sans-serif;
+      color: var(--color-text-primary, CanvasText);
+      background: var(--color-surface, Canvas);
+      border: 1px solid var(--color-border-default, currentColor);
+      user-select: none;
+    }
     #codex-plus-skill-notice {
       position: fixed; bottom: 20px; left: 68px; max-width: 340px;
       padding: 11px 14px; border-radius: 12px;
@@ -2025,25 +2039,17 @@
 
   function mountWindowRoleBadge() {
     document.documentElement.dataset.codexPlusWindowRole = windowRole.roleId;
-    let badge = document.querySelector?.(
-      '[data-codex-plus-window-role-badge="true"]'
-    );
-    if (!badge) {
-      badge = document.createElement("div");
-      badge.dataset.codexPlusWindowRoleBadge = "true";
-      badge.style.cssText =
-        "position:fixed;right:12px;top:12px;z-index:2147483646;" +
-        "width:28px;height:28px;border-radius:9px;display:flex;" +
-        "align-items:center;justify-content:center;font:600 13px system-ui;" +
-        "color:var(--color-text-primary,CanvasText);" +
-        "background:var(--color-surface,Canvas);" +
-        "border:1px solid var(--color-border-default,gray);";
-      badge.setAttribute("role", "img");
-      (document.body ?? document.documentElement).append(badge);
+    if (!windowRoleBadge?.isConnected) {
+      windowRoleBadge?.remove?.();
+      windowRoleBadge = document.createElement("span");
+      windowRoleBadge.dataset.codexPlusWindowRoleBadge = "true";
+      windowRoleBadge.dataset.codexPlusWindowRoleId = windowRole.roleId;
+      windowRoleBadge.setAttribute("role", "img");
     }
-    badge.textContent = WINDOW_ROLE_IDS[windowRole.roleId].glyph;
-    badge.title = windowRole.label;
-    badge.setAttribute("aria-label", windowRole.label);
+    windowRoleBadge.dataset.codexPlusWindowRoleId = windowRole.roleId;
+    windowRoleBadge.textContent = WINDOW_ROLE_IDS[windowRole.roleId].glyph;
+    windowRoleBadge.title = windowRole.label;
+    windowRoleBadge.setAttribute("aria-label", windowRole.label);
   }
 
   function sectionSnapshot() {
@@ -2412,6 +2418,7 @@
     ) ?? []) {
       badge.remove();
     }
+    windowRoleBadge = null;
   }
 
   function sideChatCount() {
@@ -2662,383 +2669,6 @@
       notify(`设置入口不可用：${error instanceof Error ? error.message : error}`);
       return false;
     }
-  }
-
-  function createSnakeGame(size = 18, random = Math.random) {
-    let body;
-    let direction;
-    let queuedDirection;
-    let food;
-    let score;
-    let phase;
-    const vectors = {
-      up: [0, -1],
-      down: [0, 1],
-      left: [-1, 0],
-      right: [1, 0],
-    };
-    const same = (left, right) =>
-      left[0] === right[0] && left[1] === right[1];
-
-    function placeFood() {
-      const free = [];
-      for (let y = 0; y < size; y++) {
-        for (let x = 0; x < size; x++) {
-          if (!body.some(point => same(point, [x, y]))) {
-            free.push([x, y]);
-          }
-        }
-      }
-      food = free.length
-        ? free[Math.floor(random() * free.length)]
-        : null;
-      if (!food) phase = "won";
-    }
-
-    function reset() {
-      const y = Math.floor(size / 2);
-      const x = Math.max(2, Math.floor(size / 2) - 2);
-      body = [[x, y], [x - 1, y], [x - 2, y]];
-      direction = "right";
-      queuedDirection = null;
-      score = 0;
-      phase = "ready";
-      placeFood();
-      return snapshot();
-    }
-
-    function snapshot() {
-      return {
-        size,
-        body: body.map(point => [...point]),
-        direction,
-        food: food ? [...food] : null,
-        score,
-        phase,
-      };
-    }
-
-    return {
-      reset,
-      snapshot,
-      start() {
-        if (phase === "ready" || phase === "paused") phase = "running";
-        return snapshot();
-      },
-      pause() {
-        if (phase === "running") phase = "paused";
-        return snapshot();
-      },
-      turn(next) {
-        if (!vectors[next] || queuedDirection ||
-            !["ready", "running", "paused"].includes(phase)) {
-          return;
-        }
-        const current = vectors[direction];
-        const candidate = vectors[next];
-        if (current[0] + candidate[0] !== 0 ||
-            current[1] + candidate[1] !== 0) {
-          queuedDirection = next;
-        }
-      },
-      step() {
-        if (phase !== "running") return snapshot();
-        direction = queuedDirection ?? direction;
-        queuedDirection = null;
-        const vector = vectors[direction];
-        const head = [
-          body[0][0] + vector[0],
-          body[0][1] + vector[1],
-        ];
-        const eating = food && same(head, food);
-        const blocked = head.some(
-          value => value < 0 || value >= size
-        ) || body.slice(0, eating ? body.length : -1).some(
-          point => same(point, head)
-        );
-        if (blocked) {
-          phase = "over";
-          return snapshot();
-        }
-        body.unshift(head);
-        if (eating) {
-          score++;
-          placeFood();
-        } else {
-          body.pop();
-        }
-        return snapshot();
-      },
-    };
-  }
-
-  function openSnakeDialog() {
-    const currentGame = createSnakeGame();
-    currentGame.reset();
-    const dialog = document.createElement("dialog");
-    dialog.id = "codex-plus-snake";
-    dialog.lang = "zh-CN";
-    dialog.setAttribute("aria-labelledby", "codex-plus-snake-title");
-    const dialogStyle = document.createElement("style");
-    dialogStyle.textContent = `
-      #codex-plus-snake {
-        position: fixed; inset: 0; margin: auto;
-        color: var(--color-text-primary, #202123);
-        background: var(--color-surface, #fff);
-        color-scheme: light dark;
-        border: 1px solid var(--color-border-default, #8885);
-        border-radius: 22px; padding: 24px;
-        width: min(440px, calc(100vw - 40px));
-        max-height: calc(100dvh - 48px); overflow: auto;
-        box-shadow: 0 24px 90px #0004;
-        overscroll-behavior: contain;
-        font: 14px system-ui;
-      }
-      #codex-plus-snake::backdrop {
-        background: #0006; overflow: hidden; overscroll-behavior: contain;
-      }
-      #codex-plus-snake h2 { font-size: 22px; font-weight: 650; margin: 0; }
-      #codex-plus-snake p {
-        margin: 10px 0; color: var(--color-text-secondary, #727272);
-      }
-      #codex-plus-snake canvas {
-        display: block; width: 100%; aspect-ratio: 1;
-        border-radius: 12px; background: #111e1c; margin: 16px 0;
-      }
-      #codex-plus-snake button {
-        border: 1px solid #8885; border-radius: 9px; padding: 9px 14px;
-        min-height: 36px; background: transparent; color: inherit;
-        cursor: pointer; font: inherit;
-      }
-      #codex-plus-snake button:hover { background: #8882; }
-      #codex-plus-snake button:focus-visible {
-        outline: 2px solid #36a889; outline-offset: 3px;
-      }
-      #codex-plus-snake [data-snake-actions],
-      #codex-plus-snake [data-snake-directions] {
-        display: flex; gap: 8px; flex-wrap: wrap;
-      }
-      #codex-plus-snake [data-snake-directions] {
-        justify-content: center; margin-top: 14px;
-      }
-      #codex-plus-snake [data-primary] {
-        background: #1d765f; color: white; border-color: transparent;
-      }
-      #codex-plus-snake [data-snake-heading] {
-        display: flex; align-items: center; justify-content: space-between;
-        gap: 12px;
-      }
-    `;
-    const node = (tag, text) => {
-      const element = document.createElement(tag);
-      if (text) element.textContent = text;
-      return element;
-    };
-    const heading = node("div");
-    heading.dataset.snakeHeading = "";
-    const title = node("h2", "贪吃蛇");
-    title.id = "codex-plus-snake-title";
-    const close = node("button", "关闭");
-    close.type = "button";
-    close.addEventListener("click", () => dialog.close());
-    heading.append(title, close);
-    const instructions = node(
-      "p",
-      "方向键 / WASD 移动 · 空格暂停 · Esc 关闭"
-    );
-    instructions.id = "codex-plus-snake-help";
-    const canvas = node("canvas");
-    canvas.width = canvas.height = 540;
-    canvas.setAttribute("aria-label", "贪吃蛇棋盘");
-    canvas.setAttribute("aria-describedby", instructions.id);
-    const status = node("p");
-    status.setAttribute("role", "status");
-    const actions = node("div");
-    actions.dataset.snakeActions = "";
-    const start = node("button", "开始游戏");
-    start.type = "button";
-    start.autofocus = true;
-    start.dataset.primary = "";
-    const restart = node("button", "重新开始");
-    restart.type = "button";
-    actions.append(start, restart);
-    const directions = node("div");
-    directions.dataset.snakeDirections = "";
-    for (const [key, label] of [
-      ["left", "← 左"],
-      ["up", "↑ 上"],
-      ["down", "↓ 下"],
-      ["right", "→ 右"],
-    ]) {
-      const direction = node("button", label);
-      direction.type = "button";
-      direction.addEventListener("click", () => currentGame.turn(key));
-      directions.append(direction);
-    }
-    dialog.append(
-      dialogStyle,
-      heading,
-      instructions,
-      canvas,
-      status,
-      actions,
-      directions
-    );
-    document.body.append(dialog);
-
-    let timer = null;
-    let closed = false;
-    const context = canvas.getContext("2d");
-    function render() {
-      const snapshot = currentGame.snapshot();
-      const cell = 540 / snapshot.size;
-      context.fillStyle = "#111e1c";
-      context.fillRect(0, 0, 540, 540);
-      context.strokeStyle = "#ffffff09";
-      context.lineWidth = 1;
-      for (let index = 1; index < snapshot.size; index++) {
-        context.beginPath();
-        context.moveTo(index * cell, 0);
-        context.lineTo(index * cell, 540);
-        context.moveTo(0, index * cell);
-        context.lineTo(540, index * cell);
-        context.stroke();
-      }
-      snapshot.body.forEach(([x, y], index) => {
-        context.fillStyle = index ? "#4ca68c" : "#b3f1cf";
-        context.fillRect(
-          x * cell + 2,
-          y * cell + 2,
-          cell - 4,
-          cell - 4
-        );
-      });
-      if (snapshot.food) {
-        context.fillStyle = "#ffaf7c";
-        context.beginPath();
-        context.arc(
-          (snapshot.food[0] + 0.5) * cell,
-          (snapshot.food[1] + 0.5) * cell,
-          cell * 0.3,
-          0,
-          Math.PI * 2
-        );
-        context.fill();
-      }
-      const labels = {
-        ready: "准备开始",
-        running: "进行中",
-        paused: "已暂停",
-        over: "游戏结束",
-        won: "你赢了",
-      };
-      status.textContent =
-        `${labels[snapshot.phase]} · 得分 ${snapshot.score}`;
-      start.textContent = snapshot.phase === "running"
-        ? "暂停"
-        : snapshot.phase === "paused"
-          ? "继续"
-          : "开始游戏";
-      if (snapshot.phase !== "running" && timer !== null) {
-        clearInterval(timer);
-        timer = null;
-      }
-    }
-
-    function toggle() {
-      if (currentGame.snapshot().phase === "running") {
-        currentGame.pause();
-      } else {
-        if (["over", "won"].includes(currentGame.snapshot().phase)) {
-          currentGame.reset();
-        }
-        currentGame.start();
-        if (timer === null) {
-          timer = setInterval(() => {
-            currentGame.step();
-            render();
-          }, 140);
-        }
-      }
-      render();
-    }
-
-    const pause = () => {
-      currentGame.pause();
-      render();
-    };
-    const hide = () => {
-      if (document.hidden) pause();
-    };
-    start.addEventListener("click", toggle);
-    restart.addEventListener("click", () => {
-      pause();
-      currentGame.reset();
-      render();
-    });
-    dialog.addEventListener("keydown", event => {
-      if ((event.metaKey || event.ctrlKey) &&
-          event.key.toLowerCase() === "n") {
-        dispose();
-        return;
-      }
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
-      const key = event.key.toLowerCase();
-      const direction = {
-        arrowup: "up",
-        w: "up",
-        arrowdown: "down",
-        s: "down",
-        arrowleft: "left",
-        a: "left",
-        arrowright: "right",
-        d: "right",
-      }[key];
-      if (direction) {
-        event.preventDefault();
-        event.stopPropagation();
-        currentGame.turn(direction);
-      } else if (event.code === "Space") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!event.repeat) toggle();
-      } else if (event.key === "Escape") {
-        event.stopPropagation();
-      }
-    });
-    dialog.addEventListener("cancel", event => event.stopPropagation());
-    window.addEventListener("blur", pause);
-    document.addEventListener("visibilitychange", hide);
-
-    function dispose() {
-      if (closed) return;
-      closed = true;
-      if (timer !== null) clearInterval(timer);
-      timer = null;
-      window.removeEventListener("blur", pause);
-      document.removeEventListener("visibilitychange", hide);
-      if (dialog.open) dialog.close();
-      dialog.remove();
-      if (globalThis.__codexPlusSkillGame === controller) {
-        delete globalThis.__codexPlusSkillGame;
-      }
-      if (game === controller) game = null;
-    }
-
-    const controller = {
-      close: () => dialog.close(),
-      dispose,
-      focus: () => start.focus(),
-      status: () => ({
-        ...currentGame.snapshot(),
-        timerActive: timer !== null,
-      }),
-    };
-    dialog.addEventListener("close", dispose, { once: true });
-    render();
-    dialog.showModal();
-    globalThis.__codexPlusSkillGame = controller;
-    return controller;
   }
 
   function visible(element) {
@@ -4834,10 +4464,7 @@
   }
 
   function icon(id) {
-    const ring = '<circle cx="10" cy="10" r="7.25"/>';
-    if (id === "snake") {
-      return `<svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ring}<path d="M7 6.5h4.5c2.3 0 2.3 3.5 0 3.5h-3c-2.3 0-2.3 3.5 0 3.5H13"/></svg>`;
-    }
+    if (id !== "settings") return "";
     return '<svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="10" cy="10" r="9.25"/><path d="M10 6.75v6.5M6.75 10h6.5"/></svg>';
   }
 
@@ -4963,27 +4590,22 @@
       settingsButton = makeButton("settings", "Codex Plus", openSettings);
       ownsSettingsButton = true;
     }
-    if (!snakeButton?.isConnected) {
-      snakeButton = makeButton("snake", "贪吃蛇", () => {
-        if (game) {
-          game.focus();
-          return;
-        }
-        game = openSnakeDialog();
-      });
-    }
     if (ownsSettingsButton) {
       applyEntryPresentation(settingsButton, found.template);
       if (found.host.firstElementChild !== settingsButton) {
         found.host.prepend(settingsButton);
       }
     }
-    applyEntryPresentation(snakeButton, found.template);
-    if (snakeButton.parentElement !== found.host) {
-      found.host.append(snakeButton);
-    } else if (settingsButton?.nextElementSibling !== snakeButton &&
-               settingsButton?.parentElement === found.host) {
-      settingsButton.after(snakeButton);
+    if (windowRoleBadge && windowRoleBadge.parentElement !== found.host) {
+      if (settingsButton?.parentElement === found.host) {
+        settingsButton.after(windowRoleBadge);
+      } else {
+        found.host.prepend(windowRoleBadge);
+      }
+    } else if (windowRoleBadge &&
+               settingsButton?.parentElement === found.host &&
+               settingsButton.nextElementSibling !== windowRoleBadge) {
+      settingsButton.after(windowRoleBadge);
     }
     if (!style.isConnected) {
       (document.head ?? document.documentElement).append(style);
@@ -5008,10 +4630,9 @@
     if (legacyRails.length !== 1 ||
         document.querySelector('[data-sidebar-navigation-root="true"]')) {
       if (ownsSettingsButton) settingsButton?.remove();
-      snakeButton?.remove();
       settingsButton = null;
       ownsSettingsButton = false;
-      snakeButton = null;
+      windowRoleBadge?.remove();
       footer = null;
       toolGroup = null;
       return;
@@ -5052,20 +4673,6 @@
       );
       ownsSettingsButton = true;
     }
-    if (!snakeButton) {
-      snakeButton = makeButton("snake", "贪吃蛇", () => {
-        if (game) {
-          game.focus();
-          return;
-        }
-        game = openSnakeDialog();
-      });
-    }
-    if (projects && projects !== footerTemplate) {
-      applyPresentation(snakeButton, projects);
-    } else {
-      applyPresentation(snakeButton, footerTemplate);
-    }
     const size = avatar?.getBoundingClientRect().width || 24;
     const svg = ownsSettingsButton ? settingsButton.querySelector("svg") : null;
     if (svg && footerTemplate) {
@@ -5083,8 +4690,16 @@
       candidate.prepend(settingsButton);
     }
     const buttonHost = projects?.parentElement ?? footerTemplate.parentElement;
-    if (buttonHost && buttonHost.lastElementChild !== snakeButton) {
-      buttonHost.append(snakeButton);
+    if (buttonHost && windowRoleBadge?.parentElement !== buttonHost) {
+      const settingsHost = settingsButton?.parentElement === buttonHost
+        ? settingsButton
+        : null;
+      if (settingsHost) settingsHost.after(windowRoleBadge);
+      else buttonHost.append(windowRoleBadge);
+    } else if (buttonHost && windowRoleBadge &&
+               settingsButton?.parentElement === buttonHost &&
+               settingsButton.nextElementSibling !== windowRoleBadge) {
+      settingsButton.after(windowRoleBadge);
     }
     if (!style.isConnected) {
       (document.head ?? document.documentElement).append(style);
@@ -5164,13 +4779,9 @@
     observer = null;
     mainThreadObserver?.disconnect();
     mainThreadObserver = null;
-    game?.dispose?.();
-    game = null;
     if (ownsSettingsButton) settingsButton?.remove();
-    snakeButton?.remove();
     settingsButton = null;
     ownsSettingsButton = false;
-    snakeButton = null;
     newTaskClickListener && document.removeEventListener(
       "click",
       newTaskClickListener,
@@ -5237,8 +4848,6 @@
       new URL(location.href).searchParams.get("initialRoute") ?? "/";
     if (route !== lastRoute) {
       lastRoute = route;
-      game?.dispose?.();
-      game = null;
     }
     schedule();
   }
@@ -5255,20 +4864,20 @@
       return windowRoleStatus();
     },
     status() {
-      const phase = !settingsButton || !snakeButton
+      const phase = !settingsButton ||
+          (windowRole && !windowRoleBadge?.isConnected)
         ? "waiting-for-sidebar"
         : "ready";
       return {
         installed: true,
         version: VERSION,
         phase,
-        entries: [settingsButton, snakeButton]
+        entries: [settingsButton]
           .filter(button => button && visible(button))
           .map(button =>
             button.dataset.codexPlusEntry ??
             button.dataset.smartShadowEntry
           ),
-        game: game?.status?.() ?? null,
         projectOrder:
           globalThis.__codexPlusProjectOrder?.status?.() ?? null,
         supervisorRelay:

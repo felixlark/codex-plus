@@ -540,6 +540,8 @@ test('role protocol accepts only strict secretary and supervisor bindings', () =
   assert.equal(secretaryBadge?.getAttribute('role'), 'img');
   assert.equal(secretaryBadge?.getAttribute('aria-label'), '秘书办公室');
   assert.equal(secretaryBadge?.getAttribute('aria-hidden'), null);
+  assert.equal(secretaryBadge?.dataset.codexPlusWindowRoleId, 'secretary-office');
+  assert.equal(secretaryBadge?.textContent, '秘');
 
   const supervisor = roleWindow('supervisor');
   supervisor.globals.__smartShadowCodexWindowRole = {
@@ -551,6 +553,14 @@ test('role protocol accepts only strict secretary and supervisor bindings', () =
   assert.equal(roleStatus(supervisor).roleId, 'supervisor-specialist');
   assert.equal(roleStatus(supervisor).status, 'bound');
   assert.equal(supervisor.document.documentElement.dataset.codexPlusWindowRole, 'supervisor-specialist');
+  const supervisorBadge = supervisor.createdElements.find(
+    element => element.dataset.codexPlusWindowRoleBadge === 'true',
+  );
+  assert.equal(
+    supervisorBadge?.dataset.codexPlusWindowRoleId,
+    'supervisor-specialist'
+  );
+  assert.equal(supervisorBadge?.textContent, '管');
 
   for (const invalid of [
     undefined,
