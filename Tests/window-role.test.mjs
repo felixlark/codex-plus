@@ -1014,7 +1014,7 @@ test('missing lists record intent and deferred remount restores real content', a
     preventDefault() {},
     stopImmediatePropagation() { stopped = true; },
   });
-  assert.equal(stopped, true);
+  assert.equal(stopped, false);
   assert.equal(roleStatus(page).sections.project['project-section'], false);
 
   page.attachProjectList();

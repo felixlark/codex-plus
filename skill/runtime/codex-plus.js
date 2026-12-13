@@ -72,10 +72,12 @@
   let sectionGuardObserver = null;
   let sectionGuardTimer = null;
   let sectionGuardGeneration = 0;
+  let lastAppliedSectionState = "";
   let sectionRestoreDepth = 0;
   let supervisorRetryPending = false;
   let secretaryInitializationPending = false;
   const roleSectionSnapshots = new Map();
+  const delegatedClicks = new WeakSet();
   let localHomeDirectoryPromise = null;
   let appServerRequestSequence = 0;
   let appServerMessageListener = null;
@@ -306,7 +308,23 @@
       const visible = lists.some(list => visibleHeight(list) > 0);
       const saved = roleSections(windowRole?.roleId).builtin?.[key];
       if (mounted) {
-        builtin[key] = !visible;
+        const emptyList = lists.every(list => {
+          const children = list.children?.length ?? 0;
+          const text = (list.textContent ?? "").trim();
+          const visibleChildren = [...(list.querySelectorAll?.('*') ?? [])]
+            .some(child => visibleHeight(child) > 0);
+          const explicitEmpty = children === 0 && !text && !visibleChildren;
+          const empty = explicitEmpty &&
+            list.getAttribute("aria-hidden") !== "true" &&
+            list.style?.display !== "none";
+          list.dataset.codexPlusRoleEmptyList = String(empty);
+          return empty;
+        });
+        if (!visible && emptyList && typeof saved === "boolean") {
+          builtin[key] = saved;
+        } else {
+          builtin[key] = !visible;
+        }
       }
       else if (typeof saved === "boolean") {
         builtin[key] = saved;
@@ -425,6 +443,18 @@
       }
     }
     if (merged) saveRoleSections(windowRole.roleId, saved);
+    const signature = JSON.stringify({
+      saved: {
+        builtin: saved.builtin,
+        project: saved.project,
+      },
+      actual: {
+        builtin: actual.builtin,
+        project: actual.project,
+      },
+    });
+    if (signature === lastAppliedSectionState) return;
+    lastAppliedSectionState = signature;
     sectionRestoreDepth += 1;
     const headingToKey = {
       Pinned: "pinned",
@@ -525,17 +555,42 @@
   }
 
   function applyProjectState(row, list, expanded) {
-    row.setAttribute("aria-expanded", String(expanded));
-    row.setAttribute(
-      "data-app-action-sidebar-project-collapsed",
-      String(!expanded)
-    );
-    list.setAttribute("aria-hidden", String(!expanded));
-    list.style.setProperty(
-      "display",
-      expanded ? "" : "none",
-      "important"
-    );
+    const desiredExpanded = String(expanded);
+    if (row.getAttribute("aria-expanded") !== desiredExpanded) {
+      row.setAttribute("aria-expanded", desiredExpanded);
+    }
+    const desiredCollapsed = String(!expanded);
+    if (row.getAttribute(
+      "data-app-action-sidebar-project-collapsed"
+    ) !== desiredCollapsed) {
+      row.setAttribute(
+        "data-app-action-sidebar-project-collapsed",
+        desiredCollapsed
+      );
+    }
+    const desiredHidden = String(!expanded);
+    if (list.getAttribute("aria-hidden") !== desiredHidden) {
+      list.setAttribute("aria-hidden", desiredHidden);
+    }
+    const desiredDisplay = expanded ? "" : "none";
+    if (list.style.display !== desiredDisplay) {
+      list.style.setProperty("display", desiredDisplay, "important");
+    }
+  }
+
+  function delegateNativeClick(target) {
+    if (!target || delegatedClicks.has(target)) return;
+    delegatedClicks.add(target);
+    try {
+      const nativeClick = Object.getPrototypeOf?.(target)?.click;
+      if (typeof nativeClick === "function" && nativeClick !== target.click) {
+        nativeClick.call(target);
+      } else {
+        target.click?.();
+      }
+    } finally {
+      delegatedClicks.delete(target);
+    }
   }
 
   function handleSidebarClick(event) {
@@ -557,8 +612,7 @@
       if (key && section) {
         const contentVisible = contentVisibleForSection(section);
         if (contentVisible === null) {
-          event.preventDefault?.();
-          event.stopImmediatePropagation?.();
+          if (delegatedClicks.has(toggle)) return;
           const next = toggle.getAttribute("aria-expanded") !== "true";
           const values = sectionSnapshot();
           values.builtin = {
@@ -579,23 +633,8 @@
             "data-app-action-sidebar-section-collapsed",
             String(!next)
           );
-          if (!toggle.attributes?.codexPlusDelegatingClick) {
-            if (toggle.dataset) toggle.dataset.codexPlusDelegatingClick = "true";
-            else if (toggle.setAttribute) {
-              toggle.setAttribute("data-codex-plus-delegating-click", "true");
-            }
-            queueMicrotask(() => {
-              if (toggle.dataset) delete toggle.dataset.codexPlusDelegatingClick;
-              else toggle.removeAttribute?.("data-codex-plus-delegating-click");
-              const nativeClick = Object.getPrototypeOf?.(toggle)?.click;
-              if (typeof nativeClick === "function" &&
-                  nativeClick !== toggle.click) {
-                nativeClick.call(toggle);
-              } else {
-                toggle.click?.();
-              }
-            });
-          }
+          delegatedClicks.add(toggle);
+          setTimeout(() => delegatedClicks.delete(toggle), 0);
           return;
         }
         const values = sectionSnapshot();
@@ -636,8 +675,7 @@
         ? visible
         : typeof saved === "boolean" ? saved : false;
       if (!list) {
-        event.preventDefault?.();
-        event.stopImmediatePropagation?.();
+        if (delegatedClicks.has(row)) return;
         const next = row.getAttribute("aria-expanded") !== "true";
         const values = sectionSnapshot();
         values.builtin = {
@@ -655,20 +693,8 @@
           "data-app-action-sidebar-project-collapsed",
           String(!next)
         );
-        if (!row.attributes?.codexPlusDelegatingClick) {
-          if (row.dataset) row.dataset.codexPlusDelegatingClick = "true";
-          else row.setAttribute?.("data-codex-plus-delegating-click", "true");
-          queueMicrotask(() => {
-            if (row.dataset) delete row.dataset.codexPlusDelegatingClick;
-            else row.removeAttribute?.("data-codex-plus-delegating-click");
-            const nativeClick = Object.getPrototypeOf?.(row)?.click;
-            if (typeof nativeClick === "function" && nativeClick !== row.click) {
-              nativeClick.call(row);
-            } else {
-              row.click?.();
-            }
-          });
-        }
+        delegatedClicks.add(row);
+        setTimeout(() => delegatedClicks.delete(row), 0);
         return;
       }
       event.preventDefault?.();

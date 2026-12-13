@@ -605,7 +605,7 @@ test('review: click while collapsed project list is absent', async () => {
   notify([{type:'childList'}]);
   await new Promise(resolve => setTimeout(resolve, 60));
   assert.deepEqual({stopped, expanded: expanded(), display: list.style.display},
-    {stopped:true, expanded:true, display:''});
+    {stopped:false, expanded:true, display:''});
 });
 for (const heading of ['Pinned','Departments','Projects','Recents']) test('review: '+heading+' hidden section list remount after expanding while detached', async () => {
   const page = roleWindow('section-review');
