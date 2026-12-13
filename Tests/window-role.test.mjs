@@ -355,6 +355,14 @@ function makeSection(heading, list) {
   return section;
 }
 
+function remountSectionList(section) {
+  const nextList = makeListForTest();
+  section.list = nextList;
+  section.setAttribute('data-app-action-sidebar-section-collapsed', 'false');
+  section.toggle.setAttribute('aria-expanded', 'true');
+  return nextList;
+}
+
 function makeSectionTree(page, headings) {
   const sections = headings.map(heading => makeSection(heading, makeListForTest()));
   page.document.querySelectorAll = selector =>
@@ -1155,4 +1163,60 @@ test('two roles keep opposite section and project states across remount and relo
     reloadSections.every(section => section.list.style.display === '') &&
     reloadProject.list.style.display === 'none'
   );
+});
+
+test('repeated same-state redraws keep opposite role section visibility', async () => {
+  const headings = ['Pinned', 'Departments', 'Projects', 'Recents'];
+  const left = roleWindow('left-repeat-redraw');
+  const right = roleWindow('right-repeat-redraw');
+  const sharedStorage = {
+    values: new Map(),
+    getItem(key) { return this.values.get(key) ?? null; },
+    setItem(key, value) { this.values.set(key, String(value)); },
+    removeItem(key) { this.values.delete(key); },
+  };
+  left.globals.localStorage = sharedStorage;
+  right.globals.localStorage = sharedStorage;
+  const leftSections = makeSectionTree(left, headings);
+  const rightSections = makeSectionTree(right, headings);
+  left.globals.__smartShadowCodexWindowRole = {
+    schemaVersion: 1, roleId: 'secretary-office',
+    windowBindingId: 'left-repeat-binding',
+  };
+  right.globals.__smartShadowCodexWindowRole = {
+    schemaVersion: 1, roleId: 'supervisor-specialist',
+    windowBindingId: 'right-repeat-binding',
+  };
+  execute(left);
+  execute(right);
+  await waitFor(() =>
+    headings.every(heading =>
+      roleStatus(left).sections.builtin[heading.toLowerCase()] === false &&
+      roleStatus(right).sections.builtin[heading.toLowerCase()] === false
+    )
+  );
+
+  for (const section of rightSections) {
+    emitDocumentClick(right, section.toggle);
+  }
+  await waitFor(() =>
+    headings.every(heading =>
+      roleStatus(right).sections.builtin[heading.toLowerCase()] === true
+    )
+  );
+
+  for (let round = 0; round < 4; round += 1) {
+    const leftLists = leftSections.map(section => remountSectionList(section));
+    const rightLists = rightSections.map(section => remountSectionList(section));
+    left.globals.triggerMutationObserver();
+    right.globals.triggerMutationObserver();
+    await waitFor(() => {
+      const rightStatus = right.globals.__codexPlusRoleSectionStatus();
+      if (rightStatus.guardGeneration < round + 1) return false;
+      return leftLists.every(list => list.style.display === '') &&
+        rightLists.every(list => list.style.display === 'none');
+    });
+    assert.equal(leftLists.every(list => list.getAttribute('aria-hidden') === 'false'), true);
+    assert.equal(rightLists.every(list => list.getAttribute('aria-hidden') === 'true'), true);
+  }
 });
