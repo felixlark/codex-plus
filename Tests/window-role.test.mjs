@@ -305,6 +305,42 @@ function addRecentsSection(page) {
   return page.sectionFixture;
 }
 
+function makeSection(heading, list) {
+  const section = {
+    isConnected: true,
+    dataset: {},
+    attributes: {
+      'data-app-action-sidebar-section': '',
+      'data-app-action-sidebar-section-heading': heading,
+      'data-app-action-sidebar-section-collapsed': 'false',
+    },
+    setAttribute(key, value) { this.attributes[key] = String(value); },
+    getAttribute(key) { return this.attributes[key] ?? null; },
+    getBoundingClientRect: () => ({x: 0, y: 0, width: 200, height: 20}),
+    querySelector(selector) {
+      return selector.includes('section-toggle') ? this.toggle : null;
+    },
+    querySelectorAll(selector) {
+      return selector.includes('[role="list"]') ? [this.list] : [];
+    },
+  };
+  const toggle = {
+    attributes: {
+      'data-app-action-sidebar-section-toggle': '',
+      'aria-expanded': 'true',
+    },
+    setAttribute(key, value) { this.attributes[key] = String(value); },
+    getAttribute(key) { return this.attributes[key] ?? null; },
+    closest(selector) {
+      if (selector.includes('section-toggle')) return this;
+      return selector.includes('section') ? section : null;
+    },
+  };
+  section.toggle = toggle;
+  section.list = list;
+  return section;
+}
+
 function addProjectRow(page) {
   const list = {
     isConnected: true,
@@ -372,6 +408,14 @@ function addProjectRow(page) {
         '[data-app-action-sidebar-project-row]' +
         '[data-app-action-sidebar-project-id]') {
       return [row];
+    }
+    if (selector === '[data-sidebar-project-container-id]') {
+      return [{
+        getAttribute: key => key === 'data-sidebar-project-container-id'
+          ? 'project:project-section'
+          : null,
+        querySelector: () => row,
+      }];
     }
     return originalQuerySelectorAll(selector);
   };
@@ -719,4 +763,152 @@ test('project row isolation leaves row actions to the native menu', async () => 
   assert.equal(stopped, false);
   assert.equal(row.getAttribute('aria-expanded'), 'false');
   assert.equal(list.style.display, 'none');
+});
+
+test('deferred section and project lists are restored after re-render and reload', async () => {
+  const page = roleWindow('deferred-lists');
+  const section = addRecentsSection(page);
+  const project = addProjectRow(page);
+  page.globals.__smartShadowCodexWindowRole = {
+    schemaVersion: 1,
+    roleId: 'secretary-office',
+    windowBindingId: 'binding-deferred',
+  };
+  execute(page);
+  await waitFor(() =>
+    roleStatus(page).sections.builtin?.recents === false &&
+    roleStatus(page).sections.project?.['project-section'] === true
+  );
+
+  page.globals.dispatchDocument({
+    type: 'click',
+    target: section.toggle,
+    preventDefault() {},
+    stopImmediatePropagation() {},
+  });
+  page.globals.dispatchDocument({
+    type: 'click',
+    target: project.row,
+    preventDefault() {},
+    stopImmediatePropagation() {},
+  });
+  assert.equal(roleStatus(page).sections.builtin.recents, true);
+  assert.equal(roleStatus(page).sections.project['project-section'], false);
+
+  page.globals.__codexPlusRoleTriggerSectionGuard?.();
+  await waitFor(() => section.list.style.display === 'none');
+  assert.equal(section.list.style.display, 'none');
+
+  const reload = roleWindow('deferred-reload');
+  reload.values = page.values;
+  reload.globals.localStorage = page.globals.localStorage;
+  reload.globals.__smartShadowCodexWindowRole =
+    page.globals.__smartShadowCodexWindowRole;
+  const restoredSection = addRecentsSection(reload);
+  const restoredProject = addProjectRow(reload);
+  execute(reload);
+  await waitFor(() =>
+    roleStatus(reload).sections.builtin?.recents === true &&
+    roleStatus(reload).sections.project?.['project-section'] === false
+  );
+  await waitFor(() =>
+    restoredSection.list.style.display === 'none' &&
+    restoredProject.list.style.display === 'none'
+  );
+});
+
+test('both roles keep four sections and a project independent across remote changes', async () => {
+  const left = roleWindow('left-sections');
+  const right = roleWindow('right-sections');
+  const sharedStorage = {
+    values: new Map(),
+    getItem(key) { return this.values.get(key) ?? null; },
+    setItem(key, value) { this.values.set(key, String(value)); },
+    removeItem(key) { this.values.delete(key); },
+  };
+  left.globals.localStorage = sharedStorage;
+  right.globals.localStorage = sharedStorage;
+
+  const headings = ['Pinned', 'Departments', 'Projects', 'Recents'];
+  const makeList = () => {
+    const list = {
+    isConnected: true,
+    dataset: {},
+    attributes: {'aria-hidden': 'false'},
+    style: {
+      display: '',
+      setProperty(name, value) { if (name === 'display') this.display = value; },
+    },
+    setAttribute(key, value) { this.attributes[key] = String(value); },
+    getAttribute(key) { return this.attributes[key] ?? null; },
+    getBoundingClientRect: () => ({
+      x: 0, y: 0, width: 200,
+      height: list.style.display === 'none' ? 0 : 100,
+    }),
+    };
+    return list;
+  };
+  const leftSections = headings.map(heading =>
+    makeSection(heading, makeList())
+  );
+  const rightSections = headings.map(heading =>
+    makeSection(heading, makeList())
+  );
+  left.document.querySelectorAll = selector =>
+    selector.includes('[data-app-action-sidebar-section]')
+      ? leftSections
+      : [];
+  right.document.querySelectorAll = selector =>
+    selector.includes('[data-app-action-sidebar-section]')
+      ? rightSections
+      : [];
+
+  left.globals.__smartShadowCodexWindowRole = {
+    schemaVersion: 1,
+    roleId: 'secretary-office',
+    windowBindingId: 'left-sections-binding',
+  };
+  right.globals.__smartShadowCodexWindowRole = {
+    schemaVersion: 1,
+    roleId: 'supervisor-specialist',
+    windowBindingId: 'right-sections-binding',
+  };
+  execute(left);
+  execute(right);
+  await waitFor(() =>
+    roleStatus(left).sections.builtin &&
+    roleStatus(right).sections.builtin
+  );
+
+  for (const section of leftSections) {
+    left.globals.dispatchDocument({
+      type: 'click',
+      target: section.toggle,
+      preventDefault() {},
+      stopImmediatePropagation() {},
+    });
+  }
+  for (const section of rightSections.slice().reverse()) {
+    right.globals.dispatchDocument({
+      type: 'click',
+      target: section.toggle,
+      preventDefault() {},
+      stopImmediatePropagation() {},
+    });
+  }
+  assert.deepEqual(
+    headings.map(heading => roleStatus(left).sections.builtin[heading.toLowerCase()]),
+    [true, true, true, true]
+  );
+  assert.deepEqual(
+    headings.map(heading => roleStatus(right).sections.builtin[heading.toLowerCase()]),
+    [true, true, true, true]
+  );
+
+  rightSections[1].setAttribute('data-app-action-sidebar-section-collapsed', 'false');
+  rightSections[1].toggle.setAttribute('aria-expanded', 'true');
+  rightSections[1].list.style.setProperty('display', '', 'important');
+  right.globals.__codexPlusRoleTriggerSectionGuard?.();
+  await waitFor(() => rightSections[1].list.style.display === 'none');
+  assert.equal(leftSections[1].list.style.display, 'none');
 });

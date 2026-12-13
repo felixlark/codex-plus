@@ -288,6 +288,7 @@
       Recents: "recents",
     };
     for (const section of sections) {
+      if (!section?.getAttribute) continue;
       const heading = section.getAttribute(
         "data-app-action-sidebar-section-heading"
       )?.trim();
@@ -307,6 +308,7 @@
       else if (expanded === "true" || collapsed === "false") builtin[key] = false;
     }
     const project = {};
+    const saved = roleSections(windowRole?.roleId);
     for (const container of document.querySelectorAll?.(
       "[data-app-action-sidebar-project-row][data-app-action-sidebar-project-id]"
     ) ?? []) {
@@ -317,6 +319,7 @@
       );
       const visible = list ? visibleHeight(list) > 0 : null;
       if (visible !== null) project[id] = visible;
+      else if (typeof saved.project?.[id] === "boolean") project[id] = saved.project[id];
       else if (container.getAttribute("aria-expanded") === "false") project[id] = false;
       else if (container.getAttribute("aria-expanded") === "true") project[id] = true;
     }
@@ -419,6 +422,7 @@
     for (const section of document.querySelectorAll?.(
       "[data-app-action-sidebar-section]"
     ) ?? []) {
+      if (!section?.getAttribute) continue;
       const heading = section.getAttribute(
         "data-app-action-sidebar-section-heading"
       )?.trim();
@@ -447,7 +451,14 @@
       const list = document.querySelector?.(
         `[data-app-action-sidebar-project-list-id="${id}"]`
       );
-      if (!list) continue;
+      if (!list) {
+        row?.setAttribute("aria-expanded", String(expanded));
+        row?.setAttribute(
+          "data-app-action-sidebar-project-collapsed",
+          String(!expanded)
+        );
+        continue;
+      }
       list.setAttribute("aria-hidden", String(!expanded));
       list.style.setProperty(
         "display",
@@ -473,6 +484,7 @@
   }
 
   function applySectionState(section, key, collapsed) {
+    if (!section?.dataset) return;
     section.setAttribute(
       "data-app-action-sidebar-section-collapsed",
       String(collapsed)
@@ -482,6 +494,7 @@
     );
     toggle?.setAttribute?.("aria-expanded", String(!collapsed));
     for (const list of section.querySelectorAll?.('[role="list"]') ?? []) {
+      if (!list?.dataset || !list?.style?.setProperty) continue;
       list.dataset.codexPlusRoleCollapsed = String(collapsed);
       list.setAttribute("aria-hidden", String(collapsed));
       list.style.setProperty(
@@ -616,6 +629,23 @@
         childList: true,
       });
     }
+    globalThis.__codexPlusRoleTriggerSectionGuard = () => {
+      if (!windowRole || sectionRestoreDepth > 0) return;
+      clearTimeout(sectionGuardTimer);
+      const apply = () => {
+        sectionGuardTimer = null;
+        if (!windowRole || sectionRestoreDepth > 0) return;
+        applyRoleSectionSnapshot();
+        const expected = roleSections(windowRole.roleId);
+        const actual = sectionSnapshot();
+        if (!savedSectionsMatchActual(expected, actual)) {
+          sectionGuardGeneration += 1;
+          applyRoleSectionSnapshot();
+        }
+      };
+      sectionGuardTimer = setTimeout(apply, 0);
+      setTimeout(apply, 20);
+    };
   }
 
   function roleLayoutState() {
