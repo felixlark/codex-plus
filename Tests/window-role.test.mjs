@@ -144,6 +144,12 @@ function roleWindow(name) {
       }
     },
     Node: {ELEMENT_NODE: 1},
+    MouseEvent: class MouseEvent {
+      constructor(type, init = {}) {
+        this.type = type;
+        Object.assign(this, init);
+      }
+    },
     electronBridge: {
       async sendMessageFromView(message) {
         const request = message.request;

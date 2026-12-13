@@ -339,14 +339,16 @@
 
   function contentVisibleForSection(section) {
     if (!section) return null;
+    const lists = [...section.querySelectorAll?.('[role="list"]') ?? []];
+    if (lists.length === 0) return null;
     const collapsed = section.getAttribute(
       "data-app-action-sidebar-section-collapsed"
     ) === "true";
     if (collapsed) return false;
-    for (const list of section.querySelectorAll?.('[role="list"]') ?? []) {
+    for (const list of lists) {
       if (visibleHeight(list) > 0) return true;
     }
-    return visibleHeight(section) > 0;
+    return false;
   }
 
   function contentVisibleForProject(row) {
@@ -442,6 +444,8 @@
       if (!key || typeof collapsed !== "boolean") continue;
       const listed = sectionListForHeading(heading, key);
       if (!listed.section) continue;
+      const mountedLists = [...listed.section.querySelectorAll?.('[role="list"]') ?? []];
+      if (mountedLists.length === 0) continue;
       applySectionState(listed.section, key, collapsed);
     }
     for (const container of document.querySelectorAll?.(
@@ -462,14 +466,7 @@
       const list = document.querySelector?.(
         `[data-app-action-sidebar-project-list-id="${id}"]`
       );
-      if (!list) {
-        row?.setAttribute("aria-expanded", String(expanded));
-        row?.setAttribute(
-          "data-app-action-sidebar-project-collapsed",
-          String(!expanded)
-        );
-        continue;
-      }
+      if (!list) continue;
       list.setAttribute("aria-hidden", String(!expanded));
       list.style.setProperty(
         "display",
@@ -496,23 +493,33 @@
 
   function applySectionState(section, key, collapsed) {
     if (!section?.dataset) return;
-    section.setAttribute(
-      "data-app-action-sidebar-section-collapsed",
-      String(collapsed)
-    );
+    const desiredCollapsed = String(collapsed);
+    if (section.getAttribute(
+      "data-app-action-sidebar-section-collapsed"
+    ) !== desiredCollapsed) {
+      section.setAttribute(
+        "data-app-action-sidebar-section-collapsed",
+        desiredCollapsed
+      );
+    }
     const toggle = section.querySelector?.(
       "[data-app-action-sidebar-section-toggle]"
     );
-    toggle?.setAttribute?.("aria-expanded", String(!collapsed));
+    const desiredExpanded = String(!collapsed);
+    if (toggle?.getAttribute?.("aria-expanded") !== desiredExpanded) {
+      toggle?.setAttribute?.("aria-expanded", desiredExpanded);
+    }
     for (const list of section.querySelectorAll?.('[role="list"]') ?? []) {
       if (!list?.dataset || !list?.style?.setProperty) continue;
       list.dataset.codexPlusRoleCollapsed = String(collapsed);
-      list.setAttribute("aria-hidden", String(collapsed));
-      list.style.setProperty(
-        "display",
-        collapsed ? "none" : "",
-        "important"
-      );
+      const desiredHidden = String(collapsed);
+      if (list.getAttribute("aria-hidden") !== desiredHidden) {
+        list.setAttribute("aria-hidden", desiredHidden);
+      }
+      const desiredDisplay = collapsed ? "none" : "";
+      if (list.style.display !== desiredDisplay) {
+        list.style.setProperty("display", desiredDisplay, "important");
+      }
     }
     section.dataset.codexPlusRoleSection = key;
   }
@@ -549,9 +556,48 @@
       }[heading];
       if (key && section) {
         const contentVisible = contentVisibleForSection(section);
-        if (contentVisible === null) return;
-        event.preventDefault?.();
-        event.stopImmediatePropagation?.();
+        if (contentVisible === null) {
+          event.preventDefault?.();
+          event.stopImmediatePropagation?.();
+          const next = toggle.getAttribute("aria-expanded") !== "true";
+          const values = sectionSnapshot();
+          values.builtin = {
+            ...values.builtin,
+            ...roleSections(windowRole.roleId).builtin,
+            [key]: !next,
+          };
+          values.project = {
+            ...values.project,
+            ...roleSections(windowRole.roleId).project,
+          };
+          saveRoleSections(windowRole.roleId, values);
+          const desiredExpanded = String(next);
+          if (toggle.getAttribute("aria-expanded") !== desiredExpanded) {
+            toggle.setAttribute("aria-expanded", desiredExpanded);
+          }
+          section.setAttribute(
+            "data-app-action-sidebar-section-collapsed",
+            String(!next)
+          );
+          if (!toggle.attributes?.codexPlusDelegatingClick) {
+            if (toggle.dataset) toggle.dataset.codexPlusDelegatingClick = "true";
+            else if (toggle.setAttribute) {
+              toggle.setAttribute("data-codex-plus-delegating-click", "true");
+            }
+            queueMicrotask(() => {
+              if (toggle.dataset) delete toggle.dataset.codexPlusDelegatingClick;
+              else toggle.removeAttribute?.("data-codex-plus-delegating-click");
+              const nativeClick = Object.getPrototypeOf?.(toggle)?.click;
+              if (typeof nativeClick === "function" &&
+                  nativeClick !== toggle.click) {
+                nativeClick.call(toggle);
+              } else {
+                toggle.click?.();
+              }
+            });
+          }
+          return;
+        }
         const values = sectionSnapshot();
         values.builtin = {
           ...values.builtin,
@@ -564,6 +610,8 @@
         };
         saveRoleSections(windowRole.roleId, values);
         applySectionState(section, key, contentVisible);
+        event.preventDefault?.();
+        event.stopImmediatePropagation?.();
       }
       return;
     }
@@ -587,8 +635,40 @@
       const current = typeof visible === "boolean"
         ? visible
         : typeof saved === "boolean" ? saved : false;
-      if (!list && typeof visible === "boolean" && typeof saved === "boolean" &&
-          visible !== saved) {
+      if (!list) {
+        event.preventDefault?.();
+        event.stopImmediatePropagation?.();
+        const next = row.getAttribute("aria-expanded") !== "true";
+        const values = sectionSnapshot();
+        values.builtin = {
+          ...values.builtin,
+          ...roleSections(windowRole.roleId).builtin,
+        };
+        values.project = {
+          ...values.project,
+          ...roleSections(windowRole.roleId).project,
+          [id]: next,
+        };
+        saveRoleSections(windowRole.roleId, values);
+        row.setAttribute("aria-expanded", String(next));
+        row.setAttribute(
+          "data-app-action-sidebar-project-collapsed",
+          String(!next)
+        );
+        if (!row.attributes?.codexPlusDelegatingClick) {
+          if (row.dataset) row.dataset.codexPlusDelegatingClick = "true";
+          else row.setAttribute?.("data-codex-plus-delegating-click", "true");
+          queueMicrotask(() => {
+            if (row.dataset) delete row.dataset.codexPlusDelegatingClick;
+            else row.removeAttribute?.("data-codex-plus-delegating-click");
+            const nativeClick = Object.getPrototypeOf?.(row)?.click;
+            if (typeof nativeClick === "function" && nativeClick !== row.click) {
+              nativeClick.call(row);
+            } else {
+              row.click?.();
+            }
+          });
+        }
         return;
       }
       event.preventDefault?.();
