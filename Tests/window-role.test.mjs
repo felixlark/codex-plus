@@ -1270,3 +1270,78 @@ test('reused section nodes are restored after opposite redraws', async () => {
     assert.equal(sections.every(section => section.list.getAttribute('aria-hidden') === 'true'), true);
   }
 });
+
+test('nested project lists do not churn while the parent section is hidden', async () => {
+  const page = roleWindow('nested-project');
+  const sections = makeSectionTree(page, ['Projects']);
+  const section = sections[0];
+  const nestedList = makeListForTest();
+  nestedList.style.removeProperty = name => {
+    if (name === 'display') nestedList.style.display = '';
+  };
+  const nestedContainer = {
+    attributes: {'data-sidebar-project-container-id': 'project:demo'},
+    dataset: {},
+    setAttribute(key, value) { this.attributes[key] = String(value); },
+    getAttribute(key) { return this.attributes[key] ?? null; },
+    querySelector(selector) {
+      return selector.includes('data-app-action-sidebar-project-row') ? nestedRow : null;
+    },
+  };
+  const nestedRow = {
+    attributes: {
+      'data-app-action-sidebar-project-row': '',
+      'data-app-action-sidebar-project-id': 'demo',
+      'aria-expanded': 'true',
+      'data-app-action-sidebar-project-collapsed': 'false',
+    },
+    setAttribute(key, value) { this.attributes[key] = String(value); },
+    getAttribute(key) { return this.attributes[key] ?? null; },
+  };
+  nestedList.closest = selector => selector.includes('project-container')
+    ? nestedContainer
+    : null;
+  nestedContainer.querySelectorAll = selector =>
+    selector.includes('[role="list"]') ? [nestedList] : [];
+  section.setAttribute('data-app-action-sidebar-section-heading', 'Projects');
+  section.toggle.setAttribute('aria-expanded', 'true');
+  section.list.setAttribute('aria-hidden', 'false');
+  section.list.querySelectorAll = () => [nestedContainer];
+  page.document.querySelector = selector =>
+    selector.includes('project-list-id="demo"') ? nestedList : null;
+  page.document.querySelectorAll = selector => {
+    if (selector.includes('[data-app-action-sidebar-section]')) return sections;
+    if (selector.includes('data-sidebar-project-container-id')) return [nestedContainer];
+    if (selector.includes('data-app-action-sidebar-project-row')) return [nestedRow];
+    return [];
+  };
+  page.globals.__smartShadowCodexWindowRole = {
+    schemaVersion: 1,
+    roleId: 'secretary-office',
+    windowBindingId: 'binding-nested-project',
+  };
+  execute(page);
+  await waitFor(() =>
+    roleStatus(page).sections.builtin.projects === false &&
+    roleStatus(page).sections.project.demo === true
+  );
+
+  emitDocumentClick(page, section.toggle);
+  await waitFor(() => section.list.style.display === 'none');
+  const generation = page.globals.__codexPlusRoleSectionStatus().guardGeneration;
+  for (let round = 0; round < 4; round += 1) {
+    page.globals.triggerMutationObserver();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(
+      page.globals.__codexPlusRoleSectionStatus().guardGeneration,
+      generation,
+    );
+  }
+  assert.equal(nestedRow.getAttribute('aria-expanded'), 'true');
+  assert.equal(nestedList.style.display, '');
+
+  emitDocumentClick(page, section.toggle);
+  await waitFor(() => section.list.style.display === '');
+  assert.equal(nestedRow.getAttribute('aria-expanded'), 'true');
+  assert.equal(nestedList.style.display, '');
+});
