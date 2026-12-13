@@ -1301,6 +1301,13 @@ test('nested project lists do not churn while the parent section is hidden', asy
   nestedList.closest = selector => selector.includes('project-container')
     ? nestedContainer
     : null;
+  section.closest = selector => selector.includes('[data-app-action-sidebar-section]')
+    ? section
+    : section.parentElement ?? null;
+  Object.defineProperty(section, 'parentElement', {
+    configurable: true,
+    get: () => page.document.documentElement,
+  });
   nestedContainer.querySelectorAll = selector =>
     selector.includes('[role="list"]') ? [nestedList] : [];
   section.setAttribute('data-app-action-sidebar-section-heading', 'Projects');
@@ -1344,4 +1351,89 @@ test('nested project lists do not churn while the parent section is hidden', asy
   await waitFor(() => section.list.style.display === '');
   assert.equal(nestedRow.getAttribute('aria-expanded'), 'true');
   assert.equal(nestedList.style.display, '');
+});
+
+test('hidden section ancestry preserves role state without observer churn', async () => {
+  const page = roleWindow('hidden-ancestry');
+  const sections = makeSectionTree(page, ['Projects']);
+  const section = sections[0];
+  const container = {
+    attributes: {'data-sidebar-project-container-id': 'project:hidden'},
+    dataset: {},
+    setAttribute(key, value) { this.attributes[key] = String(value); },
+    getAttribute(key) { return this.attributes[key] ?? null; },
+    querySelector(selector) {
+      return selector.includes('data-app-action-sidebar-project-row') ? row : null;
+    },
+  };
+  const row = {
+    attributes: {
+      'data-app-action-sidebar-project-row': '',
+      'data-app-action-sidebar-project-id': 'hidden',
+      'aria-expanded': 'true',
+      'data-app-action-sidebar-project-collapsed': 'false',
+    },
+    setAttribute(key, value) { this.attributes[key] = String(value); },
+    getAttribute(key) { return this.attributes[key] ?? null; },
+  };
+  const childList = makeListForTest();
+  childList.closest = selector => selector.includes('project-container')
+    ? container
+    : null;
+  container.querySelectorAll = selector =>
+    selector.includes('[role="list"]') ? [childList] : [];
+  let hidden = false;
+  const hiddenAncestor = {
+    getComputedStyle: () => ({display: hidden ? 'none' : 'block'}),
+  };
+  page.globals.getComputedStyle = element =>
+    element === hiddenAncestor ? hiddenAncestor.getComputedStyle() : ({
+      display: element.style?.display || 'block',
+      visibility: 'visible',
+      opacity: '1',
+    });
+  Object.defineProperty(section, 'parentElement', {
+    configurable: true,
+    get: () => hiddenAncestor,
+  });
+  section.closest = selector => selector.includes('[data-app-action-sidebar-section]')
+    ? section
+    : hiddenAncestor;
+  page.document.querySelector = selector =>
+    selector.includes('project-list-id="hidden"') ? childList : null;
+  page.document.querySelectorAll = selector => {
+    if (selector.includes('[data-app-action-sidebar-section]')) return sections;
+    if (selector.includes('data-sidebar-project-container-id')) return [container];
+    if (selector.includes('data-app-action-sidebar-project-row')) return [row];
+    return [];
+  };
+  page.globals.__smartShadowCodexWindowRole = {
+    schemaVersion: 1,
+    roleId: 'secretary-office',
+    windowBindingId: 'binding-hidden-ancestry',
+  };
+  execute(page);
+  await waitFor(() =>
+    roleStatus(page).sections.builtin.projects === false &&
+    roleStatus(page).sections.project.hidden === true
+  );
+
+  hidden = true;
+  const generation = page.globals.__codexPlusRoleSectionStatus().guardGeneration;
+  for (let round = 0; round < 4; round += 1) {
+    page.globals.triggerMutationObserver();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(
+      page.globals.__codexPlusRoleSectionStatus().guardGeneration,
+      generation,
+    );
+  }
+  assert.equal(row.getAttribute('aria-expanded'), 'true');
+  assert.equal(childList.style.display, '');
+
+  hidden = false;
+  page.globals.triggerMutationObserver();
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(row.getAttribute('aria-expanded'), 'true');
+  assert.equal(childList.style.display, '');
 });
