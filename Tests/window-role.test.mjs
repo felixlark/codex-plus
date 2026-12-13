@@ -1018,3 +1018,135 @@ test('missing lists record intent and deferred remount restores real content', a
   await waitFor(() => page.projectList.style.display === 'none');
   assert.equal(page.projectList.getAttribute('aria-hidden'), 'true');
 });
+
+test('four sections restore visible content after hidden list remount', async () => {
+  for (const heading of ['Pinned', 'Departments', 'Projects', 'Recents']) {
+    const page = roleWindow(`section-remount-${heading}`);
+    let notify = null;
+    page.globals.MutationObserver = class {
+      constructor(callback) { this.callback = callback; }
+      observe(node, options) {
+        if (options.attributeFilter?.includes('data-codex-plus-role-expanded')) {
+          notify = this.callback;
+        }
+      }
+      disconnect() {}
+    };
+    const {section, toggle, list} = addRecentsSection(page);
+    section.setAttribute('data-app-action-sidebar-section-heading', heading);
+    page.globals.__smartShadowCodexWindowRole = {
+      schemaVersion: 1,
+      roleId: 'secretary-office',
+      windowBindingId: `binding-${heading}`,
+    };
+    execute(page);
+    const click = () => page.globals.dispatchDocument({
+      type: 'click',
+      target: toggle,
+      preventDefault() {},
+      stopImmediatePropagation() {},
+    });
+
+    click();
+    assert.equal(list.style.display, 'none');
+    const query = section.querySelectorAll;
+    section.querySelectorAll = () => [];
+    click();
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+    section.querySelectorAll = query;
+    notify?.([{type: 'childList'}]);
+    await waitFor(() => list.style.display === '');
+    assert.equal(list.getAttribute('aria-hidden'), 'false');
+  }
+});
+
+test('two roles keep opposite section and project states across remount and reload', async () => {
+  const headings = ['Pinned', 'Departments', 'Projects', 'Recents'];
+  const left = roleWindow('left-opposite');
+  const right = roleWindow('right-opposite');
+  const sharedStorage = {
+    values: new Map(),
+    getItem(key) { return this.values.get(key) ?? null; },
+    setItem(key, value) { this.values.set(key, String(value)); },
+    removeItem(key) { this.values.delete(key); },
+  };
+  left.globals.localStorage = sharedStorage;
+  right.globals.localStorage = sharedStorage;
+  const leftSections = makeSectionTree(left, headings);
+  const rightSections = makeSectionTree(right, headings);
+  const leftProject = addProjectRow(left);
+  const rightProject = addProjectRow(right);
+  left.globals.__smartShadowCodexWindowRole = {
+    schemaVersion: 1, roleId: 'secretary-office',
+    windowBindingId: 'left-opposite-binding',
+  };
+  right.globals.__smartShadowCodexWindowRole = {
+    schemaVersion: 1, roleId: 'supervisor-specialist',
+    windowBindingId: 'right-opposite-binding',
+  };
+  execute(left);
+  execute(right);
+  await waitFor(() =>
+    headings.every(heading =>
+      roleStatus(left).sections.builtin[heading.toLowerCase()] === false &&
+      roleStatus(right).sections.builtin[heading.toLowerCase()] === false
+    )
+  );
+
+  for (const section of rightSections) {
+    emitDocumentClick(right, section.toggle);
+  }
+  await waitFor(() =>
+    headings.every(heading =>
+      roleStatus(left).sections.builtin[heading.toLowerCase()] === false &&
+      roleStatus(right).sections.builtin[heading.toLowerCase()] === true
+    )
+  );
+
+  for (const section of leftSections) {
+    section.list.style.setProperty('display', 'none', 'important');
+    section.setAttribute('data-app-action-sidebar-section-collapsed', 'true');
+    section.toggle.setAttribute('aria-expanded', 'false');
+  }
+  for (const section of rightSections) {
+    section.list.style.setProperty('display', '', 'important');
+    section.setAttribute('data-app-action-sidebar-section-collapsed', 'false');
+    section.toggle.setAttribute('aria-expanded', 'true');
+  }
+  for (const section of leftSections) section.querySelectorAll = () => [];
+  for (const section of rightSections) section.querySelectorAll = () => [];
+  for (const section of leftSections) emitDocumentClick(left, section.toggle);
+  for (const section of rightSections) emitDocumentClick(right, section.toggle);
+  for (const section of leftSections) {
+    section.querySelectorAll = selector => selector.includes('[role="list"]') ? [section.list] : [];
+  }
+  for (const section of rightSections) {
+    section.querySelectorAll = selector => selector.includes('[role="list"]') ? [section.list] : [];
+  }
+  left.globals.triggerMutationObserver();
+  right.globals.triggerMutationObserver();
+  await waitFor(() =>
+    leftSections.every(section => section.list.style.display === '') &&
+    rightSections.every(section => section.list.style.display === 'none')
+  );
+
+  left.detachProjectList();
+  emitDocumentClick(left, leftProject.row);
+  left.attachProjectList();
+  left.projectList.style.setProperty('display', '', 'important');
+  left.globals.triggerMutationObserver();
+  await waitFor(() => left.projectList.style.display === 'none');
+  assert.equal(rightProject.list.style.display, '');
+
+  const reload = roleWindow('left-opposite-reload');
+  reload.globals.localStorage = sharedStorage;
+  reload.globals.__smartShadowCodexWindowRole =
+    left.globals.__smartShadowCodexWindowRole;
+  const reloadSections = makeSectionTree(reload, headings);
+  const reloadProject = addProjectRow(reload);
+  execute(reload);
+  await waitFor(() =>
+    reloadSections.every(section => section.list.style.display === '') &&
+    reloadProject.list.style.display === 'none'
+  );
+});

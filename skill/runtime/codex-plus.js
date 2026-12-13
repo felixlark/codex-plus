@@ -301,11 +301,22 @@
         "data-app-action-sidebar-section-collapsed"
       );
       const expanded = toggle?.getAttribute?.("aria-expanded");
-      const visible = [...section.querySelectorAll?.('[role="list"]') ?? []]
-        .some(list => visibleHeight(list) > 0);
-      if (visible) builtin[key] = false;
-      else if (expanded === "false" || collapsed === "true") builtin[key] = true;
-      else if (expanded === "true" || collapsed === "false") builtin[key] = false;
+      const lists = [...section.querySelectorAll?.('[role="list"]') ?? []];
+      const mounted = lists.length > 0;
+      const visible = lists.some(list => visibleHeight(list) > 0);
+      const saved = roleSections(windowRole?.roleId).builtin?.[key];
+      if (mounted) {
+        builtin[key] = !visible;
+      }
+      else if (typeof saved === "boolean") {
+        builtin[key] = saved;
+      }
+      else if (expanded === "false" || collapsed === "true") {
+        builtin[key] = true;
+      }
+      else if (expanded === "true" || collapsed === "false") {
+        builtin[key] = false;
+      }
     }
     const project = {};
     const saved = roleSections(windowRole?.roleId);
