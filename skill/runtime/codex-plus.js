@@ -72,9 +72,6 @@
   let sectionGuardObserver = null;
   let sectionGuardTimer = null;
   let sectionGuardGeneration = 0;
-  let lastAppliedSectionState = "";
-  const appliedSectionElements = new WeakSet();
-  let lastAppliedSectionSignature = "";
   let sectionRestoreDepth = 0;
   let supervisorRetryPending = false;
   let secretaryInitializationPending = false;
@@ -445,31 +442,6 @@
       }
     }
     if (merged) saveRoleSections(windowRole.roleId, saved);
-    const nodes = roleControlledSectionNodes();
-    const fresh = nodes.filter(node => !appliedSectionElements.has(node)).length;
-    const signature = JSON.stringify({
-      saved: {
-        builtin: saved.builtin,
-        project: saved.project,
-      },
-      actual: {
-        builtin: actual.builtin,
-        project: actual.project,
-      },
-      fresh: fresh > 0,
-    });
-    if (signature === lastAppliedSectionState && fresh === 0) return;
-    lastAppliedSectionState = signature;
-    lastAppliedSectionSignature = JSON.stringify({
-      saved: {
-        builtin: saved.builtin,
-        project: saved.project,
-      },
-      actual: {
-        builtin: actual.builtin,
-        project: actual.project,
-      },
-    });
     sectionRestoreDepth += 1;
     const headingToKey = {
       Pinned: "pinned",
@@ -520,7 +492,6 @@
       );
     }
     sectionRestoreDepth -= 1;
-    for (const node of nodes) appliedSectionElements.add(node);
   }
 
   function savedSectionsMatchActual(saved, actual) {
@@ -535,43 +506,6 @@
       }
     }
     return true;
-  }
-
-  function roleControlledSectionNodes() {
-    const nodes = [];
-    for (const section of document.querySelectorAll?.(
-      "[data-app-action-sidebar-section]"
-    ) ?? []) {
-      if (!section?.getAttribute ||
-          !section.getAttribute("data-app-action-sidebar-section-heading")) {
-        continue;
-      }
-      nodes.push(section);
-      const toggle = section.querySelector?.(
-        "[data-app-action-sidebar-section-toggle]"
-      );
-      if (toggle) nodes.push(toggle);
-      for (const list of section.querySelectorAll?.('[role="list"]') ?? []) {
-        nodes.push(list);
-      }
-    }
-    for (const container of document.querySelectorAll?.(
-      "[data-sidebar-project-container-id]"
-    ) ?? []) {
-      nodes.push(container);
-      const row = container.querySelector?.(
-        "[data-app-action-sidebar-project-row][data-app-action-sidebar-project-id]"
-      );
-      if (row) nodes.push(row);
-      const id = row?.getAttribute?.("data-app-action-sidebar-project-id");
-      if (id) {
-        const list = document.querySelector?.(
-          `[data-app-action-sidebar-project-list-id="${id}"]`
-        );
-        if (list) nodes.push(list);
-      }
-    }
-    return nodes;
   }
 
   function applySectionState(section, key, collapsed) {
@@ -794,20 +728,6 @@
           const expected = roleSections(windowRole.roleId);
           const actual = sectionSnapshot();
           if (savedSectionsMatchActual(expected, actual)) return;
-          const signature = JSON.stringify({
-            saved: {
-              builtin: expected.builtin,
-              project: expected.project,
-            },
-            actual: {
-              builtin: actual.builtin,
-              project: actual.project,
-            },
-          });
-          if (signature === lastAppliedSectionSignature &&
-              roleControlledSectionNodes().every(
-                node => appliedSectionElements.has(node)
-              )) return;
           sectionGuardGeneration += 1;
           applyRoleSectionSnapshot();
         }, 0);

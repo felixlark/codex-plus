@@ -1206,8 +1206,20 @@ test('repeated same-state redraws keep opposite role section visibility', async 
   );
 
   for (let round = 0; round < 4; round += 1) {
-    const leftLists = leftSections.map(section => remountSectionList(section));
-    const rightLists = rightSections.map(section => remountSectionList(section));
+    const leftLists = leftSections.map((section, index) => index % 2 === 0
+      ? remountSectionList(section)
+      : section.list);
+    const rightLists = rightSections.map((section, index) => index % 2 === 0
+      ? remountSectionList(section)
+      : section.list);
+    for (const list of [...leftLists, ...rightLists]) {
+      list.style.setProperty('display', '', 'important');
+      list.setAttribute('aria-hidden', 'false');
+    }
+    for (const section of [...leftSections, ...rightSections]) {
+      section.setAttribute('data-app-action-sidebar-section-collapsed', 'false');
+      section.toggle.setAttribute('aria-expanded', 'true');
+    }
     left.globals.triggerMutationObserver();
     right.globals.triggerMutationObserver();
     await waitFor(() => {
@@ -1218,5 +1230,43 @@ test('repeated same-state redraws keep opposite role section visibility', async 
     });
     assert.equal(leftLists.every(list => list.getAttribute('aria-hidden') === 'false'), true);
     assert.equal(rightLists.every(list => list.getAttribute('aria-hidden') === 'true'), true);
+  }
+});
+
+test('reused section nodes are restored after opposite redraws', async () => {
+  const page = roleWindow('reused-nodes');
+  const sections = makeSectionTree(page, ['Pinned', 'Departments', 'Projects', 'Recents']);
+  page.globals.__smartShadowCodexWindowRole = {
+    schemaVersion: 1,
+    roleId: 'secretary-office',
+    windowBindingId: 'binding-reused-nodes',
+  };
+  execute(page);
+  await waitFor(() =>
+    sections.every(section => roleStatus(page).sections.builtin[
+      section.getAttribute('data-app-action-sidebar-section-heading').toLowerCase()
+    ] === false)
+  );
+
+  for (const section of sections) emitDocumentClick(page, section.toggle);
+  await waitFor(() =>
+    sections.every(section => section.list.style.display === 'none')
+  );
+
+  for (let round = 0; round < 4; round += 1) {
+    for (const section of sections) {
+      section.list.style.setProperty('display', '', 'important');
+      section.list.setAttribute('aria-hidden', 'false');
+      section.setAttribute('data-app-action-sidebar-section-collapsed', 'false');
+      section.toggle.setAttribute('aria-expanded', 'true');
+    }
+    const status = page.globals.__codexPlusRoleSectionStatus();
+    page.globals.triggerMutationObserver();
+    await waitFor(() =>
+      page.globals.__codexPlusRoleSectionStatus().guardGeneration >
+        status.guardGeneration
+    );
+    assert.equal(sections.every(section => section.list.style.display === 'none'), true);
+    assert.equal(sections.every(section => section.list.getAttribute('aria-hidden') === 'true'), true);
   }
 });
