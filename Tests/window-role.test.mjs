@@ -102,6 +102,7 @@ function roleWindow(name) {
     },
   };
   const documentListeners = {};
+  const mutationListeners = [];
   document.addEventListener = (type, listener) => {
     documentListeners[type] ??= [];
     documentListeners[type].push(listener);
@@ -118,7 +119,11 @@ function roleWindow(name) {
     localStorage: storage,
     sessionStorage: storage,
     location: {href: 'http://localhost/'},
-    MutationObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class {
+      constructor(callback) { mutationListeners.push(callback); }
+      observe() {}
+      disconnect() {}
+    },
     navigator: {locks: null},
     setTimeout,
     clearTimeout,
@@ -215,6 +220,9 @@ function roleWindow(name) {
   };
   globals.dispatchDocument = event => {
     for (const listener of documentListeners[event?.type] ?? []) listener(event);
+  };
+  globals.triggerMutationObserver = () => {
+    for (const listener of mutationListeners) listener([]);
   };
   globals.dispatchEvent = event => {
     for (const listener of globals.listeners?.[event?.type] ?? []) {
@@ -341,6 +349,50 @@ function makeSection(heading, list) {
   return section;
 }
 
+function makeSectionTree(page, headings) {
+  const sections = headings.map(heading => makeSection(heading, makeListForTest()));
+  page.document.querySelectorAll = selector =>
+    selector.includes('[data-app-action-sidebar-section]') ? sections : [];
+  page.globals.getComputedStyle = element => ({
+    display: element.style?.display || 'block',
+    visibility: 'visible',
+    contentVisibility: 'auto',
+    opacity: '1',
+  });
+  return sections;
+}
+
+function makeListForTest() {
+  const list = {
+    isConnected: true,
+    dataset: {},
+    attributes: {'aria-hidden': 'false'},
+    style: {
+      display: '',
+      setProperty(name, value) { if (name === 'display') this.display = value; },
+    },
+    setAttribute(key, value) { this.attributes[key] = String(value); },
+    getAttribute(key) { return this.attributes[key] ?? null; },
+    getBoundingClientRect: () => ({
+      x: 0, y: 0, width: 200,
+      height: list.style.display === 'none' ? 0 : 100,
+    }),
+  };
+  return list;
+}
+
+function emitDocumentClick(page, target) {
+  let prevented = false;
+  let stopped = false;
+  page.globals.dispatchDocument({
+    type: 'click',
+    target,
+    preventDefault() { prevented = true; },
+    stopImmediatePropagation() { stopped = true; },
+  });
+  return {prevented, stopped};
+}
+
 function addProjectRow(page) {
   const list = {
     isConnected: true,
@@ -395,10 +447,11 @@ function addProjectRow(page) {
     },
   };
   const originalQuerySelector = page.document.querySelector;
+  let projectListAttached = true;
   page.document.querySelector = selector => {
     if (selector ===
         '[data-app-action-sidebar-project-list-id="project-section"]') {
-      return list;
+      return projectListAttached ? list : null;
     }
     return originalQuerySelector(selector);
   };
@@ -425,6 +478,13 @@ function addProjectRow(page) {
     contentVisibility: 'auto',
     opacity: '1',
   });
+  page.detachProjectList = () => {
+    projectListAttached = false;
+  };
+  page.attachProjectList = () => {
+    projectListAttached = true;
+  };
+  page.projectList = list;
   page.projectFixture = {row, list, action};
   return page.projectFixture;
 }
@@ -795,7 +855,7 @@ test('deferred section and project lists are restored after re-render and reload
   assert.equal(roleStatus(page).sections.builtin.recents, true);
   assert.equal(roleStatus(page).sections.project['project-section'], false);
 
-  page.globals.__codexPlusRoleTriggerSectionGuard?.();
+  page.globals.triggerMutationObserver();
   await waitFor(() => section.list.style.display === 'none');
   assert.equal(section.list.style.display, 'none');
 
@@ -908,7 +968,53 @@ test('both roles keep four sections and a project independent across remote chan
   rightSections[1].setAttribute('data-app-action-sidebar-section-collapsed', 'false');
   rightSections[1].toggle.setAttribute('aria-expanded', 'true');
   rightSections[1].list.style.setProperty('display', '', 'important');
-  right.globals.__codexPlusRoleTriggerSectionGuard?.();
+  right.globals.triggerMutationObserver();
   await waitFor(() => rightSections[1].list.style.display === 'none');
   assert.equal(leftSections[1].list.style.display, 'none');
+});
+
+test('missing lists record intent and deferred remount restores real content', async () => {
+  const page = roleWindow('missing-lists');
+  const sections = makeSectionTree(page, ['Pinned', 'Departments', 'Projects', 'Recents']);
+  const project = addProjectRow(page);
+  page.globals.__smartShadowCodexWindowRole = {
+    schemaVersion: 1,
+    roleId: 'secretary-office',
+    windowBindingId: 'binding-missing-lists',
+  };
+  execute(page);
+  await waitFor(() =>
+    Object.keys(roleStatus(page).sections.builtin).length === 4 &&
+    typeof roleStatus(page).sections.project['project-section'] === 'boolean'
+  );
+
+  for (const section of sections) {
+    section.list.style.setProperty('display', 'none', 'important');
+    section.setAttribute('data-app-action-sidebar-section-collapsed', 'true');
+    section.toggle.setAttribute('aria-expanded', 'false');
+  }
+  project.list.style.setProperty('display', 'none', 'important');
+  project.row.setAttribute('aria-expanded', 'false');
+  emitDocumentClick(page, project.row);
+  await waitFor(() =>
+    roleStatus(page).sections.project['project-section'] === true
+  );
+
+  page.detachProjectList();
+  let stopped = false;
+  page.globals.dispatchDocument({
+    type: 'click',
+    target: project.row,
+    preventDefault() {},
+    stopImmediatePropagation() { stopped = true; },
+  });
+  assert.equal(stopped, true);
+  assert.equal(roleStatus(page).sections.project['project-section'], false);
+
+  page.attachProjectList();
+  page.projectList.style.setProperty('display', '', 'important');
+  project.row.setAttribute('aria-expanded', 'true');
+  page.globals.triggerMutationObserver();
+  await waitFor(() => page.projectList.style.display === 'none');
+  assert.equal(page.projectList.getAttribute('aria-hidden'), 'true');
 });

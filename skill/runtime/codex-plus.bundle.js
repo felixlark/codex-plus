@@ -2343,16 +2343,22 @@
       );
     if (row) {
       const id = row.getAttribute("data-app-action-sidebar-project-id");
+      if (!id) return;
+      const list = document.querySelector?.(
+        `[data-app-action-sidebar-project-list-id="${id}"]`
+      );
+      const saved = roleSections(windowRole.roleId).project?.[id];
       const visible = contentVisibleForProject(row);
-      const list = id
-        ? document.querySelector?.(
-          `[data-app-action-sidebar-project-list-id="${id}"]`
-        )
-        : null;
-      if (!id || !list || visible === null) return;
+      const current = typeof visible === "boolean"
+        ? visible
+        : typeof saved === "boolean" ? saved : false;
+      if (!list && typeof visible === "boolean" && typeof saved === "boolean" &&
+          visible !== saved) {
+        return;
+      }
       event.preventDefault?.();
       event.stopImmediatePropagation?.();
-      const expanded = !visible;
+      const expanded = !current;
       const values = sectionSnapshot();
       values.builtin = {
         ...values.builtin,
@@ -2364,7 +2370,14 @@
         [id]: expanded,
       };
       saveRoleSections(windowRole.roleId, values);
-      applyProjectState(row, list, expanded);
+      if (list) applyProjectState(row, list, expanded);
+      else {
+        row.setAttribute("aria-expanded", String(expanded));
+        row.setAttribute(
+          "data-app-action-sidebar-project-collapsed",
+          String(!expanded)
+        );
+      }
       return;
     }
   }
@@ -2405,23 +2418,6 @@
         childList: true,
       });
     }
-    globalThis.__codexPlusRoleTriggerSectionGuard = () => {
-      if (!windowRole || sectionRestoreDepth > 0) return;
-      clearTimeout(sectionGuardTimer);
-      const apply = () => {
-        sectionGuardTimer = null;
-        if (!windowRole || sectionRestoreDepth > 0) return;
-        applyRoleSectionSnapshot();
-        const expected = roleSections(windowRole.roleId);
-        const actual = sectionSnapshot();
-        if (!savedSectionsMatchActual(expected, actual)) {
-          sectionGuardGeneration += 1;
-          applyRoleSectionSnapshot();
-        }
-      };
-      sectionGuardTimer = setTimeout(apply, 0);
-      setTimeout(apply, 20);
-    };
   }
 
   function roleLayoutState() {
