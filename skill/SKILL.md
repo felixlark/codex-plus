@@ -9,11 +9,15 @@ Codex Plus 现在是 Smart Shadow 受管 Codex 页面增强的唯一源码入口
 
 Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载器，以及「操作 → 重载 Codex Plus」菜单项和设置页同名手动入口。页面内的窗口设置、时间格式、`Command+T`、分屏和 Codex Plus 入口都在本仓维护。
 
-## 受管页面只读诊断
+## 单专员页加载与只读诊断
 
-在源码目录执行 `python3 scripts/codex-plus-reload-status.py --diagnose`。该命令仅核对现有宿主记录、浏览器会话和两张主页面，输出能力计数。它不启动或重载应用，不向会话发送消息。角色地址、宿主标记、页面目标和连接必须一一对应。角色缺失时不按标题或顺序补配。诊断通过只表明接口存在，不能代替版本重载回执或实际绑定验收。
+Smart Shadow 负责一个受管宿主、一个专员主页面和一个原生窗口。秘书使用独立应用。插件不创建、选择、关闭或重排页面。保留的 `supervisor-specialist` 仅是专员页协议标记。缺少身份时不按标题或顺序补配。
 
-页面加载后通过 `__codexPlusSkill.status().projectPersistence` 区分等待初始化、阻塞、运行与部分映射。缺少 `getInitialSidebarBootstrap` 时报告 `sidebar-bootstrap-unavailable`，沿原有定时器等待，达到上限后保留诊断。恢复需要宿主提供完整侧栏基线和唯一角色绑定，必要时由宿主按原加载流程重新初始化。没有可信基线时不从页面显示名推导归属。已有运行中的持久化实例保留。
+本候选的宿主对接约定待联合核实。App 在注入前核实进程、浏览器会话、唯一主目标、原生窗口和当前文档，并对即将加载的插件包原始字节计算 SHA-256。宿主记录 `managedPage` 与注入的 `__smartShadowCodexWindowRole` 同时提供字符串 `targetId`、`windowId`、`documentEpoch`、`bundleSHA256`。现有角色对象的版本、角色和窗口绑定保留。角色与会话参数必须唯一且和宿主一致。每次换页、重连或重新附着都要撤销旧代次。App 必须在身份冲突时拒绝注入，页面本身不能证明其他窗口不存在。
+
+在源码目录执行 `python3 scripts/codex-plus-reload-status.py --diagnose`。该命令不启动或重载应用，不发送消息。主页面数量不为一或宿主证明缺失时，先拒绝，再由宿主恢复。身份核验后分别核对安装清单、包摘要、页面实际版本、运行状态、消息桥、侧栏初始化方法、基线和持久化状态。成功诊断不替代正式重载回执。版本检查和诊断均在返回前复核会话、目标、文档和制品。
+
+侧栏数据只接受同文档 `electronBridge.getInitialSidebarBootstrap()` 返回的当前 `documentEpoch` 和 `globalStateEntries`。其中 `local-projects`、`thread-project-assignments` 和 `projectless-thread-ids` 必须各出现一次。缺失不可视为空，冲突不可按先后顺序选取。通过 `__codexPlusSkill.status().projectPersistence` 查看基线验证和映射状态。保留已有实例及在途工作，不从其他页面借用数据。
 
 ## Codex Use 页面接口
 
@@ -80,7 +84,7 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 - Projects 区默认项目组优先显示待决或未读项目；同等情况按最近更新时间排序，并保留 Pinned、Departments 和自定义分区。点击或键盘打开项目后先延后重排，待收起项目、按 Escape、Tab 移出项目或点击项目外部时再使用最新状态排序；同一次导航把焦点程序化移到正文不会提前释放。重排后会清空原生 `Next/Previous Sidebar Item` 的旧行缓存，菜单和快捷键继续按当前可见顺序导航。
 - 打开部门主管任务时，右侧自动展开该部门 GitHub Issue 列表；打开项目主管任务时，按当前任务工作区对应的项目仓库打开 Issue 列表。新标签以创建增量和主 frame 导航事件确认归属，不依赖尚不可读的 webview URL；已有同一目标 Tab 时直接切回，不重复新建。
 - 打开专员任务时，优先按当前线程的已登记标题绑定打开唯一主 Issue 详情。绑定明确缺失时，十部门项目按已核实的项目名到规范仓映射选仓库，并核对规范仓确实挂在该项目；Cabinet 这类 ChatGPT-backed 项目还要核对本地项目、provider 项目和线程顺序三项绑定。普通项目只有在原生项目组真实包含当前线程且仓库解析唯一时才打开。没有可信项目组、仓库有歧义或绑定冲突时保持失败关闭。右侧已有会话时只采用主区线程身份，不替换右栏标签或内容。
-- 受管 Codex 页脚在设置入口后显示当前窗口角色标识：秘书办公室为圆形“秘”，主管与专员为圆形“管”；标识只用于辨识，不触发设置或导航。
+- 受管专员页保留原有角色标识，仅用于辨识，不触发设置或导航。
 - 点击项目行里的“新建任务 / 新聊天”后，等 Codex 真正建立任务，再自动触发 `Command+T` 分屏。
 
 Codex 的空白新任务落地页本身不接受 `Command+T`；因此自动分屏会等首条任务建立后再执行，不会在空白页硬发无效按键。

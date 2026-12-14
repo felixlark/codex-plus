@@ -1,3 +1,5 @@
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import projectPersistence from '../skill/runtime/project-persistence.js';
@@ -287,28 +289,37 @@ function managedPage(){
     document:{querySelectorAll:()=>[],documentElement:{dataset:{codexPlusWindowRole:role}}},
     location:new URL('app://-/index.html?smart-shadow.managed-codex-role='+role+
       '&smart-shadow.managed-codex-nonce=fixture'),
-    __smartShadowCodexWindowRole:{schemaVersion:1,roleId:role,windowBindingId:'fixture-'+role},
+    __smartShadowCodexWindowRole:{schemaVersion:1,roleId:role,windowBindingId:'fixture-'+role,
+      targetId:'page-1',windowId:'native-1',documentEpoch:'epoch-a',bundleSHA256:'a'.repeat(64)},
     MutationObserver:class {},
     electronBridge:{sendMessageFromView:()=>assert.fail('unexpected request')},
     setInterval(fn){timers.add(fn);return fn;},
     clearInterval(fn){timers.delete(fn);},
   };
-  return {page,timers};
+  const bundle=readFileSync(new URL('../skill/runtime/codex-plus.bundle.js',import.meta.url),'utf8');
+  const first=readFileSync(new URL('../skill/runtime/managed-codex-window.js',import.meta.url),'utf8');
+  const persistence=readFileSync(new URL('../skill/runtime/project-persistence.js',import.meta.url),'utf8');
+  const preamble=bundle.slice(0,bundle.indexOf(first));
+  assert.match(preamble,/function managedPageIdentity/);
+  const events={};
+  Object.assign(page,{URL,setTimeout,clearTimeout,addEventListener:(name,fn)=>{events[name]=fn;}});
+  const install=()=>vm.runInNewContext(preamble+persistence+'\n})();',page);
+  install();
+  return {page,timers,events,install,api:page.__codexPlusProjectPersistenceFactory};
 }
 
 test('missing sidebar bootstrap is diagnosable, bounded and safe on late preload',async()=>{
-  const {page,timers}=managedPage();
-  const {autoInstall,diagnostics}=projectPersistence;
+  const {page,timers,api:{autoInstall,diagnostics}}=managedPage();
   assert.equal(autoInstall(page),null);
   assert.equal(autoInstall(page),null);
   assert.equal(timers.size,1);
-  assert.deepEqual(diagnostics(page),{
+  assert.deepEqual({...diagnostics()},{
     phase:'waiting',reason:'sidebar-bootstrap-unavailable',exhausted:false,
   });
   const [retry]=timers;
   for(let i=0;i<60;i++)retry();
   assert.equal(timers.size,0);
-  assert.deepEqual(diagnostics(page),{
+  assert.deepEqual({...diagnostics()},{
     phase:'blocked',reason:'sidebar-bootstrap-unavailable',exhausted:true,
   });
   let calls=0;
@@ -317,13 +328,12 @@ test('missing sidebar bootstrap is diagnosable, bounded and safe on late preload
   assert.equal(autoInstall(page),guard);
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(calls,1);
-  assert.equal(diagnostics(page).reason,'initialization-failed');
+  assert.equal(diagnostics().reason,'initialization-failed');
   guard.dispose();
 });
 
 test('managed bootstrap requires the exact writer and refuses a changed binding in flight',async()=>{
-  const {page,timers}=managedPage();
-  const {autoInstall,diagnostics}=projectPersistence;
+  const {page,timers,api:{autoInstall,diagnostics}}=managedPage();
   let read=0;
   let release;
   page.electronBridge.getInitialSidebarBootstrap=()=>new Promise(resolve=>{
@@ -332,7 +342,7 @@ test('managed bootstrap requires the exact writer and refuses a changed binding 
   const role=page.__smartShadowCodexWindowRole;
   role.windowBindingId='other';
   assert.equal(autoInstall(page),null);
-  assert.equal(diagnostics(page).reason,'managed-page-unverified');
+  assert.equal(diagnostics().reason,'managed-page-unverified');
   assert.equal(read,0);
   role.windowBindingId='fixture-'+role.roleId;
   const [retry]=timers;
@@ -343,10 +353,10 @@ test('managed bootstrap requires the exact writer and refuses a changed binding 
   assert.equal(autoInstall(page),guard);
   role.windowBindingId='changed';
   release({globalStateEntries:[
-    {key:'local-projects',value:{}},{key:'thread-project-assignments',value:{}}
+    {key:'local-projects',value:{}},{key:'thread-project-assignments',value:{}},{key:'projectless-thread-ids',value:[]}
   ]});
   await assert.rejects(guard.initialize(),/binding changed/);
-  assert.equal(diagnostics(page).reason,'page-binding-changed');
+  assert.equal(diagnostics().reason,'page-binding-changed');
   guard.dispose();
 });
 
@@ -374,6 +384,7 @@ test('mismatched thread reads and a move during read cannot bind the wrong proje
       sidebarDocument:sidebar([source,target]),
       bootstrap:async()=>({globalStateEntries:[
         {key:'local-projects',value:localProjects},{key:'thread-project-assignments',value:{}},
+        {key:'projectless-thread-ids',value:[]},
       ]}),
       request:async(method,params)=>{
         if(method==='project/list')return{data:serverProjects,nextCursor:null};
@@ -394,4 +405,88 @@ test('mismatched thread reads and a move during read cannot bind the wrong proje
     assert.deepEqual(writes,[]);
     guard.dispose();
   }
+});
+
+
+test('managed loader rejects missing identity or a secretary before starting any module',()=>{
+  for(const key of ['windowId','targetId','documentEpoch','bundleSHA256','windowBindingId','roleId','alias']){
+    const {page,install}=managedPage();
+    delete page.__codexPlusProjectPersistenceFactory;
+    if(key==='roleId'){
+      page.location.searchParams.set('smart-shadow.managed-codex-role','secretary-office');
+      page.__smartShadowCodexWindowRole.roleId='secretary-office';
+      page.__smartShadowCodexWindowRole.windowBindingId='fixture-secretary-office';
+    }else if(key==='alias'){
+      page.__smartShadowWindowRole={...page.__smartShadowCodexWindowRole,windowId:'native-2'};
+    }else delete page.__smartShadowCodexWindowRole[key];
+    install();
+    assert.equal(page.__codexPlusProjectPersistenceFactory,undefined);
+  }
+});
+
+test('same document must supply a complete non-conflicting baseline before any request',async()=>{
+  const good=[
+    {key:'local-projects',value:localProjects},
+    {key:'thread-project-assignments',value:{[THREAD_A]:{projectKind:'local',projectId:CABINET_LOCAL}}},
+    {key:'projectless-thread-ids',value:[]},
+  ];
+  for(const entries of [good.slice(0,2),good.slice(1),[good[0],good[2]],
+      [...good,good[2]],[...good.slice(0,2),{...good[2],value:[THREAD_A]}]]){
+    const {page,api}=managedPage();
+    let requests=0;
+    page.electronBridge.sendMessageFromView=()=>requests++;
+    page.electronBridge.getInitialSidebarBootstrap=async()=>({documentEpoch:'epoch-a',globalStateEntries:entries});
+    const guard=api.autoInstall(page);
+    await assert.rejects(guard.initialize());
+    assert.equal(requests,0);
+    assert.equal(guard.diagnostics().baselineVerified,false);
+    guard.dispose();
+  }
+});
+
+test('bootstrap from another document cannot be adopted after navigation or reattachment',async()=>{
+  for(const change of ['documentEpoch','windowId','targetId','pagehide','replaceBridge','staleData','missingEpoch']){
+    const {page,events,api}=managedPage();
+    let requests=0;
+    page.electronBridge.sendMessageFromView=()=>requests++;
+    page.electronBridge.getInitialSidebarBootstrap=async()=>{
+      if(change==='pagehide')events.pagehide();
+      else if(change==='replaceBridge')page.electronBridge={...page.electronBridge};
+      else if(!['staleData','missingEpoch'].includes(change))page.__smartShadowCodexWindowRole[change]='changed';
+      return {documentEpoch:change==='missingEpoch'?undefined:change==='staleData'?'epoch-b':'epoch-a',globalStateEntries:[
+        {key:'local-projects',value:localProjects},
+        {key:'thread-project-assignments',value:{}},
+        {key:'projectless-thread-ids',value:[]},
+      ]};
+    };
+    const guard=api.autoInstall(page);
+    await assert.rejects(guard.initialize(),/binding changed|document changed/);
+    assert.equal(requests,0);
+    assert.equal(guard.diagnostics().baselineVerified,false);
+    guard.dispose();
+  }
+});
+
+test('same-document sidebar baseline with one mapping becomes ready without touching a thread',async()=>{
+  const {page,api,events}=managedPage();
+  const requests=[];
+  page.electronBridge.getInitialSidebarBootstrap=async()=>({
+    documentEpoch:'epoch-a',globalStateEntries:[
+      {key:'local-projects',value:localProjects},
+      {key:'thread-project-assignments',value:{[THREAD_A]:{projectKind:'local',projectId:CABINET_LOCAL}}},
+      {key:'projectless-thread-ids',value:[THREAD_B]},
+    ],
+  });
+  page.electronBridge.sendMessageFromView=({request})=>{
+    requests.push(request.method);
+    events.message({data:{type:'mcp-response',message:{id:request.id,
+      result:{data:serverProjects,nextCursor:null}}}});
+  };
+  const guard=api.autoInstall(page);
+  await guard.initialize();
+  await guard.tick();
+  assert.equal(guard.diagnostics().baselineVerified,true);
+  assert.equal(guard.diagnostics().phase,'ready');
+  assert.deepEqual(requests,['project/list']);
+  guard.dispose();
 });

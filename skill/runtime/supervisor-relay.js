@@ -1545,6 +1545,7 @@
 
   function currentPolicy() {
     if (disposed || detached || globalThis.document !== attachedDocument) return null;
+    if (typeof managedIdentity !== "undefined" && managedIdentity && !managedIdentityCurrent()) return null;
     try {
       if (authority && authority === globalThis.__smartShadowCodexUseAuthority) {
         return authority.current();
@@ -1557,6 +1558,8 @@
 
   function allowed(context, tool, policy = currentPolicy()) {
     if (!policy || !context || !validString(policy.documentEpoch, token) ||
+        (typeof managedIdentity !== "undefined" && managedIdentity &&
+          policy.documentEpoch !== managedIdentity.documentEpoch) ||
         context.documentEpoch !== policy.documentEpoch || context.generation !== policy.generation ||
         context.projectId !== policy.projectId ||
         (tool.startsWith("message.") && policy.messagesEnabled !== true) ||

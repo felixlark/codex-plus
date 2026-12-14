@@ -105,7 +105,7 @@ async function launch(t, fixture = FIXTURE) {
     });
     server.closeAllConnections?.();
     await new Promise(resolve => server.close(resolve));
-    rmSync(profile, {recursive: true, force: true});
+    rmSync(profile, {recursive: true, force: true, maxRetries: 4, retryDelay: 100});
   });
   const portFile = path.join(profile, 'DevToolsActivePort');
   const port = await waitFor(() => existsSync(portFile)

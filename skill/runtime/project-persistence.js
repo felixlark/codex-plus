@@ -194,21 +194,28 @@
       return{status:'unknown',reason:'thread-project-assignments-unavailable'};
     }
     const projectless=globalStateValue(bootstrap,'projectless-thread-ids');
+    if(!Array.isArray(projectless)){
+      return{status:'unknown',reason:'projectless-thread-ids-unavailable'};
+    }
     const baseline=new Map();
     for(const [rawThreadId,assignment] of Object.entries(assignments)){
       const threadId=normalizeThreadID(rawThreadId);
-      if(!threadId)continue;
+      if(!threadId||baseline.has(threadId)){
+        return{status:'unknown',reason:'assignment-identity-invalid'};
+      }
       const localProjectId=assignment?.projectKind==='local'&&
         typeof assignment.projectId==='string'
         ?assignment.projectId.trim()
         :null;
-      baseline.set(threadId,localProjectId||null);
+      if(!localProjectId)return{status:'unknown',reason:'assignment-project-unverified'};
+      baseline.set(threadId,localProjectId);
     }
-    if(Array.isArray(projectless)){
-      for(const rawThreadId of projectless){
-        const threadId=normalizeThreadID(rawThreadId);
-        if(threadId&&!baseline.has(threadId))baseline.set(threadId,null);
+    for(const rawThreadId of projectless){
+      const threadId=normalizeThreadID(rawThreadId);
+      if(!threadId||baseline.has(threadId)){
+        return{status:'unknown',reason:'projectless-identity-conflict'};
       }
+      baseline.set(threadId,null);
     }
     return{status:'ready',baseline};
   }
@@ -242,6 +249,7 @@
     if(!sidebarDocument||typeof request!=='function'||typeof bootstrap!=='function'){
       throw new Error('project persistence requires document, request and bootstrap');
     }
+    let baselineVerified=false;
     let lastTickFailed=false;
     let started=false;
     let disposed=false;
@@ -283,14 +291,18 @@
       if(!force&&localProjects&&now-projectsLoadedAt<PROJECT_CACHE_MS){
         return;
       }
+      baselineVerified=false;
       const data=await bootstrap();
       if(!data||typeof data!=='object'){
         throw new Error('sidebar bootstrap unavailable');
       }
+      const parsed=baselineFromBootstrap(data);
+      if(parsed.status!=='ready')throw new Error(parsed.reason);
       const nextLocalProjects=globalStateValue(data,'local-projects');
-      if(!nextLocalProjects||typeof nextLocalProjects!=='object'){
+      if(!nextLocalProjects||typeof nextLocalProjects!=='object'||Array.isArray(nextLocalProjects)){
         throw new Error('local projects unavailable');
       }
+      baselineVerified=true;
       serverProjects=await listAllServerProjects(request);
       localProjects=nextLocalProjects;
       projectMap=buildServerProjectMap(localProjects,serverProjects);
@@ -314,9 +326,10 @@
         baseline=parsed.baseline;
         state.baselineCount=baseline.size;
         const nextLocalProjects=globalStateValue(data,'local-projects');
-        if(!nextLocalProjects||typeof nextLocalProjects!=='object'){
+        if(!nextLocalProjects||typeof nextLocalProjects!=='object'||Array.isArray(nextLocalProjects)){
           throw new Error('local projects unavailable');
         }
+        baselineVerified=true;
         localProjects=nextLocalProjects;
         serverProjects=await listAllServerProjects(request);
         projectMap=buildServerProjectMap(localProjects,serverProjects);
@@ -517,6 +530,7 @@
           lastTickFailed||state.unknowns.length?'partial':'ready',
         reason:!ready&&state.failures?'initialization-failed':
           lastTickFailed?'synchronization-failed':state.unknowns.length?'mapping-unresolved':null,
+        baselineVerified,
         unresolved:state.unknowns.length,
       };
     }
@@ -583,17 +597,11 @@
 
   function pageBinding(clientRoot){
     if(clientRoot.location?.protocol!=='app:')return 'legacy';
-    let url;
-    try{url=new URL(clientRoot.location.href);}catch{return null;}
-    const roles=url.searchParams.getAll('smart-shadow.managed-codex-role');
-    const nonces=url.searchParams.getAll('smart-shadow.managed-codex-nonce');
-    const role=clientRoot.__smartShadowCodexWindowRole??clientRoot.__smartShadowWindowRole;
-    if(url.host!=='-'||url.pathname!=='/index.html'||roles.length!==1||
-        roles[0]!=='supervisor-specialist'||nonces.length!==1||!nonces[0]||
-        role?.schemaVersion!==1||role.roleId!==roles[0]||
-        role.windowBindingId!==nonces[0]+'-'+roles[0]||
-        clientRoot.document?.documentElement?.dataset?.codexPlusWindowRole!==roles[0])return null;
-    return role.windowBindingId;
+    if(typeof managedPageIdentity!=='function')return null;
+    const identity=managedPageIdentity(clientRoot);
+    if(!identity||!managedIdentityCurrent?.()||
+        clientRoot.document?.documentElement?.dataset?.codexPlusWindowRole!=='supervisor-specialist')return null;
+    return JSON.stringify(identity);
   }
 
   function missingCapability(clientRoot){
@@ -610,7 +618,7 @@
   function diagnostics(clientRoot=root){
     const reason=missingCapability(clientRoot);
     const guard=clientRoot.__codexPlusProjectPersistence;
-    if(guard&&reason==='managed-page-unverified')return{phase:'blocked',reason:'page-binding-changed'};
+    if(guard&&reason==='managed-page-unverified')return{phase:'blocked',reason:'page-binding-changed',baselineVerified:false};
     if(reason)return{
       phase:clientRoot.__codexPlusProjectPersistenceRetry?'waiting':'blocked',
       reason,exhausted:exhausted.has(clientRoot),
@@ -641,19 +649,30 @@
       const binding=pageBinding(clientRoot);
       const document=clientRoot.document;
       const bridge=clientRoot.electronBridge;
+      const initialSidebar=bridge.getInitialSidebarBootstrap;
       const request=createAppServerRequest(clientRoot);
       const check=()=>{
         if(clientRoot.document!==document||missingCapability(clientRoot)||pageBinding(clientRoot)!==binding||
-            clientRoot.electronBridge!==bridge)throw new Error('page binding changed');
+            clientRoot.electronBridge!==bridge||bridge.getInitialSidebarBootstrap!==initialSidebar)throw new Error('page binding changed');
       };
       const guard=createProjectPersistenceGuard({
         sidebarDocument:clientRoot.document,
-        request:(method,params)=>{check();return request(method,params);},
-        bootstrap:()=>{check();return bridge.getInitialSidebarBootstrap();},
+        request:async(method,params)=>{
+          check();
+          const result=await request(method,params);
+          check();
+          return result;
+        },
+        bootstrap:async()=>{
+          check();
+          const data=binding==='legacy'?await initialSidebar.call(bridge):await readManagedSidebar();
+          check();
+          return data;
+        },
       });
       const report=guard.diagnostics;
       guard.diagnostics=()=>{
-        try{check();}catch{return{phase:'blocked',reason:'page-binding-changed'};}
+        try{check();}catch{return{phase:'blocked',reason:'page-binding-changed',baselineVerified:false};}
         return report();
       };
       guard.start();

@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
 import {
@@ -69,10 +70,18 @@ function runStatusFixture(t, mode, expectedVersion = '9.8.7') {
     'Library/Application Support/SmartShadow/codex-window',
   );
   mkdirSync(hostDir, {recursive: true});
+  const skill=path.join(home,'.agents/skills/codex-plus');
+  mkdirSync(path.join(skill,'runtime'),{recursive:true});
+  const digest=createHash('sha256').update('fixture').digest('hex');
+  writeFileSync(path.join(skill,'runtime/codex-plus.bundle.js'),mode==='wrong_bundle'?'other':'fixture');
+  writeFileSync(path.join(skill,'manifest.json'),JSON.stringify({
+    schema:'smart-shadow.codex-plus-skill/v1',name:'codex-plus',version:'9.8.7',
+    source:'felixlark/codex-plus skill/runtime',runtime:'runtime/codex-plus.bundle.js',
+  }));
   const portFile = path.join(base, 'port');
   const fixtureProcess = spawn('python3', [fixture, portFile], {
     stdio: ['ignore', 'ignore', 'pipe'],
-    env: {...process.env, CDP_STATUS_TARGET_MODE: mode},
+    env: {...process.env, CDP_STATUS_TARGET_MODE: mode, FIXTURE_DIGEST:digest},
   });
   t.after(() => fixtureProcess.kill('SIGTERM'));
   const deadline = Date.now() + 5000;
@@ -88,6 +97,9 @@ function runStatusFixture(t, mode, expectedVersion = '9.8.7') {
     JSON.stringify({
       schema: 'smart-shadow.managed-codex-host/v1',
       pid: fixtureProcess.pid,
+      managedPage: mode==='no_proof'?undefined:{
+        targetId:'supervisor-specialist',windowId:'native-1',documentEpoch:'epoch-a',bundleSHA256:digest,
+      },
       port: httpPort,
       endpoint: `ws://127.0.0.1:${httpPort}/devtools/browser/test`,
       nonce: 'fixture-managed-nonce',
@@ -95,7 +107,7 @@ function runStatusFixture(t, mode, expectedVersion = '9.8.7') {
   );
   return spawnSync('python3', [helper, expectedVersion], {
     encoding: 'utf8',
-    env: {...process.env, HOME: home},
+    env: {...process.env, HOME: home,CODEX_PLUS_SKILL_ROOT:skill},
   });
 }
 
@@ -171,49 +183,13 @@ test('reload-codex-plus AppleScript blocks compile', t => {
   }
 });
 
-test('managed CDP status helper validates host record and both role pages', t => {
-  const base = mkdtempSync(path.join(os.tmpdir(), 'codex-plus-cdp-status-'));
-  t.after(() => rmSync(base, {recursive: true, force: true}));
-  const helper = path.join(root, 'scripts/codex-plus-reload-status.py');
-  const fixture = path.join(root, 'Tests/Fixtures/cdp-status-server.py');
-  const home = path.join(base, 'home');
-  const hostDir = path.join(home, 'Library/Application Support/SmartShadow/codex-window');
-  mkdirSync(hostDir, {recursive: true});
-  const portFile = path.join(base, 'port');
-  const fixtureProcess = spawn('python3', [fixture, portFile], {
-    stdio: ['ignore', 'ignore', 'pipe'],
-  });
-  t.after(() => fixtureProcess.kill('SIGTERM'));
-  const deadline = Date.now() + 5000;
-  while (!existsSync(portFile) && Date.now() < deadline) {
-    spawnSync('sleep', ['0.05']);
-  }
-  assert.equal(existsSync(portFile), true, 'CDP fixture did not start');
-  const [httpPort, websocketPort] = readFileSync(portFile, 'utf8').trim().split(':').map(Number);
-  writeFileSync(
-    path.join(hostDir, 'host.json'),
-    JSON.stringify({
-      schema: 'smart-shadow.managed-codex-host/v1',
-      port: httpPort,
-      endpoint: `ws://127.0.0.1:${httpPort}/devtools/browser/test`,
-      nonce: 'fixture-managed-nonce',
-    }),
-  );
-  process.env.CODEX_PLUS_TEST_WEBSOCKET_PORT = String(websocketPort);
-
-  const ok = spawnSync('python3', [helper, '9.8.7'], {
-    encoding: 'utf8',
-    env: {...process.env, HOME: home},
-  });
-  assert.equal(ok.status, 0, ok.stderr);
-  assert.match(ok.stdout, /^Codex Plus 9\.8\.7 已重载$/m);
-
-  const mismatch = spawnSync('python3', [helper, '1.2.3'], {
-    encoding: 'utf8',
-    env: {...process.env, HOME: home},
-  });
-  assert.equal(mismatch.status, 1);
-  assert.match(mismatch.stderr, /版本与安装清单不一致/);
+test('managed CDP status helper verifies one specialist page and the installed artifact', t => {
+  const ok=runStatusFixture(t,'valid');
+  assert.equal(ok.status,0,ok.stderr);
+  assert.match(ok.stdout,/^Codex Plus 9.8.7 已重载$/m);
+  const mismatch=runStatusFixture(t,'valid','1.2.3');
+  assert.equal(mismatch.status,1);
+  assert.match(mismatch.stderr,/版本与安装清单不一致/);
 });
 
 test('managed CDP status helper fails closed for malformed host records', t => {
@@ -228,7 +204,7 @@ test('managed CDP status helper fails closed for malformed host records', t => {
     [{schema: 'smart-shadow.managed-codex-host/v1', port: 1234, endpoint: 'ws://example.com:1234'}, /endpoint/],
     [{schema: 'smart-shadow.managed-codex-host/v1', port: 1234, endpoint: 'ws://127.0.0.1:9999/devtools/browser/x'}, /不一致/],
     [{schema: 'smart-shadow.managed-codex-host/v1', port: 1234, endpoint: 'ws://127.0.0.1:1234/devtools/browser/x'}, /nonce/],
-    [{schema: 'smart-shadow.managed-codex-host/v1', port: 1234, endpoint: 'ws://127.0.0.1:1234/devtools/browser/x', nonce: 'test-nonce'}, /target/],
+    [{schema: 'smart-shadow.managed-codex-host/v1', port: 1234, endpoint: 'ws://127.0.0.1:1234/devtools/browser/x', nonce: 'test-nonce'}, /进程未核实/],
   ];
   for (const [record, expected] of cases) {
     writeFileSync(path.join(hostDir, 'host.json'), JSON.stringify(record));
@@ -243,10 +219,22 @@ test('managed CDP status helper fails closed for malformed host records', t => {
 
 test('managed CDP status helper fails closed for incomplete or conflicting role pages', t => {
   const cases = [
-    ['single', /必须恰好为 2 个/u],
-    ['shared_target', /受管页面目标/u],
+    ['empty', /必须恰好为 1 个/u],
+    ['unbound_pair', /必须恰好为 1 个/u],
+    ['duplicate', /必须恰好为 1 个/u],
+    ['secretary', /角色或 nonce/u],
+    ['unbound', /角色或 nonce/u],
     ['wrong_target', /受管页面目标/u],
-    ['duplicate', /角色重复: secretary-office/u],
+    ['no_proof', /宿主未确认/u],
+    ['missing_marker', /文档代次不一致/u],
+    ['changed_document', /文档代次不一致/u],
+    ['changed_window', /文档代次不一致/u],
+    ['wrong_bundle', /制品与安装文件不一致/u],
+    ['no_runtime', /运行时未加载/u],
+    ['waiting', /运行时未加载/u],
+    ['no_bootstrap', /侧栏初始化/u],
+    ['no_baseline', /授权基线/u],
+    ['conflict', /映射未核实/u],
     ['wrong_nonce', /角色或 nonce 参数无效/u],
   ];
   for (const [mode, expected] of cases) {
@@ -266,17 +254,16 @@ test('reload wait keeps polling through transient helper errors and old versions
 });
 
 
-test('read-only diagnostics distinguish an unbound pair from missing sidebar preload', t => {
-  for (const mode of ['unbound','no_bootstrap','valid']) {
+test('single-page diagnostics separate bootstrap, baseline and persistence', t => {
+  for (const mode of ['no_bootstrap','no_baseline','conflict','valid']) {
     const result = runStatusFixture(t,mode,'--diagnose');
     assert.equal(result.status,mode==='valid'?0:1,result.stderr);
-    assert.doesNotMatch(result.stdout+result.stderr,/fixture-managed-nonce|not-for-output|devtools/u);
+    assert.doesNotMatch(result.stdout+result.stderr,/fixture-managed-nonce|not-for-output|devtools|epoch-a/u);
     const report=JSON.parse(result.stdout);
-    assert.equal(report.pages,2);
-    assert.equal(report.verifiedRoleURLs,mode==='unbound'?0:2);
-    assert.equal(report.counts.bootstrap,mode==='valid'?2:0);
-    if(mode==='unbound')assert.match(result.stderr,/未唯一映射/u);
-    if(mode==='no_bootstrap')assert.match(result.stderr,/侧栏初始化/u);
+    assert.equal(report.identityMatched,true);
+    assert.equal(report.bootstrap,mode!=='no_bootstrap');
+    assert.equal(report.baseline,mode!=='no_baseline');
+    assert.equal(report.ready,mode!=='conflict');
     assert.doesNotMatch(result.stdout,/已重载/u);
   }
 });

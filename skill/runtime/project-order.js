@@ -155,8 +155,9 @@
 
   async function loadBootstrap() {
     try {
-      const value = await globalThis.electronBridge
-        ?.getInitialSidebarBootstrap?.();
+      const value = typeof managedIdentity !== "undefined" && managedIdentity
+        ? await readManagedSidebar()
+        : await globalThis.electronBridge?.getInitialSidebarBootstrap?.();
       if (disposed) return;
       applyBootstrap(value);
     } catch {
