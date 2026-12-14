@@ -25,12 +25,12 @@ def fail(message):
     raise SystemExit(1)
 
 
-def read_host():
+def read_host(diagnose=False):
     try:
         raw = HOST_RECORD.read_text(encoding="utf-8")
         record = json.loads(raw)
     except Exception as error:
-        fail("无法读取受管宿主 host.json: " + str(error))
+        fail("无法读取受管宿主 host.json" if diagnose else "无法读取受管宿主 host.json: " + str(error))
     if record.get("schema") != SCHEMA:
         fail("受管宿主 host.json schema 不符")
     port = record.get("port")
@@ -47,10 +47,24 @@ def read_host():
     nonce = record.get("nonce")
     if not isinstance(nonce, str) or not nonce.strip():
         fail("受管宿主 nonce 无效")
+    if diagnose:
+        pid = record.get("pid")
+        if type(pid) is not int or pid <= 0:
+            fail("受管宿主进程未核实")
+        try:
+            os.kill(pid, 0)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=2) as response:
+                browser = urlparse(json.load(response)["webSocketDebuggerUrl"])
+        except (OSError, KeyError, ValueError, TypeError):
+            fail("无法核实受管宿主会话")
+        if (browser.scheme != "ws" or browser.hostname not in {"localhost", "127.0.0.1"}
+                or browser.port != port or not parsed.path.startswith("/devtools/browser/")
+                or browser.path != parsed.path):
+            fail("受管宿主会话不匹配")
     return port, nonce.strip()
 
 
-def targets(port, nonce):
+def targets(port, nonce, diagnose=False):
     try:
         with urllib.request.urlopen(
             f"http://127.0.0.1:{port}/json/list", timeout=2
@@ -69,22 +83,20 @@ def targets(port, nonce):
         fail(f"受管主页面必须恰好为 {len(ROLES)} 个")
 
     by_role = {}
+    seen_targets = set()
+    probes = []
     for item in main_pages:
         page_url = urlparse(item["url"])
-        query = parse_qs(page_url.query)
+        query = parse_qs(page_url.query, keep_blank_values=True)
         role_values = query.get("smart-shadow.managed-codex-role", [])
         nonce_values = query.get("smart-shadow.managed-codex-nonce", [])
-        if (
-            page_url.scheme != "app"
-            or page_url.netloc != "-"
-            or page_url.path != "/index.html"
-            or len(role_values) != 1
-            or role_values[0] not in ROLES
-            or nonce_values != [nonce]
-        ):
+        if (page_url.scheme, page_url.netloc, page_url.path) != ("app", "-", "/index.html"):
+            fail("受管主页面地址无效")
+        valid = len(role_values) == 1 and role_values[0] in ROLES and nonce_values == [nonce]
+        if not valid and not diagnose:
             fail("受管主页面角色或 nonce 参数无效")
-        role = role_values[0]
-        if role in by_role:
+        role = role_values[0] if valid else None
+        if role and role in by_role:
             fail(f"受管主页面角色重复: {role}")
 
         websocket = item.get("webSocketDebuggerUrl")
@@ -97,7 +109,49 @@ def targets(port, nonce):
             parsed.port != port
         ):
             fail(f"受管主页面 WebSocket 地址无效: {role}")
-        by_role[role] = websocket
+        target_id = item.get("id")
+        if (not isinstance(target_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", target_id)
+                or parsed.path != f"/devtools/page/{target_id}" or target_id in seen_targets):
+            fail("受管页面目标缺失、重复或与连接不一致")
+        seen_targets.add(target_id)
+        probes.append(websocket)
+        if role:
+            by_role[role] = websocket
+
+    if diagnose:
+        # This probe never invokes the page runtime or selects a fallback writer.
+        expression = """location.protocol === 'app:' && location.host === '-' &&
+          location.pathname === '/index.html' ? ({
+            loaded: document.readyState === 'complete',
+            roleMarker: (() => {
+              const role = globalThis.__smartShadowCodexWindowRole ?? globalThis.__smartShadowWindowRole;
+              const params = new URLSearchParams(location.search);
+              const name = params.get('smart-shadow.managed-codex-role');
+              return role?.schemaVersion === 1 && role.roleId === name &&
+                document.documentElement.dataset.codexPlusWindowRole === name &&
+                role.windowBindingId === params.get('smart-shadow.managed-codex-nonce') + '-' + name;
+            })(),
+            runtime: typeof globalThis.__codexPlusSkill?.status === 'function',
+            bridge: typeof globalThis.electronBridge?.sendMessageFromView === 'function',
+            bootstrap: typeof globalThis.electronBridge?.getInitialSidebarBootstrap === 'function',
+            guard: !!globalThis.__codexPlusProjectPersistence
+          }) : null"""
+        results = [evaluate(ws, expression) for ws in probes]
+        fields = ("loaded", "roleMarker", "runtime", "bridge", "bootstrap", "guard")
+        if not all(isinstance(row, dict) and all(type(row.get(k)) is bool for k in fields)
+                   for row in results):
+            fail("受管页面诊断不完整")
+        print(json.dumps({"pages": len(results), "verifiedRoleURLs": len(by_role),
+                          "counts": {k: sum(row[k] for row in results) for k in fields}}))
+        if set(by_role) != set(ROLES):
+            fail("受管主页面角色未唯一映射")
+        if not all(row["loaded"] and row["roleMarker"] and row["runtime"] for row in results):
+            fail("受管主页面角色或运行时未加载")
+        writer = results[probes.index(by_role["supervisor-specialist"])]
+        if not (writer["bridge"] and writer["bootstrap"] and writer["guard"]):
+            fail("主管页面侧栏初始化能力或持久化入口缺失")
+        if read_host(diagnose=True) != (port, nonce) or dict(targets(port, nonce)) != by_role:
+            fail("诊断期间受管页面映射发生变化")
 
     if set(by_role) != set(ROLES):
         fail("受管主页面角色不完整")
@@ -194,8 +248,12 @@ def evaluate(websocket, expression):
 
 
 def main():
+    if sys.argv[1:] == ["--diagnose"]:
+        port, nonce = read_host(diagnose=True)
+        targets(port, nonce, diagnose=True)
+        return
     if len(sys.argv) != 2:
-        fail("用法: codex-plus-reload-status.py <expected_version>")
+        fail("用法: codex-plus-reload-status.py <expected_version> | --diagnose")
     expected = sys.argv[1]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", expected):
         fail("安装清单版本格式无效")

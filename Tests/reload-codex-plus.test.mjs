@@ -87,6 +87,7 @@ function runStatusFixture(t, mode, expectedVersion = '9.8.7') {
     path.join(hostDir, 'host.json'),
     JSON.stringify({
       schema: 'smart-shadow.managed-codex-host/v1',
+      pid: fixtureProcess.pid,
       port: httpPort,
       endpoint: `ws://127.0.0.1:${httpPort}/devtools/browser/test`,
       nonce: 'fixture-managed-nonce',
@@ -243,6 +244,8 @@ test('managed CDP status helper fails closed for malformed host records', t => {
 test('managed CDP status helper fails closed for incomplete or conflicting role pages', t => {
   const cases = [
     ['single', /必须恰好为 2 个/u],
+    ['shared_target', /受管页面目标/u],
+    ['wrong_target', /受管页面目标/u],
     ['duplicate', /角色重复: secretary-office/u],
     ['wrong_nonce', /角色或 nonce 参数无效/u],
   ];
@@ -260,4 +263,20 @@ test('reload wait keeps polling through transient helper errors and old versions
   assert.match(source, /set deadline to \(current date\) \+ timeoutSeconds/u);
   assert.match(source, /if \(current date\) > deadline then/u);
   assert.match(source, /error failureText/u);
+});
+
+
+test('read-only diagnostics distinguish an unbound pair from missing sidebar preload', t => {
+  for (const mode of ['unbound','no_bootstrap','valid']) {
+    const result = runStatusFixture(t,mode,'--diagnose');
+    assert.equal(result.status,mode==='valid'?0:1,result.stderr);
+    assert.doesNotMatch(result.stdout+result.stderr,/fixture-managed-nonce|not-for-output|devtools/u);
+    const report=JSON.parse(result.stdout);
+    assert.equal(report.pages,2);
+    assert.equal(report.verifiedRoleURLs,mode==='unbound'?0:2);
+    assert.equal(report.counts.bootstrap,mode==='valid'?2:0);
+    if(mode==='unbound')assert.match(result.stderr,/未唯一映射/u);
+    if(mode==='no_bootstrap')assert.match(result.stderr,/侧栏初始化/u);
+    assert.doesNotMatch(result.stdout,/已重载/u);
+  }
 });

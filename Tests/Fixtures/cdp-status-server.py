@@ -19,11 +19,21 @@ class ManagedHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
+        if self.path == "/json/version":
+            body = json.dumps({"webSocketDebuggerUrl":
+                f"ws://localhost:{self.server.server_address[1]}/devtools/browser/test"}).encode()
+            self.send_response(200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/json/list":
             mode = os.environ.get("CDP_STATUS_TARGET_MODE", "valid")
 
             def page(role, nonce=NONCE):
+                target = "shared" if mode == "shared_target" else role
                 return {
+                    "id": "other" if mode == "wrong_target" else target,
                     "type": "page",
                     "url": (
                         "app://-/index.html?"
@@ -33,7 +43,7 @@ class ManagedHandler(BaseHTTPRequestHandler):
                     ),
                     "webSocketDebuggerUrl": (
                         f"ws://localhost:{self.server.server_address[1]}"
-                        f"/devtools/page/{role}"
+                        f"/devtools/page/{target}"
                     ),
                 }
 
@@ -46,6 +56,9 @@ class ManagedHandler(BaseHTTPRequestHandler):
                 )
             elif mode != "single":
                 managed_pages.append(page("supervisor-specialist"))
+            if mode == "unbound":
+                for item in managed_pages:
+                    item["url"] = "app://-/index.html"
             body = json.dumps([
                 {
                     "type": "page",
@@ -132,6 +145,12 @@ class ManagedHandler(BaseHTTPRequestHandler):
                         },
                     }
                 ).encode()
+                if b"getInitialSidebarBootstrap" in raw:
+                    mode = os.environ.get("CDP_STATUS_TARGET_MODE")
+                    flags = dict(loaded=True, roleMarker=mode!="unbound", runtime=mode!="unbound",
+                                 bridge=True, bootstrap=mode=="valid", guard=mode=="valid",
+                                 private_field="not-for-output")
+                    body = json.dumps({"id":1,"result":{"result":{"value":flags}}}).encode()
                 header = (
                     bytes([0x81, len(body)])
                     if len(body) < 126
@@ -151,8 +170,9 @@ class Server(ThreadingHTTPServer):
 
 def main():
     server = Server(("127.0.0.1", 0), ManagedHandler)
-    with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    with open(sys.argv[1] + ".tmp", "w", encoding="utf-8") as handle:
         handle.write(f"{server.server_address[1]}:{server.server_address[1]}")
+    os.replace(sys.argv[1] + ".tmp", sys.argv[1])
     try:
         server.serve_forever()
     except KeyboardInterrupt:

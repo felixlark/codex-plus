@@ -279,3 +279,119 @@ test('a failed thread read stays unknown and never writes by default', async () 
   assert.equal(guard.status().unknowns[0].reason,'thread-read-failed');
   guard.dispose();
 });
+
+function managedPage(){
+  const role='supervisor-specialist';
+  const timers=new Set();
+  const page={
+    document:{querySelectorAll:()=>[],documentElement:{dataset:{codexPlusWindowRole:role}}},
+    location:new URL('app://-/index.html?smart-shadow.managed-codex-role='+role+
+      '&smart-shadow.managed-codex-nonce=fixture'),
+    __smartShadowCodexWindowRole:{schemaVersion:1,roleId:role,windowBindingId:'fixture-'+role},
+    MutationObserver:class {},
+    electronBridge:{sendMessageFromView:()=>assert.fail('unexpected request')},
+    setInterval(fn){timers.add(fn);return fn;},
+    clearInterval(fn){timers.delete(fn);},
+  };
+  return {page,timers};
+}
+
+test('missing sidebar bootstrap is diagnosable, bounded and safe on late preload',async()=>{
+  const {page,timers}=managedPage();
+  const {autoInstall,diagnostics}=projectPersistence;
+  assert.equal(autoInstall(page),null);
+  assert.equal(autoInstall(page),null);
+  assert.equal(timers.size,1);
+  assert.deepEqual(diagnostics(page),{
+    phase:'waiting',reason:'sidebar-bootstrap-unavailable',exhausted:false,
+  });
+  const [retry]=timers;
+  for(let i=0;i<60;i++)retry();
+  assert.equal(timers.size,0);
+  assert.deepEqual(diagnostics(page),{
+    phase:'blocked',reason:'sidebar-bootstrap-unavailable',exhausted:true,
+  });
+  let calls=0;
+  page.electronBridge.getInitialSidebarBootstrap=async()=>{calls++;return null;};
+  const guard=autoInstall(page);
+  assert.equal(autoInstall(page),guard);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,1);
+  assert.equal(diagnostics(page).reason,'initialization-failed');
+  guard.dispose();
+});
+
+test('managed bootstrap requires the exact writer and refuses a changed binding in flight',async()=>{
+  const {page,timers}=managedPage();
+  const {autoInstall,diagnostics}=projectPersistence;
+  let read=0;
+  let release;
+  page.electronBridge.getInitialSidebarBootstrap=()=>new Promise(resolve=>{
+    read++;release=resolve;
+  });
+  const role=page.__smartShadowCodexWindowRole;
+  role.windowBindingId='other';
+  assert.equal(autoInstall(page),null);
+  assert.equal(diagnostics(page).reason,'managed-page-unverified');
+  assert.equal(read,0);
+  role.windowBindingId='fixture-'+role.roleId;
+  const [retry]=timers;
+  retry();
+  const guard=page.__codexPlusProjectPersistence;
+  assert.equal(timers.size,0);
+  assert.equal(read,1);
+  assert.equal(autoInstall(page),guard);
+  role.windowBindingId='changed';
+  release({globalStateEntries:[
+    {key:'local-projects',value:{}},{key:'thread-project-assignments',value:{}}
+  ]});
+  await assert.rejects(guard.initialize(),/binding changed/);
+  assert.equal(diagnostics(page).reason,'page-binding-changed');
+  guard.dispose();
+});
+
+test('duplicate local roots and duplicate sidebar parents cannot pick a writer by order',()=>{
+  const duplicate={...localProjects,[THREAD_C]:{...localProjects[CABINET_LOCAL],id:THREAD_C}};
+  assert.equal(resolveServerProject({
+    localProjectId:CABINET_LOCAL,localProjects:duplicate,serverProjects
+  }).reason,'local-project-ambiguous');
+  const rows=collectSidebarAssignments(sidebar([
+    container(CABINET_LOCAL,[row(THREAD_A)]),
+    container(DEVELOPMENT_LOCAL,[row(THREAD_A)]),
+  ]));
+  assert.equal(rows[0].reason,'sidebar-project-ambiguous');
+  assert.deepEqual(planPersistence({current:rows,serverProjectByLocalId:{
+    [CABINET_LOCAL]:CABINET_SERVER,[DEVELOPMENT_LOCAL]:DEVELOPMENT_SERVER,
+  }}),[]);
+});
+
+test('mismatched thread reads and a move during read cannot bind the wrong project',async()=>{
+  for(const move of [false,true]){
+    const source=container(CABINET_LOCAL,[row(THREAD_A)]);
+    const target=container(DEVELOPMENT_LOCAL,[]);
+    const writes=[];
+    const guard=createProjectPersistenceGuard({
+      sidebarDocument:sidebar([source,target]),
+      bootstrap:async()=>({globalStateEntries:[
+        {key:'local-projects',value:localProjects},{key:'thread-project-assignments',value:{}},
+      ]}),
+      request:async(method,params)=>{
+        if(method==='project/list')return{data:serverProjects,nextCursor:null};
+        if(method==='thread/read'){
+          if(move){
+            target.rows.push(source.rows.pop());
+            target.rows[0].container=target;
+          }
+          return {thread:{id:move?THREAD_A:THREAD_B,projectId:null}};
+        }
+        writes.push(params);
+      },
+      setIntervalFn:()=>null,MutationObserverClass:null,
+    });
+    guard.start();
+    await guard.initialize();
+    await guard.tick();
+    assert.deepEqual(writes,[]);
+    guard.dispose();
+  }
+});

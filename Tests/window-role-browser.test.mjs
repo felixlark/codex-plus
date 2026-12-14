@@ -429,3 +429,15 @@ test('revocation before returning discovery or thread data suppresses the entire
     module:'codex-use',tool:'thread.list',arguments:{},requestId:'listing'
   })`),{state:'denied'});
 });
+
+test('bundle reports missing sidebar bootstrap without exposing identity or starting a writer',async t=>{
+  const page=await launch(t,FIXTURE.replace('localStorage.clear();',
+    'localStorage.clear();window.bridgeCalls=0;window.electronBridge={sendMessageFromView(){bridgeCalls++;}};'));
+  const probe='__codexPlusSkill.status().projectPersistence';
+  const status=await page.eval(probe);
+  assert.deepEqual(status,{phase:'waiting',reason:'sidebar-bootstrap-unavailable',exhausted:false});
+  assert.equal(await page.eval('typeof __codexPlusProjectPersistence'),'undefined');
+  await page.eval('window.timerBefore=__codexPlusProjectPersistenceRetry;'+BUNDLE);
+  assert.equal(await page.eval('timerBefore!==__codexPlusProjectPersistenceRetry'),true);
+  assert.deepEqual(await page.eval(probe),status);
+});

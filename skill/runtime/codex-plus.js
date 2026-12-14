@@ -3281,6 +3281,7 @@
           ),
         projectOrder:
           globalThis.__codexPlusProjectOrder?.status?.() ?? null,
+        projectPersistence: globalThis.__codexPlusProjectPersistenceFactory?.diagnostics?.() ?? null,
         supervisorRelay:
           globalThis.__codexPlusSupervisorRelay?.status?.() ?? null,
         pinProjectBoard:

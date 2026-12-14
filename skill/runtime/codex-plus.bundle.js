@@ -5057,6 +5057,7 @@
           ),
         projectOrder:
           globalThis.__codexPlusProjectOrder?.status?.() ?? null,
+        projectPersistence: globalThis.__codexPlusProjectPersistenceFactory?.diagnostics?.() ?? null,
         supervisorRelay:
           globalThis.__codexPlusSupervisorRelay?.status?.() ?? null,
         pinProjectBoard:
@@ -10926,10 +10927,16 @@
 (function(root,factory){
   const api=factory(root);
   if(typeof module==='object'&&module.exports)module.exports=api;
+  // A previous bundle may still be waiting for preload. Replace only the
+  // pending bootstrap timer, never an active guard or its in-flight work.
+  if(root.__codexPlusProjectPersistenceRetry&&!root.__codexPlusProjectPersistence){
+    root.clearInterval(root.__codexPlusProjectPersistenceRetry);
+    root.__codexPlusProjectPersistenceRetry=null;
+  }
   root.__codexPlusProjectPersistenceFactory=api;
   api.autoInstall(root);
 })(typeof globalThis==='object'?globalThis:this,function(root){
-  const VERSION=1;
+  const VERSION=2;
   const PROJECT_CONTAINER='[data-sidebar-project-container-id]';
   const THREAD_ROW='[data-app-action-sidebar-thread-row]';
   const DEFAULT_INTERVAL_MS=1500;
@@ -10970,11 +10977,12 @@
 
   function findLocalProject(localProjects,localProjectId){
     if(!localProjects||typeof localProjects!=='object')return null;
-    const direct=localProjects[localProjectId];
-    if(direct&&typeof direct==='object')return direct;
-    return Object.values(localProjects).find(project=>
-      project&&typeof project==='object'&&project.id===localProjectId
-    )??null;
+    const matches=Object.entries(localProjects).filter(([key,project])=>
+      project&&typeof project==='object'&&(key===localProjectId||project.id===localProjectId)
+    );
+    if(matches.length!==1)return null;
+    const project=matches[0][1];
+    return !project.id||project.id===localProjectId?project:null;
   }
 
   function resolveServerProject({localProjectId,localProjects,serverProjects}){
@@ -10987,7 +10995,10 @@
         project&&typeof project.id==='string'&&
         sameRoots(project.roots,roots)
       );
-    if(candidates.length===1){
+    if(Object.values(localProjects).filter(project=>sameRoots(project?.rootPaths,roots)).length>1){
+      return{status:'unknown',reason:'local-project-ambiguous'};
+    }
+    if(candidates.length===1&&candidates[0].id.trim()){
       return{status:'resolved',serverProjectId:candidates[0].id};
     }
     return{
@@ -11038,7 +11049,12 @@
         const title=(
           rowElement.getAttribute?.('data-app-action-sidebar-thread-title')??''
         ).trim();
-        byThread.set(threadId,{threadId,localProjectId,title});
+        const previous=byThread.get(threadId);
+        if(previous&&previous.localProjectId!==localProjectId){
+          byThread.set(threadId,{threadId,localProjectId:null,reason:'sidebar-project-ambiguous'});
+        }else if(!previous){
+          byThread.set(threadId,{threadId,localProjectId,title});
+        }
       }
     }
     return[...byThread.values()];
@@ -11094,8 +11110,8 @@
     const entries=Array.isArray(bootstrap?.globalStateEntries)
       ?bootstrap.globalStateEntries
       :[];
-    const entry=entries.find(item=>item?.key===key);
-    return entry?entry.value:undefined;
+    const matches=entries.filter(item=>item?.key===key);
+    return matches.length===1?matches[0].value:undefined;
   }
 
   function baselineFromBootstrap(bootstrap){
@@ -11126,10 +11142,16 @@
   async function listAllServerProjects(request){
     const projects=[];
     let cursor=null;
+    const seen=new Set();
     do{
       const page=await request('project/list',{cursor,limit:100});
-      if(Array.isArray(page?.data))projects.push(...page.data);
-      cursor=page?.nextCursor??null;
+      if(!Array.isArray(page?.data))throw new Error('project list unavailable');
+      projects.push(...page.data);
+      cursor=page.nextCursor??null;
+      if(cursor!==null&&(typeof cursor!=='string'||!cursor||seen.has(cursor))){
+        throw new Error('invalid project cursor');
+      }
+      seen.add(cursor);
     }while(cursor);
     return projects;
   }
@@ -11146,6 +11168,7 @@
     if(!sidebarDocument||typeof request!=='function'||typeof bootstrap!=='function'){
       throw new Error('project persistence requires document, request and bootstrap');
     }
+    let lastTickFailed=false;
     let started=false;
     let disposed=false;
     let ready=false;
@@ -11176,6 +11199,7 @@
     };
 
     function setError(error){
+      lastTickFailed=true;
       state.failures+=1;
       state.lastError=error instanceof Error?error.message:String(error??'');
     }
@@ -11239,15 +11263,19 @@
       ticking=(async()=>{
         try{
           await initialize();
+          lastTickFailed=false;
           if(disposed)return null;
           if(Date.now()-projectsLoadedAt>=PROJECT_CACHE_MS){
-            await loadProjects().catch(error=>setError(error));
+            await loadProjects();
           }
           const current=collectSidebarAssignments(sidebarDocument);
           state.observed=current.length;
-          const candidates=current.filter(item=>
+          const conflicts=current.filter(item=>item.reason);
+          state.unknowns=state.unknowns.filter(item=>item.reason!=='sidebar-project-ambiguous');
+          state.unknowns.push(...conflicts);
+          const candidates=current.filter(item=>!item.reason&&(
             !baseline.has(item.threadId)||baseline.get(item.threadId)!==item.localProjectId
-          );
+          ));
           if(candidates.length===0)return null;
           const threadProjectById={};
           const unreadableThreadIds=new Set();
@@ -11258,7 +11286,10 @@
                 threadId:item.threadId,
                 includeTurns:false,
               });
-              threadProjectById[item.threadId]=result?.thread?.projectId??null;
+              if(normalizeThreadID(result?.thread?.id)!==item.threadId){
+                throw new Error('thread identity mismatch');
+              }
+              threadProjectById[item.threadId]=result.thread.projectId??null;
             }catch(error){
               unreadableThreadIds.add(item.threadId);
               setError(error);
@@ -11304,6 +11335,9 @@
               continue;
             }
             if(op.status==='write'){
+              const live=collectSidebarAssignments(sidebarDocument)
+                .find(item=>item.threadId===op.threadId);
+              if(live?.localProjectId!==op.localProjectId)continue;
               try{
                 const result=await request('thread/metadata/update',{
                   threadId:op.threadId,
@@ -11325,7 +11359,7 @@
             }
           }
           const unresolved=state.unknowns.filter(item=>
-            !baseline.has(item.threadId)||baseline.get(item.threadId)!==item.localProjectId
+            item.reason==='sidebar-project-ambiguous'||!baseline.has(item.threadId)||baseline.get(item.threadId)!==item.localProjectId
           );
           state.unknowns=unresolved;
           return ops;
@@ -11403,7 +11437,17 @@
       };
     }
 
-    return{start,dispose,tick,status,initialize};
+    function diagnostics(){
+      return{
+        phase:disposed?'disposed':!ready?(state.failures?'blocked':'initializing'):
+          lastTickFailed||state.unknowns.length?'partial':'ready',
+        reason:!ready&&state.failures?'initialization-failed':
+          lastTickFailed?'synchronization-failed':state.unknowns.length?'mapping-unresolved':null,
+        unresolved:state.unknowns.length,
+      };
+    }
+
+    return{start,dispose,tick,status,initialize,diagnostics};
   }
 
   function createAppServerRequest(clientRoot){
@@ -11459,53 +11503,94 @@
     };
   }
 
+  // No paths, thread data, host identifiers or raw exceptions in the public probe.
+  const exhausted=new WeakSet();
+  const startFailed=new WeakSet();
+
+  function pageBinding(clientRoot){
+    if(clientRoot.location?.protocol!=='app:')return 'legacy';
+    let url;
+    try{url=new URL(clientRoot.location.href);}catch{return null;}
+    const roles=url.searchParams.getAll('smart-shadow.managed-codex-role');
+    const nonces=url.searchParams.getAll('smart-shadow.managed-codex-nonce');
+    const role=clientRoot.__smartShadowCodexWindowRole??clientRoot.__smartShadowWindowRole;
+    if(url.host!=='-'||url.pathname!=='/index.html'||roles.length!==1||
+        roles[0]!=='supervisor-specialist'||nonces.length!==1||!nonces[0]||
+        role?.schemaVersion!==1||role.roleId!==roles[0]||
+        role.windowBindingId!==nonces[0]+'-'+roles[0]||
+        clientRoot.document?.documentElement?.dataset?.codexPlusWindowRole!==roles[0])return null;
+    return role.windowBindingId;
+  }
+
+  function missingCapability(clientRoot){
+    if(typeof clientRoot.document?.querySelectorAll!=='function')return 'document-unavailable';
+    if(typeof clientRoot.MutationObserver!=='function')return 'observer-unavailable';
+    if(typeof clientRoot.electronBridge?.sendMessageFromView!=='function')return 'page-bridge-unavailable';
+    if(typeof clientRoot.electronBridge.getInitialSidebarBootstrap!=='function'){
+      return 'sidebar-bootstrap-unavailable';
+    }
+    if(!pageBinding(clientRoot))return 'managed-page-unverified';
+    return null;
+  }
+
+  function diagnostics(clientRoot=root){
+    const reason=missingCapability(clientRoot);
+    const guard=clientRoot.__codexPlusProjectPersistence;
+    if(guard&&reason==='managed-page-unverified')return{phase:'blocked',reason:'page-binding-changed'};
+    if(reason)return{
+      phase:clientRoot.__codexPlusProjectPersistenceRetry?'waiting':'blocked',
+      reason,exhausted:exhausted.has(clientRoot),
+    };
+    if(guard)return guard.diagnostics?.()??{phase:'unknown',reason:'legacy-guard'};
+    return {phase:'blocked',reason:startFailed.has(clientRoot)?'start-failed':'not-started'};
+  }
+
   function autoInstall(clientRoot){
-    if(!clientRoot||typeof clientRoot!=='object')return null;
-    const scheduleRetry=()=>{
-      if(clientRoot.__codexPlusProjectPersistenceRetry)return null;
+    if(!clientRoot||typeof clientRoot!=='object'||!clientRoot.document)return null;
+    if(clientRoot.__codexPlusProjectPersistence)return clientRoot.__codexPlusProjectPersistence;
+    if(missingCapability(clientRoot)){
+      if(clientRoot.__codexPlusProjectPersistenceRetry||exhausted.has(clientRoot)||
+          typeof clientRoot.setInterval!=='function')return null;
       let attempts=0;
-      if(typeof clientRoot.setInterval!=='function')return null;
       const timer=clientRoot.setInterval(()=>{
-        attempts+=1;
-        if(attempts>=60||clientRoot.__codexPlusProjectPersistence){
+        if(++attempts>=60||clientRoot.__codexPlusProjectPersistence){
           clientRoot.clearInterval(timer);
           clientRoot.__codexPlusProjectPersistenceRetry=null;
-          return;
+          if(!clientRoot.__codexPlusProjectPersistence)exhausted.add(clientRoot);
         }
-        autoInstall(clientRoot);
+        if(!clientRoot.__codexPlusProjectPersistence)autoInstall(clientRoot);
       },1000);
       clientRoot.__codexPlusProjectPersistenceRetry=timer;
       return null;
-    };
-    if(!clientRoot.document||typeof clientRoot.document.querySelectorAll!=='function'){
-      return null;
     }
-    if(typeof clientRoot.MutationObserver!=='function')return null;
-    if(typeof clientRoot.electronBridge?.sendMessageFromView!=='function'){
-      return scheduleRetry();
-    }
-    if(typeof clientRoot.electronBridge?.getInitialSidebarBootstrap!=='function'){
-      return scheduleRetry();
-    }
-    if(clientRoot.__codexPlusProjectPersistence)return clientRoot.__codexPlusProjectPersistence;
     try{
+      const binding=pageBinding(clientRoot);
+      const document=clientRoot.document;
+      const bridge=clientRoot.electronBridge;
+      const request=createAppServerRequest(clientRoot);
+      const check=()=>{
+        if(clientRoot.document!==document||missingCapability(clientRoot)||pageBinding(clientRoot)!==binding||
+            clientRoot.electronBridge!==bridge)throw new Error('page binding changed');
+      };
       const guard=createProjectPersistenceGuard({
         sidebarDocument:clientRoot.document,
-        request:createAppServerRequest(clientRoot),
-        bootstrap:()=>clientRoot.electronBridge.getInitialSidebarBootstrap(),
+        request:(method,params)=>{check();return request(method,params);},
+        bootstrap:()=>{check();return bridge.getInitialSidebarBootstrap();},
       });
+      const report=guard.diagnostics;
+      guard.diagnostics=()=>{
+        try{check();}catch{return{phase:'blocked',reason:'page-binding-changed'};}
+        return report();
+      };
+      guard.start();
       clientRoot.__codexPlusProjectPersistence=guard;
       if(clientRoot.__codexPlusProjectPersistenceRetry){
         clientRoot.clearInterval(clientRoot.__codexPlusProjectPersistenceRetry);
         clientRoot.__codexPlusProjectPersistenceRetry=null;
       }
-      guard.start();
       return guard;
-    }catch(error){
-      clientRoot.console?.warning?.(
-        'Codex Plus project persistence did not start',
-        error
-      );
+    }catch{
+      startFailed.add(clientRoot);
       return null;
     }
   }
@@ -11522,5 +11607,6 @@
     createProjectPersistenceGuard,
     createAppServerRequest,
     autoInstall,
+    diagnostics,
   };
 });

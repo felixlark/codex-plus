@@ -9,6 +9,12 @@ Codex Plus 现在是 Smart Shadow 受管 Codex 页面增强的唯一源码入口
 
 Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载器，以及「操作 → 重载 Codex Plus」菜单项和设置页同名手动入口。页面内的窗口设置、时间格式、`Command+T`、分屏和 Codex Plus 入口都在本仓维护。
 
+## 受管页面只读诊断
+
+在源码目录执行 `python3 scripts/codex-plus-reload-status.py --diagnose`。该命令仅核对现有宿主记录、浏览器会话和两张主页面，输出能力计数。它不启动或重载应用，不向会话发送消息。角色地址、宿主标记、页面目标和连接必须一一对应。角色缺失时不按标题或顺序补配。诊断通过只表明接口存在，不能代替版本重载回执或实际绑定验收。
+
+页面加载后通过 `__codexPlusSkill.status().projectPersistence` 区分等待初始化、阻塞、运行与部分映射。缺少 `getInitialSidebarBootstrap` 时报告 `sidebar-bootstrap-unavailable`，沿原有定时器等待，达到上限后保留诊断。恢复需要宿主提供完整侧栏基线和唯一角色绑定，必要时由宿主按原加载流程重新初始化。没有可信基线时不从页面显示名推导归属。已有运行中的持久化实例保留。
+
 ## Codex Use 页面接口
 
 模块名为 `codex-use`。旧 Skill 名、清单格式、安装目录、重载路径和 `__codexPlusSkill` 继续供原宿主使用。两组接口随同一 bundle 装载和卸载。
