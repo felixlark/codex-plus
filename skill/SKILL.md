@@ -15,6 +15,10 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 
 宿主通过已绑定的主管与专员页面调用 `__codexUse.discover(context)` 和 `await __codexUse.call(context, request)`。仅从本机已认证会话生成上下文。宿主负责核验设备、主体、项目、线程归属、暂停与授权，并在每次调用前重新核验。上下文包括不含凭据的 `subject`、`windowBindingId`、`threadIds`、`paused` 和 `grants`（如 `codex-use/thread.list`）。页面仅校验范围与现场一致性。远程调用方只能提交 `module`、`tool`、`arguments`、`requestId` 四个字段。通过固定函数传递结构化参数，禁止拼接远端脚本。
 
+宿主在加载 bundle 前提供固定的 `__smartShadowCodexUseAuthority.current()`。该同步读取器须由本地宿主维护，返回当前会话的上述五个字段以及 `roleId`、`projectId`、`generation` 和 `bindings`。代次使用非空字符串，每次授权变动或重连都要更新。项目与代次使用与请求号相同的字符集。宿主只提供当前主体、项目和窗口内的绑定。读取器缺失、更换、断线或无法证明授权新鲜度时须停用。宿主须保护读取器的安装与来源，页面全局变量本身不构成认证。调用参数不能提供读取器或回合映射。锁内、输入前、点击前和返回前均重新核验。
+
+每条可信绑定包含 `enqueueId`、`threadId`、`markerId`、`digest`、`turnId`，返回完成内容还需 `responseId`。宿主须从独立的队列和回合记录建立唯一对应，不得从页面标记猜测。摘要为 UTF-8 编码的 `JSON.stringify([threadId, message])` 的 SHA-256 小写十六进制值，保留全部空白。预览须逐字匹配标记、换行和原文。首次确认后固定回合。绑定缺失、冲突或正文变化时仅返回未知，未关联的旧回执不重发。
+
 - `thread.list` 返回授权范围内侧栏可见且唯一的本地线程 ID。
 - `thread.read` 按 `threadId` 读取当前主编辑区的线程 ID 和已挂载回合数。其他线程须由宿主先定位到唯一正确的页面。
 - `message.enqueue` 只接受 `threadId` 和 `message`，要求唯一可编辑的空输入框及明确的原生入队按钮。缺少按钮、存在草稿或附件时停止。

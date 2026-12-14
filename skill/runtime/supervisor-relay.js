@@ -1534,7 +1534,27 @@
       (!schema.maxLength || value.length <= schema.maxLength);
   }
 
-  function allowed(context, tool) {
+  // The local host installs this fixed, synchronous reader before loading the bundle.
+  // Never accept a policy reader or turn binding from the incoming request.
+  const authority = globalThis.__smartShadowCodexUseAuthority;
+  function currentPolicy() {
+    try {
+      if (authority && authority === globalThis.__smartShadowCodexUseAuthority) {
+        return authority.current();
+      }
+    } catch {
+      // Missing or disconnected host.
+    }
+    return null;
+  }
+
+  function allowed(context, tool, policy = currentPolicy()) {
+    if (!policy || policy.paused !== false || policy.roleId !== "supervisor-specialist" ||
+        !validString(policy.projectId, token) || !validString(policy.generation, token) ||
+        context?.subject !== policy.subject || context.windowBindingId !== policy.windowBindingId ||
+        !Array.isArray(policy.grants) || !policy.grants.includes(MODULE + "/" + tool) ||
+        !Array.isArray(policy.threadIds) || !Array.isArray(context.threadIds) ||
+        !context.threadIds.every(id => policy.threadIds.includes(id))) return false;
     if (disposed || context?.paused !== false || !validString(context.subject, token) ||
         !validString(context.windowBindingId, token) ||
         !Array.isArray(context.grants) || !context.grants.includes(MODULE + "/" + tool) ||
@@ -1573,28 +1593,73 @@
     return area && root && area.contains(root) ? area : null;
   }
 
-  function receiptState(area, marker, includeResult) {
-    const matches = selector => [...area.querySelectorAll(selector)]
-      .filter(node => node.textContent.trimStart().startsWith(marker));
-    const queued = matches('[role="group"][aria-label^="Preview queued message"]');
-    const bubbles = matches("[data-user-message-bubble]");
-    if (queued.length + bubbles.length !== 1) return {state: "unknown"};
-    if (queued.length) return {state: "queued"};
-    const turn = bubbles[0].closest("[data-content-search-turn-key]");
-    if (!turn || !area.contains(turn) ||
-        turn.querySelectorAll("[data-user-message-bubble]").length !== 1) {
-      return {state: "unknown"};
+  function receiptNode(area, marker) {
+    const nodes = [...area.querySelectorAll(
+      '[role="group"][aria-label^="Preview queued message"],[data-user-message-bubble]'
+    )].filter(node => node.textContent.includes(marker));
+    return nodes.length === 1 ? nodes[0] : null;
+  }
+
+  async function receiptState(area, record, enqueueId, includeResult, current, key, raw) {
+    const unknown = {state: "unknown"};
+    const marker = "[[cu:" + record.markerId + "]]";
+    const node = receiptNode(area, marker);
+    const text = node?.textContent;
+    if (!text?.startsWith(marker + "\n")) return unknown;
+    const body = text.slice(marker.length + 1);
+    const digest = await sha256(JSON.stringify([record.threadId, body]));
+    // Re-evaluate the same evidence after releasing the Web Lock. Never carry
+    // assistant text across an async boundary.
+    function inspect(expectedRaw, disclose = false) {
+      const policy = current();
+      if (!policy || targetArea(record.threadId) !== area || localStorage.getItem(key) !== expectedRaw ||
+          digest !== record.digest || receiptNode(area, marker) !== node || node.textContent !== text) {
+        return unknown;
+      }
+      if (!node.matches("[data-user-message-bubble]")) {
+        return record.turnId ? unknown : {state: "queued"};
+      }
+      const turn = node.closest("[data-content-search-turn-key]");
+      const turnId = turn?.getAttribute("data-content-search-turn-key");
+      if (!validString(turnId, token) || !area.contains(turn) ||
+          [...area.querySelectorAll("[data-content-search-turn-key]")]
+            .filter(item => item.getAttribute("data-content-search-turn-key") === turnId).length !== 1 ||
+          turn.querySelectorAll("[data-user-message-bubble]").length !== 1 ||
+          (record.turnId && turnId !== record.turnId) || !Array.isArray(policy.bindings)) return unknown;
+      // A marker alone can be copied. Require a one-to-one mapping in the host ledger.
+      const bindings = policy.bindings.filter(item => item.enqueueId === enqueueId ||
+        item.markerId === record.markerId || item.turnId === turnId);
+      const binding = bindings[0];
+      if (bindings.length !== 1 || binding.enqueueId !== enqueueId ||
+          binding.markerId !== record.markerId || binding.digest !== digest ||
+          binding.threadId !== record.threadId || binding.turnId !== turnId) return unknown;
+      if (!record.turnId) {
+        record.turnId = turnId;
+        localStorage.setItem(key, JSON.stringify(record));
+      }
+      const status = turn.getAttribute("data-turn-status");
+      if (status === "failed" || status === "interrupted") return {state: status};
+      const output = turn.querySelectorAll("[data-response-update-item]");
+      if (status !== "completed") return {state: output.length ? "executing" : "consumed"};
+      if (!includeResult) return {state: "completed"};
+      const answers = [...output].filter(item => item.matches('[data-conversation-role="assistant"]'));
+      const answer = answers[0];
+      if (answers.length !== 1 || answer.closest("[data-content-search-turn-key]") !== turn ||
+          answer.closest("[data-user-message-bubble]") || !answer.innerText.trim() ||
+          !validString(binding.responseId, token) ||
+          answer.getAttribute("data-response-update-item") !== binding.responseId) return unknown;
+      if (!disclose) return {state: "completed"};
+      const result = answer.innerText;
+      return {state: "completed", result: result.slice(0, 8000), truncated: result.length > 8000};
     }
-    const status = turn.getAttribute("data-turn-status");
-    if (status === "failed" || status === "interrupted") return {state: status};
-    const output = turn.querySelectorAll("[data-response-update-item]");
-    if (!output.length) return {state: "consumed"};
-    const last = output[output.length - 1];
-    if (status !== "completed") return {state: "executing"};
-    if (!includeResult || !last.matches('[data-conversation-role="assistant"]') ||
-        !last.innerText.trim()) return {state: "completed"};
-    return {state: "completed", result: last.innerText.slice(0, 8000),
-      truncated: last.innerText.length > 8000};
+    const first = inspect(raw);
+    if (!includeResult || first.state === "unknown") return first;
+    const expectedRaw = JSON.stringify(record);
+    const initialState = first.state;
+    return () => {
+      const final = inspect(expectedRaw, true);
+      return final.state === initialState ? final : unknown;
+    };
   }
 
   function queueButton(root, requireEnabled = true) {
@@ -1605,7 +1670,9 @@
     return buttons.length === 1 ? buttons[0] : null;
   }
 
-  async function gatewayMessage(context, tool, args, requestId) {
+  async function gatewayMessage(context, tool, args, requestId, current) {
+    const policy = current();
+    if (!policy) return {state: "denied"};
     const id = args.threadId;
     const writing = tool === "message.enqueue";
     const operation = await sha256(JSON.stringify([
@@ -1614,7 +1681,7 @@
     const key = "codex-use.receipt.v1." + operation;
 
     const digest = writing ? await sha256(JSON.stringify([id, args.message])) : null;
-    if (!allowed(context, tool) || !context.threadIds.includes(id)) return {state: "denied"};
+    if (!current()) return {state: "denied"};
     const area = targetArea(id);
     if (!area) return {state: "target_mismatch"};
     const raw = localStorage.getItem(key);
@@ -1623,8 +1690,9 @@
       if (record.threadId !== id || (writing && record.digest !== digest)) {
         return {state: "conflict"};
       }
-      if (!/^[a-f0-9]{64}$/u.test(record.markerId)) return {state: "unknown"};
-      return receiptState(area, "[[cu:" + record.markerId + "]]", !writing);
+      if (!/^[a-f0-9]{64}$/u.test(record.markerId) ||
+          record.projectId !== policy.projectId) return {state: "unknown"};
+      return receiptState(area, record, writing ? requestId : args.enqueueId, !writing, current, key, raw);
     }
     if (!writing) return {state: "unknown"};
     const {editor, root} = editorFor(id);
@@ -1636,28 +1704,32 @@
       crypto.randomUUID().replaceAll("-", "");
     const marker = "[[cu:" + markerId + "]]";
     const text = marker + "\n" + args.message;
-    const record = JSON.stringify({threadId: id, digest, markerId});
+    const entry = {threadId: id, digest, markerId, projectId: policy.projectId};
+    const record = JSON.stringify(entry);
     // Persist before touching the composer. An interrupted attempt is reconciled only.
     localStorage.setItem(key, record);
     if (localStorage.getItem(key) !== record) return {state: "unknown"};
     let submitted = false;
     try {
+      if (!current() || targetArea(id) !== area || !composerIsCurrent(id, root, editor) ||
+          hasDraft(editor, root).draft) return {state: "denied"};
       if (!injectText(editor, text)) return {state: "unknown"};
       const button = await waitFor(() => queueButton(root), 1000);
-      if (!button || !allowed(context, tool) || !context.threadIds.includes(id) ||
+      if (!button || localStorage.getItem(key) !== record ||
           targetArea(id) !== area || queueButton(root) !== button ||
           !composerIsCurrent(id, root, editor) || root.querySelector(ATTACHMENT_SELECTOR) ||
-          !sameEditorText(editorText(editor), text)) return {state: "unknown"};
+          editorText(editor) !== text) return {state: "unknown"};
+      if (!current()) return {state: "denied"};
       submitted = true;
       button.click();
       const receipt = await waitFor(() => {
-        if (targetArea(id) !== area) return {state: "unknown"};
-        const observed = receiptState(area, marker, false);
-        return observed.state === "unknown" ? null : observed;
+        if (!current() || targetArea(id) !== area) return {state: "unknown"};
+        if (!receiptNode(area, marker)) return null;
+        return receiptState(area, entry, requestId, false, current, key, record);
       }, 1000);
       return receipt ?? {state: "unknown"};
     } finally {
-      if (!submitted && editor.isConnected && !root.querySelector(ATTACHMENT_SELECTOR)) {
+      if (!submitted && composerIsCurrent(id, root, editor) && editorText(editor) === text && !root.querySelector(ATTACHMENT_SELECTOR)) {
         clearInjectedText(editor, text);
       }
     }
@@ -1693,9 +1765,19 @@
     if (!globalThis.navigator?.locks?.request) return {state: "lock_unavailable"};
     try {
       const snapshot = structuredClone(args);
-      const scope = structuredClone(context);
-      return await navigator.locks.request(LOCK_NAME, {mode: "exclusive"},
-        () => gatewayMessage(scope, tool, snapshot, requestId));
+      const policy = currentPolicy();
+      if (!allowed(context, tool, policy)) return {state: "denied"};
+      const {generation, projectId, subject, windowBindingId} = policy;
+      const current = () => {
+        const live = currentPolicy();
+        return allowed(context, tool, live) && context.threadIds.includes(snapshot.threadId) &&
+          live.generation === generation && live.projectId === projectId &&
+          live.subject === subject && live.windowBindingId === windowBindingId ? live : null;
+      };
+      const result = await navigator.locks.request(LOCK_NAME, {mode: "exclusive"},
+        () => gatewayMessage(context, tool, snapshot, requestId, current));
+      if (!current()) return {state: "denied"};
+      return typeof result === "function" ? result() : result;
     } catch {
       return {state: "unknown"};
     }

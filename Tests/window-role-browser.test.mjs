@@ -27,7 +27,14 @@ const FIXTURE = `<!doctype html><meta charset=utf-8><body>
   </div>
 </section>
 <pre id="result"></pre>
-<script>localStorage.clear(); window.__smartShadowCodexWindowRole =
+<script>localStorage.clear(); window.policy = {
+  subject:'test', projectId:'demo', generation:'1', roleId:'supervisor-specialist',
+  windowBindingId:'browser-role', paused:false, bindings:[],
+  threadIds:['00000000-0000-0000-0000-000000000001'],
+  grants:['thread.list','thread.read','message.enqueue','message.result'].map(t=>'codex-use/'+t)
+};
+window.__smartShadowCodexUseAuthority=Object.freeze({current:()=>window.policy});
+window.__smartShadowCodexWindowRole =
   {schemaVersion:1,roleId:"secretary-office",windowBindingId:"browser-role"};</script>
 <script>${BUNDLE}</script>
 <script>
@@ -237,6 +244,19 @@ test('Codex Use queues only on the authorized page and reconciles without replay
   assert.equal(await state('enqueue()'), 'draft');
   await page.eval("document.querySelector('[data-attachment-id]').remove()");
   assert.equal(await page.eval('clicks'), 0);
+  const revoked = await page.eval(`(async()=>{
+    let pending;
+    await navigator.locks.request('codex-plus.supervisor-relay.delivery.v1',async()=>{
+      pending=enqueue({},'synthetic','revoked');
+      policy.generation='2';
+    });
+    return [(await pending).state, clicks, editor.textContent];
+  })()`);
+  assert.deepEqual(revoked,['denied',0,'']);
+  await page.eval("editor.addEventListener('input',()=>policy.paused=true,{once:true})");
+  assert.equal(await state("enqueue({},'synthetic','paused')"), 'denied');
+  assert.deepEqual(await page.eval('[clicks,editor.textContent]'), [0,'']);
+  await page.eval('policy.paused=false');
   const pair = await page.eval('Promise.all([enqueue(),enqueue()])');
   assert.deepEqual(pair.map(r => r.state), ['queued','queued']);
   assert.equal(await page.eval('clicks'), 1);
@@ -244,12 +264,21 @@ test('Codex Use queues only on the authorized page and reconciles without replay
   await page.eval(`window.oldGateway=__codexUse;` + BUNDLE);
   assert.equal(await page.eval('oldGateway.discover(ctx).length'), 0);
   assert.equal(await state('enqueue()'), 'queued');
-  await page.eval(`window.turn=document.createElement('div');
+  await page.eval("window.original=bubble.textContent;bubble.textContent+=' '");
+  assert.equal(await state("receipt()"), 'unknown');
+  assert.equal(await state("enqueue()"), 'unknown');
+  assert.equal(await page.eval('clicks'), 1);
+  await page.eval(`bubble.textContent=original;
+    window.turn=document.createElement('div');
     turn.dataset.contentSearchTurnKey='turn1';
     bubble.replaceWith(turn);
     bubble.removeAttribute('role');
     bubble.dataset.userMessageBubble='';
     turn.append(bubble)`);
+  assert.deepEqual(await page.eval('receipt()'), {state:'unknown'});
+  await page.eval(`const entry=Object.keys(localStorage).filter(k=>k.startsWith('codex-use.receipt.'))
+    .map(k=>JSON.parse(localStorage[k])).find(row=>original.includes(row.markerId));
+    policy.bindings=[{...entry,enqueueId:'test-1',turnId:'turn1',responseId:'answer'}]`);
   assert.equal(await state('receipt()'), 'consumed');
   await page.eval(`turn.insertAdjacentHTML('beforeend',
     '<div data-response-update-item="answer" data-conversation-role="assistant">done</div>')`);
@@ -257,7 +286,32 @@ test('Codex Use queues only on the authorized page and reconciles without replay
   await page.eval("turn.dataset.turnStatus='completed'");
   assert.deepEqual(await page.eval('receipt()'),
     {state:'completed', result:'done', truncated:false});
-  await page.eval('turn.remove()');
+  for (const [change,restore] of [
+    ["bubble.textContent+='x'",'bubble.textContent=original'],
+    ["policy.bindings.push(policy.bindings[0])","policy.bindings.pop()"],
+    ["policy.bindings[0].responseId='other'","policy.bindings[0].responseId='answer'"],
+    ["turn.dataset.contentSearchTurnKey='other'","turn.dataset.contentSearchTurnKey='turn1'"],
+    ["policy.projectId='other'","policy.projectId='demo'"],
+    ["turn.after(turn.cloneNode(true))","turn.nextSibling.remove()"]
+  ]) {
+    await page.eval(change);
+    assert.deepEqual(await page.eval('receipt()'), {state:'unknown'});
+    await page.eval(restore);
+  }
+  await page.eval(`window.realRequest=navigator.locks.request.bind(navigator.locks);
+    navigator.locks.request=async(...args)=>{
+      const result=await realRequest(...args);
+      policy.bindings=[];
+      return result;
+    }`);
+  assert.deepEqual(await page.eval('receipt()'), {state:'unknown'});
+  await page.eval(`navigator.locks.request=async(...args)=>{
+      const result=await realRequest(...args);
+      policy.paused=true;
+      return result;
+    };policy.bindings=[{...entry,enqueueId:'test-1',turnId:'turn1',responseId:'answer'}]`);
+  assert.deepEqual(await page.eval('receipt()'), {state:'denied'});
+  await page.eval('navigator.locks.request=realRequest;policy.paused=false;turn.remove()');
   assert.equal(await state('enqueue()'), 'unknown');
   assert.equal(await page.eval('clicks'), 1);
   await page.eval('window.button.onclick=()=>{window.clicks++;editor.textContent=""}');
@@ -265,6 +319,10 @@ test('Codex Use queues only on the authorized page and reconciles without replay
   await page.eval(BUNDLE);
   assert.equal(await state("enqueue({}, 'lost', 'lost-1')"), 'unknown');
   assert.equal(await page.eval('clicks'), 2);
-  await page.eval("window.__smartShadowCodexWindowRole.roleId='secretary-office'");
+  await page.eval("window.policyReader=__smartShadowCodexUseAuthority;delete window.__smartShadowCodexUseAuthority");
+  assert.deepEqual(await page.eval('__codexUse.discover(ctx)'), []);
+  assert.equal(await state("enqueue({}, 'synthetic','missing-host')"), 'denied');
+  assert.equal(await page.eval('clicks'), 2);
+  await page.eval("window.__smartShadowCodexUseAuthority=policyReader;window.__smartShadowCodexWindowRole.roleId='secretary-office'");
   assert.equal(await state('enqueue()'), 'denied');
 });
