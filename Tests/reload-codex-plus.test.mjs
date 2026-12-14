@@ -75,8 +75,8 @@ function runStatusFixture(t, mode, expectedVersion = '9.8.7') {
   const digest=createHash('sha256').update('fixture').digest('hex');
   writeFileSync(path.join(skill,'runtime/codex-plus.bundle.js'),mode==='wrong_bundle'?'other':'fixture');
   writeFileSync(path.join(skill,'manifest.json'),JSON.stringify({
-    schema:'smart-shadow.codex-plus-skill/v1',name:'codex-plus',version:'9.8.7',
-    source:'felixlark/codex-plus skill/runtime',runtime:'runtime/codex-plus.bundle.js',
+    ...JSON.parse(readFileSync(path.join(root,'skill/manifest.json'),'utf8')),
+    version:'9.8.7', ...(mode==='wrong_name'?{name:'other'}:{}),
   }));
   const portFile = path.join(base, 'port');
   const fixtureProcess = spawn('python3', [fixture, portFile], {
@@ -229,6 +229,7 @@ test('managed CDP status helper fails closed for incomplete or conflicting role 
     ['missing_marker', /文档代次不一致/u],
     ['changed_document', /文档代次不一致/u],
     ['changed_window', /文档代次不一致/u],
+    ['wrong_name', /清单来源无效/u],
     ['wrong_bundle', /制品与安装文件不一致/u],
     ['no_runtime', /运行时未加载/u],
     ['waiting', /运行时未加载/u],

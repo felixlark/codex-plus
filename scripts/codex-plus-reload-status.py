@@ -105,7 +105,7 @@ def artifact():
     try:
         manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
         if (manifest.get("schema") != "smart-shadow.codex-plus-skill/v1"
-                or manifest.get("name") != "codex-plus"
+                or manifest.get("name") != "Codex Plus"
                 or manifest.get("source") != "felixlark/codex-plus skill/runtime"
                 or manifest.get("runtime") != "runtime/codex-plus.bundle.js"
                 or not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", manifest.get("version", ""))):
