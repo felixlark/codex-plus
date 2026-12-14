@@ -1,6 +1,6 @@
 ---
 name: codex-plus
-description: "Codex Plus 是 Smart Shadow 受管 Codex 的页面增强源码与可安装 Skill。完整窗口设置、消息时间、Command+T 分屏、项目新任务自动分屏和窗口角色标识都在这里维护。"
+description: "Codex Use 提供受管页面限定操作。Codex Plus 是 Smart Shadow 受管 Codex 的页面增强源码与可安装 Skill。完整窗口设置、消息时间、Command+T 分屏、项目新任务自动分屏和窗口角色标识都在这里维护。"
 ---
 
 # Codex Plus
@@ -8,6 +8,19 @@ description: "Codex Plus 是 Smart Shadow 受管 Codex 的页面增强源码与�
 Codex Plus 现在是 Smart Shadow 受管 Codex 页面增强的唯一源码入口，不是独立 App。
 
 Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载器，以及「操作 → 重载 Codex Plus」菜单项和设置页同名手动入口。页面内的窗口设置、时间格式、`Command+T`、分屏和 Codex Plus 入口都在本仓维护。
+
+## Codex Use 页面接口
+
+模块名为 `codex-use`。旧 Skill 名、清单格式、安装目录、重载路径和 `__codexPlusSkill` 继续供原宿主使用。两组接口随同一 bundle 装载和卸载。
+
+宿主通过已绑定的主管与专员页面调用 `__codexUse.discover(context)` 和 `await __codexUse.call(context, request)`。仅从本机已认证会话生成上下文。宿主负责核验设备、主体、项目、线程归属、暂停与授权，并在每次调用前重新核验。上下文包括不含凭据的 `subject`、`windowBindingId`、`threadIds`、`paused` 和 `grants`（如 `codex-use/thread.list`）。页面仅校验范围与现场一致性。远程调用方只能提交 `module`、`tool`、`arguments`、`requestId` 四个字段。通过固定函数传递结构化参数，禁止拼接远端脚本。
+
+- `thread.list` 返回授权范围内侧栏可见且唯一的本地线程 ID。
+- `thread.read` 按 `threadId` 读取当前主编辑区的线程 ID 和已挂载回合数。其他线程须由宿主先定位到唯一正确的页面。
+- `message.enqueue` 只接受 `threadId` 和 `message`，要求唯一可编辑的空输入框及明确的原生入队按钮。缺少按钮、存在草稿或附件时停止。
+- `message.result` 以 `threadId` 和原请求号 `enqueueId` 核对同一主体的回执。队列预览、用户气泡进入回合、出现回复和明确完成依次对应 `queued`、`consumed`、`executing` 和 `completed`。仅在同一回合有明确完成状态和助手标记时返回有长度上限的结果。业务是否成功由调用方核实。
+
+本地网关须在写入前持久登记主体和请求号，窗口间共享同一份登记。页面以同源锁和存储再防重，仅保存线程标识、摘要和随机关联标记。冲突拒绝，结果未知或页面数据丢失时只查证原请求，禁止换号重发。撤回时由宿主停用该模块的授权和路由，保留未决回执，旧页面入口可继续使用。
 
 ## 安装
 

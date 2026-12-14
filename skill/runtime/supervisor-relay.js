@@ -1510,6 +1510,199 @@
     }
   }
 
+  // Only the local host supplies this context. Never derive grants from wire arguments.
+  const MODULE = "codex-use";
+  const token = {type: "string", pattern: "^[A-Za-z0-9._:-]{1,128}$"};
+  const threadId = {type: "string", pattern: "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$"};
+  const message = {type: "string", minLength: 1, maxLength: 8000};
+  const inputs = new Map([
+    ["thread.list", {}],
+    ["thread.read", {threadId}],
+    ["message.enqueue", {threadId, message}],
+    ["message.result", {threadId, enqueueId: token}],
+  ]);
+
+  function exactFields(value, fields) {
+    return value && typeof value === "object" && !Array.isArray(value) &&
+      Object.keys(value).length === fields.length &&
+      fields.every(field => Object.hasOwn(value, field));
+  }
+
+  function validString(value, schema) {
+    return typeof value === "string" && value.trim().length > 0 &&
+      (!schema.pattern || new RegExp(schema.pattern, "u").test(value)) &&
+      (!schema.maxLength || value.length <= schema.maxLength);
+  }
+
+  function allowed(context, tool) {
+    if (disposed || context?.paused !== false || !validString(context.subject, token) ||
+        !validString(context.windowBindingId, token) ||
+        !Array.isArray(context.grants) || !context.grants.includes(MODULE + "/" + tool) ||
+        !Array.isArray(context.threadIds) || !context.threadIds.length ||
+        !context.threadIds.every(id => validString(id, threadId))) return false;
+    const role = globalThis.__smartShadowCodexWindowRole;
+    return role?.schemaVersion === 1 && role.roleId === "supervisor-specialist" &&
+      role.windowBindingId === context.windowBindingId &&
+      document.documentElement.dataset.codexPlusWindowRole === role.roleId;
+  }
+
+  function discover(context) {
+    const result = [];
+    for (const [tool, properties] of inputs) {
+      if (!allowed(context, tool)) continue;
+      result.push({
+        module: MODULE, tool, write: tool === "message.enqueue",
+        inputSchema: {type: "object", properties, required: Object.keys(properties),
+          additionalProperties: false},
+        outputSchema: {type: "object", required: ["state"], additionalProperties: false,
+          properties: {state: {type: "string"}, threadId,
+            threadIds: {type: "array", items: threadId}, turnCount: {type: "integer"},
+            result: {type: "string"}, truncated: {type: "boolean"}}},
+      });
+    }
+    return structuredClone(result);
+  }
+
+  function targetArea(id) {
+    const current = currentConversationID();
+    if (current.error || current.threadID !== id) return null;
+    const {area} = mainFocusArea();
+    const {root, marker} = composerRoot(id);
+    const raw = marker?.getAttribute("data-above-composer-conversation-id");
+    if (raw !== id && raw !== "local:" + id) return null;
+    return area && root && area.contains(root) ? area : null;
+  }
+
+  function receiptState(area, marker, includeResult) {
+    const matches = selector => [...area.querySelectorAll(selector)]
+      .filter(node => node.textContent.trimStart().startsWith(marker));
+    const queued = matches('[role="group"][aria-label^="Preview queued message"]');
+    const bubbles = matches("[data-user-message-bubble]");
+    if (queued.length + bubbles.length !== 1) return {state: "unknown"};
+    if (queued.length) return {state: "queued"};
+    const turn = bubbles[0].closest("[data-content-search-turn-key]");
+    if (!turn || !area.contains(turn) ||
+        turn.querySelectorAll("[data-user-message-bubble]").length !== 1) {
+      return {state: "unknown"};
+    }
+    const status = turn.getAttribute("data-turn-status");
+    if (status === "failed" || status === "interrupted") return {state: status};
+    const output = turn.querySelectorAll("[data-response-update-item]");
+    if (!output.length) return {state: "consumed"};
+    const last = output[output.length - 1];
+    if (status !== "completed") return {state: "executing"};
+    if (!includeResult || !last.matches('[data-conversation-role="assistant"]') ||
+        !last.innerText.trim()) return {state: "completed"};
+    return {state: "completed", result: last.innerText.slice(0, 8000),
+      truncated: last.innerText.length > 8000};
+  }
+
+  function queueButton(root, requireEnabled = true) {
+    const buttons = [...root.querySelectorAll(
+      'button[aria-label="Queue message"],button[aria-label="加入队列"]'
+    )].filter(button => visible(button) && (!requireEnabled || (!button.disabled &&
+      button.getAttribute("aria-disabled") !== "true")));
+    return buttons.length === 1 ? buttons[0] : null;
+  }
+
+  async function gatewayMessage(context, tool, args, requestId) {
+    const id = args.threadId;
+    const writing = tool === "message.enqueue";
+    const operation = await sha256(JSON.stringify([
+      MODULE, context.subject, writing ? requestId : args.enqueueId,
+    ]));
+    const key = "codex-use.receipt.v1." + operation;
+
+    const digest = writing ? await sha256(JSON.stringify([id, args.message])) : null;
+    if (!allowed(context, tool) || !context.threadIds.includes(id)) return {state: "denied"};
+    const area = targetArea(id);
+    if (!area) return {state: "target_mismatch"};
+    const raw = localStorage.getItem(key);
+    if (raw !== null) {
+      const record = JSON.parse(raw);
+      if (record.threadId !== id || (writing && record.digest !== digest)) {
+        return {state: "conflict"};
+      }
+      if (!/^[a-f0-9]{64}$/u.test(record.markerId)) return {state: "unknown"};
+      return receiptState(area, "[[cu:" + record.markerId + "]]", !writing);
+    }
+    if (!writing) return {state: "unknown"};
+    const {editor, root} = editorFor(id);
+    if (!editor?.isContentEditable || !queueButton(root, false)) return {state: "queue_unavailable"};
+    if (hasDraft(editor, root).draft || normalizedEditorText(editorText(editor))) {
+      return {state: "draft"};
+    }
+    const markerId = crypto.randomUUID().replaceAll("-", "") +
+      crypto.randomUUID().replaceAll("-", "");
+    const marker = "[[cu:" + markerId + "]]";
+    const text = marker + "\n" + args.message;
+    const record = JSON.stringify({threadId: id, digest, markerId});
+    // Persist before touching the composer. An interrupted attempt is reconciled only.
+    localStorage.setItem(key, record);
+    if (localStorage.getItem(key) !== record) return {state: "unknown"};
+    let submitted = false;
+    try {
+      if (!injectText(editor, text)) return {state: "unknown"};
+      const button = await waitFor(() => queueButton(root), 1000);
+      if (!button || !allowed(context, tool) || !context.threadIds.includes(id) ||
+          targetArea(id) !== area || queueButton(root) !== button ||
+          !composerIsCurrent(id, root, editor) || root.querySelector(ATTACHMENT_SELECTOR) ||
+          !sameEditorText(editorText(editor), text)) return {state: "unknown"};
+      submitted = true;
+      button.click();
+      const receipt = await waitFor(() => {
+        if (targetArea(id) !== area) return {state: "unknown"};
+        const observed = receiptState(area, marker, false);
+        return observed.state === "unknown" ? null : observed;
+      }, 1000);
+      return receipt ?? {state: "unknown"};
+    } finally {
+      if (!submitted && editor.isConnected && !root.querySelector(ATTACHMENT_SELECTOR)) {
+        clearInjectedText(editor, text);
+      }
+    }
+  }
+
+  async function gatewayCall(context, request) {
+    if (!exactFields(request, ["module", "tool", "arguments", "requestId"]) ||
+        request.module !== MODULE || !inputs.has(request.tool) ||
+        !validString(request.requestId, token)) return {state: "invalid"};
+    const {tool, arguments: args, requestId} = request;
+    const fields = inputs.get(tool);
+    if (!exactFields(args, Object.keys(fields)) ||
+        !Object.entries(fields).every(([field, schema]) => validString(args[field], schema))) {
+      return {state: "invalid"};
+    }
+    if (!allowed(context, tool)) return {state: "denied"};
+    if (tool === "thread.list") {
+      const threadIds = [...new Set(context.threadIds)].filter(id => {
+        const rows = threadRows(id);
+        if (rows.length !== 1 || !visible(rows[0])) return false;
+        const raw = rows[0].getAttribute("data-app-action-sidebar-thread-id");
+        return raw === id || raw === "local:" + id;
+      });
+      return {state: "ok", threadIds};
+    }
+    if (!context.threadIds.includes(args.threadId)) return {state: "denied"};
+    if (tool === "thread.read") {
+      const area = targetArea(args.threadId);
+      if (!area) return {state: "target_mismatch"};
+      return {state: "ok", threadId: args.threadId,
+        turnCount: area.querySelectorAll("[data-content-search-turn-key]").length};
+    }
+    if (!globalThis.navigator?.locks?.request) return {state: "lock_unavailable"};
+    try {
+      const snapshot = structuredClone(args);
+      const scope = structuredClone(context);
+      return await navigator.locks.request(LOCK_NAME, {mode: "exclusive"},
+        () => gatewayMessage(scope, tool, snapshot, requestId));
+    } catch {
+      return {state: "unknown"};
+    }
+  }
+
+  const codexUse = Object.freeze({discover, call: gatewayCall});
+
   function status() {
     return {
       installed: true,
@@ -1524,6 +1717,7 @@
   function dispose() {
     if (disposed) return;
     disposed = true;
+    if (globalThis.__codexUse === codexUse) delete globalThis.__codexUse;
     if (appServerMessageListener) {
       window.removeEventListener("message", appServerMessageListener);
       appServerMessageListener = null;
@@ -1547,5 +1741,6 @@
     dispose,
   };
   globalThis.__codexPlusSupervisorRelay = api;
+  globalThis.__codexUse = codexUse;
   return api.status();
 })()

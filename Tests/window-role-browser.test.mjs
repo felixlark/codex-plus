@@ -67,11 +67,11 @@ async function waitFor(probe, timeout = 10_000) {
   throw new Error('timed out');
 }
 
-async function launch(t) {
+async function launch(t, fixture = FIXTURE) {
   assert.equal(existsSync(CHROME), true, `Chrome missing: ${CHROME}`);
   const server = http.createServer((_, response) => {
     response.writeHead(200, {'content-type': 'text/html; charset=utf-8'});
-    response.end(FIXTURE);
+    response.end(fixture);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${server.address().port}/`;
@@ -174,4 +174,97 @@ test('browser bundle keeps hidden subsections stable while sampling read-only', 
   assert.equal(shownSamples.length, 1);
   assert.deepEqual(shownSamples.map(sample => sample[1]), [0]);
   assert.deepEqual(shownSamples.map(sample => sample[2]), [0]);
+});
+
+test('Codex Use queues only on the authorized page and reconciles without replay', async t => {
+  const page = await launch(t, FIXTURE.replace('secretary-office', 'supervisor-specialist'));
+  const setup = await page.eval(`(() => {
+    const id = '00000000-0000-0000-0000-000000000001';
+    const tools = ['thread.list','thread.read','message.enqueue','message.result'];
+    const context = {
+      subject: 'test', paused: false, windowBindingId: 'browser-role',
+      threadIds: [id], grants: tools.map(name => 'codex-use/' + name),
+    };
+    const main = document.createElement('main');
+    main.dataset.appShellFocusArea = 'main';
+    main.innerHTML = '<div data-app-action-sidebar-thread-row data-app-action-sidebar-thread-id="' + id + '">test</div>' +
+      '<div data-codex-composer-root><div data-above-composer-conversation-id="' + id + '"></div>' +
+      '<div role="textbox" contenteditable="true" data-codex-composer></div>' +
+      '<button aria-label="Queue message">Queue</button></div>';
+    document.body.append(main);
+    const editor = main.querySelector('[role=textbox]');
+    const button = main.querySelector('button');
+    const bubble = document.createElement('div');
+    window.clicks = 0;
+    button.onclick = () => {
+      window.clicks++;
+      bubble.textContent = editor.innerText;
+      editor.textContent = '';
+      bubble.setAttribute('role','group');
+      bubble.setAttribute('aria-label','Preview queued message 1');
+      main.append(bubble);
+    };
+    const call = (tool, args, patch = {}, requestId = 'test-1') =>
+      window.__codexUse.call({...context, ...patch},
+        {module:'codex-use', tool, arguments:args, requestId});
+    Object.assign(window, {call, ctx:context, fixtureId:id, editor, button, bubble,
+      enqueue: (patch, message = 'synthetic', requestId) =>
+        call('message.enqueue',{threadId:id,message},patch,requestId),
+      receipt: () => call('message.result',{threadId:id,enqueueId:'test-1'})});
+    return window.__codexUse.discover(context).map(item => item.tool);
+  })()`);
+  assert.deepEqual(setup, ['thread.list','thread.read','message.enqueue','message.result']);
+  const state = async expr => (await page.eval(expr)).state;
+  assert.deepEqual((await page.eval("call('thread.list',{})")).threadIds,
+    ['00000000-0000-0000-0000-000000000001']);
+  assert.equal(await state("call('thread.read',{threadId:fixtureId})"), 'ok');
+  assert.equal(await state("call('eval',{})"), 'invalid');
+  assert.equal(await state("call('thread.list',{subject:'fake'})"), 'invalid');
+  for (const patch of ['{paused:true}', '{paused:null}', '{grants:[]}',
+    '{windowBindingId:"other"}', '{threadIds:[]}']) {
+    assert.equal(await state('enqueue(' + patch + ')'), 'denied');
+  }
+  assert.equal(await state(`(editor.textContent='draft',enqueue())`), 'draft');
+  assert.equal(await page.eval('editor.textContent'), 'draft');
+  await page.eval(`editor.textContent='';window.button.setAttribute('aria-label','Send')`);
+  assert.equal(await state('enqueue()'), 'queue_unavailable');
+  await page.eval(`window.button.setAttribute('aria-label','Queue message');
+    window.markerNode = document.querySelector('[data-above-composer-conversation-id]');
+    markerNode.dataset.aboveComposerConversationId='other:'+fixtureId`);
+  assert.equal(await state('enqueue()'), 'target_mismatch');
+  await page.eval('markerNode.dataset.aboveComposerConversationId=fixtureId');
+  await page.eval("editor.insertAdjacentHTML('beforebegin','<span data-attachment-id=sample></span>')");
+  assert.equal(await state('enqueue()'), 'draft');
+  await page.eval("document.querySelector('[data-attachment-id]').remove()");
+  assert.equal(await page.eval('clicks'), 0);
+  const pair = await page.eval('Promise.all([enqueue(),enqueue()])');
+  assert.deepEqual(pair.map(r => r.state), ['queued','queued']);
+  assert.equal(await page.eval('clicks'), 1);
+  assert.equal(await state("enqueue({},'changed')"), 'conflict');
+  await page.eval(`window.oldGateway=__codexUse;` + BUNDLE);
+  assert.equal(await page.eval('oldGateway.discover(ctx).length'), 0);
+  assert.equal(await state('enqueue()'), 'queued');
+  await page.eval(`window.turn=document.createElement('div');
+    turn.dataset.contentSearchTurnKey='turn1';
+    bubble.replaceWith(turn);
+    bubble.removeAttribute('role');
+    bubble.dataset.userMessageBubble='';
+    turn.append(bubble)`);
+  assert.equal(await state('receipt()'), 'consumed');
+  await page.eval(`turn.insertAdjacentHTML('beforeend',
+    '<div data-response-update-item="answer" data-conversation-role="assistant">done</div>')`);
+  assert.equal(await state('receipt()'), 'executing');
+  await page.eval("turn.dataset.turnStatus='completed'");
+  assert.deepEqual(await page.eval('receipt()'),
+    {state:'completed', result:'done', truncated:false});
+  await page.eval('turn.remove()');
+  assert.equal(await state('enqueue()'), 'unknown');
+  assert.equal(await page.eval('clicks'), 1);
+  await page.eval('window.button.onclick=()=>{window.clicks++;editor.textContent=""}');
+  assert.equal(await state("enqueue({}, 'lost', 'lost-1')"), 'unknown');
+  await page.eval(BUNDLE);
+  assert.equal(await state("enqueue({}, 'lost', 'lost-1')"), 'unknown');
+  assert.equal(await page.eval('clicks'), 2);
+  await page.eval("window.__smartShadowCodexWindowRole.roleId='secretary-office'");
+  assert.equal(await state('enqueue()'), 'denied');
 });
