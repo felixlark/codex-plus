@@ -10,6 +10,8 @@ for test_file in \
   Tests/reload-codex-plus.test.mjs \
   Tests/managed-codex-window.test.mjs \
   Tests/codex-plus-skill.test.mjs \
+  Tests/window-role-review.test.mjs \
+  Tests/window-role-browser.test.mjs \
   Tests/project-order.test.mjs \
   Tests/supervisor-relay.test.mjs \
   Tests/window-role.test.mjs \
