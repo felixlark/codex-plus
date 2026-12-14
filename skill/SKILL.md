@@ -13,9 +13,11 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 
 模块名为 `codex-use`。旧 Skill 名、清单格式、安装目录、重载路径和 `__codexPlusSkill` 继续供原宿主使用。两组接口随同一 bundle 装载和卸载。
 
-宿主通过已绑定的主管与专员页面调用 `__codexUse.discover(context)` 和 `await __codexUse.call(context, request)`。仅从本机已认证会话生成上下文。宿主负责核验设备、主体、项目、线程归属、暂停与授权，并在每次调用前重新核验。上下文包括不含凭据的 `subject`、`windowBindingId`、`threadIds`、`paused` 和 `grants`（如 `codex-use/thread.list`）。页面仅校验范围与现场一致性。远程调用方只能提交 `module`、`tool`、`arguments`、`requestId` 四个字段。通过固定函数传递结构化参数，禁止拼接远端脚本。
+宿主通过已绑定的主管与专员页面调用 `__codexUse.discover(context)` 和 `await __codexUse.call(context, request)`。仅从本机已认证会话生成上下文。宿主负责核验设备、主体、项目、线程归属、暂停与授权，并在每次调用前重新核验。上下文包括不含凭据的 `subject`、`projectId`、`windowBindingId`、`generation`、`documentEpoch`、`threadIds`、`paused` 和 `grants`（如 `codex-use/thread.list`）。页面仅校验范围与现场一致性。远程调用方只能提交 `module`、`tool`、`arguments`、`requestId` 四个字段。通过固定函数传递结构化参数，禁止拼接远端脚本。
 
-宿主在加载 bundle 前提供固定的 `__smartShadowCodexUseAuthority.current()`。该同步读取器须由本地宿主维护，返回当前会话的上述五个字段以及 `roleId`、`projectId`、`generation` 和 `bindings`。代次使用非空字符串，每次授权变动或重连都要更新。项目与代次使用与请求号相同的字符集。宿主只提供当前主体、项目和窗口内的绑定。读取器缺失、更换、断线或无法证明授权新鲜度时须停用。宿主须保护读取器的安装与来源，页面全局变量本身不构成认证。调用参数不能提供读取器或回合映射。锁内、输入前、点击前和返回前均重新核验。
+宿主在加载 bundle 前提供固定的 `__smartShadowCodexUseAuthority.current()`。该同步读取器须由本地宿主维护，返回当前会话的上述字段以及 `roleId`、`messagesEnabled` 和 `bindings`。只有宿主明确提供 `messagesEnabled: true` 并且对应操作已获授权时才可发现和调用消息接口。联调期间真实消息通路保持关闭，只有合成测试启用。宿主只提供当前主体、项目和窗口内的绑定。读取器缺失、更换、断线或无法证明授权新鲜度时须停用。宿主须保护读取器的安装与来源，页面全局变量本身不构成认证。调用参数不能提供读取器或回合映射。锁内、输入前、点击前和返回前均重新核验。
+
+宿主按已验证的设备、会话、主体、项目、窗口、角色及目标页面签发不可复用的文档代次 `documentEpoch`。创建、导航、重载、重新附着或恢复时先撤销旧代次，再签发新代次。授权代次 `generation` 随授权变更或重连更新。两者及项目编号使用与请求号相同的字符串格式。窗口编号、地址和时间戳均不能代替代次。离开页面后原接口失效，恢复缓存页面须由宿主重新加载接口并签发新上下文。发现与调用均需现行授权，交付前再次核对。原请求号跨文档继续防重，旧代次回执只保留对账，不返回正文。
 
 每条可信绑定包含 `enqueueId`、`threadId`、`markerId`、`digest`、`turnId`，返回完成内容还需 `responseId`。宿主须从独立的队列和回合记录建立唯一对应，不得从页面标记猜测。摘要为 UTF-8 编码的 `JSON.stringify([threadId, message])` 的 SHA-256 小写十六进制值，保留全部空白。预览须逐字匹配标记、换行和原文。首次确认后固定回合。绑定缺失、冲突或正文变化时仅返回未知，未关联的旧回执不重发。
 

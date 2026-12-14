@@ -28,7 +28,8 @@ const FIXTURE = `<!doctype html><meta charset=utf-8><body>
 </section>
 <pre id="result"></pre>
 <script>localStorage.clear(); window.policy = {
-  subject:'test', projectId:'demo', generation:'1', roleId:'supervisor-specialist',
+  subject:'test', projectId:'demo', generation:'1', documentEpoch:crypto.randomUUID(),
+  messagesEnabled:true, roleId:'supervisor-specialist',
   windowBindingId:'browser-role', paused:false, bindings:[],
   threadIds:['00000000-0000-0000-0000-000000000001'],
   grants:['thread.list','thread.read','message.enqueue','message.result'].map(t=>'codex-use/'+t)
@@ -190,6 +191,7 @@ test('Codex Use queues only on the authorized page and reconciles without replay
     const tools = ['thread.list','thread.read','message.enqueue','message.result'];
     const context = {
       subject: 'test', paused: false, windowBindingId: 'browser-role',
+      projectId: policy.projectId, generation: policy.generation, documentEpoch: policy.documentEpoch,
       threadIds: [id], grants: tools.map(name => 'codex-use/' + name),
     };
     const main = document.createElement('main');
@@ -253,6 +255,8 @@ test('Codex Use queues only on the authorized page and reconciles without replay
     return [(await pending).state, clicks, editor.textContent];
   })()`);
   assert.deepEqual(revoked,['denied',0,'']);
+  assert.equal(await state("enqueue()"), 'denied');
+  await page.eval("ctx.generation=policy.generation");
   await page.eval("editor.addEventListener('input',()=>policy.paused=true,{once:true})");
   assert.equal(await state("enqueue({},'synthetic','paused')"), 'denied');
   assert.deepEqual(await page.eval('[clicks,editor.textContent]'), [0,'']);
@@ -291,13 +295,15 @@ test('Codex Use queues only on the authorized page and reconciles without replay
     ["policy.bindings.push(policy.bindings[0])","policy.bindings.pop()"],
     ["policy.bindings[0].responseId='other'","policy.bindings[0].responseId='answer'"],
     ["turn.dataset.contentSearchTurnKey='other'","turn.dataset.contentSearchTurnKey='turn1'"],
-    ["policy.projectId='other'","policy.projectId='demo'"],
     ["turn.after(turn.cloneNode(true))","turn.nextSibling.remove()"]
   ]) {
     await page.eval(change);
     assert.deepEqual(await page.eval('receipt()'), {state:'unknown'});
     await page.eval(restore);
   }
+  await page.eval("policy.projectId='other'");
+  assert.deepEqual(await page.eval('receipt()'), {state:'denied'});
+  await page.eval("policy.projectId='demo'");
   await page.eval(`window.realRequest=navigator.locks.request.bind(navigator.locks);
     navigator.locks.request=async(...args)=>{
       const result=await realRequest(...args);
@@ -311,7 +317,16 @@ test('Codex Use queues only on the authorized page and reconciles without replay
       return result;
     };policy.bindings=[{...entry,enqueueId:'test-1',turnId:'turn1',responseId:'answer'}]`);
   assert.deepEqual(await page.eval('receipt()'), {state:'denied'});
-  await page.eval('navigator.locks.request=realRequest;policy.paused=false;turn.remove()');
+  await page.eval(`policy.paused=false;
+    navigator.locks.request=async(...args)=>{
+      const result=await realRequest(...args);
+      policy.documentEpoch=crypto.randomUUID();
+      return result;
+    }`);
+  assert.deepEqual(await page.eval('receipt()'), {state:'denied'});
+  await page.eval('navigator.locks.request=realRequest;ctx.documentEpoch=policy.documentEpoch');
+  assert.deepEqual(await page.eval('receipt()'), {state:'unknown'});
+  await page.eval('turn.remove()');
   assert.equal(await state('enqueue()'), 'unknown');
   assert.equal(await page.eval('clicks'), 1);
   await page.eval('window.button.onclick=()=>{window.clicks++;editor.textContent=""}');
@@ -325,4 +340,92 @@ test('Codex Use queues only on the authorized page and reconciles without replay
   assert.equal(await page.eval('clicks'), 2);
   await page.eval("window.__smartShadowCodexUseAuthority=policyReader;window.__smartShadowCodexWindowRole.roleId='secretary-office'");
   assert.equal(await state('enqueue()'), 'denied');
+});
+
+test('same window reloaded with a new host epoch rejects stale callers', async t => {
+  const page = await launch(t, FIXTURE.replace('secretary-office', 'supervisor-specialist'));
+  const old = await page.eval('structuredClone(policy)');
+  const oldJSON = JSON.stringify(old);
+  const before = await page.eval('performance.timeOrigin');
+  assert.equal(await page.eval('__codexUse.discover(policy).length'), 4);
+  await page.eval('setTimeout(()=>location.reload(),20);true');
+  await waitFor(async () => {
+    try {
+      return await page.eval('performance.timeOrigin !== '+before+' && !!globalThis.__codexUse');
+    } catch { return false; }
+  });
+  const selected = await page.eval(`(() => {
+    const old=${oldJSON};
+    const id=policy.threadIds[0];
+    const main=document.createElement('main');
+    main.dataset.appShellFocusArea='main';
+    main.innerHTML='<div data-app-action-sidebar-thread-row data-app-action-sidebar-thread-id="'+id+'">sample</div>'+
+      '<div data-codex-composer-root><div data-above-composer-conversation-id="'+id+'"></div>'+
+      '<div role="textbox" contenteditable="true" data-codex-composer></div>'+
+      '<button aria-label="Queue message">Queue</button></div>';
+    document.body.append(main);
+    window.count=0;
+    main.querySelector('button').onclick=()=>count++;
+    const editor=main.querySelector('[role=textbox]');
+    const fresh=structuredClone(policy);
+    const call=(scope,tool,args,requestId='epoch-test')=>
+      __codexUse.call(scope,{module:'codex-use',tool,arguments:args,requestId});
+    const send=(scope,key)=>call(scope,'message.enqueue',{threadId:id,message:'sample'},key);
+    Object.assign(window,{old,fresh,call,send,editor});
+    return [policy.windowBindingId===old.windowBindingId,policy.documentEpoch!==old.documentEpoch,
+      __codexUse.discover(old).length,__codexUse.discover(fresh).length];
+  })()`);
+  assert.deepEqual(selected,[true,true,0,4]);
+  for (const expr of [
+    "send(old)","call(old,'message.result',{threadId:old.threadIds[0],enqueueId:'epoch-test'})",
+    "call(old,'thread.list',{})","call(old,'thread.read',{threadId:old.threadIds[0]})",
+    "send({...fresh,documentEpoch:undefined})"
+  ]) assert.deepEqual(await page.eval(expr),{state:'denied'});
+  assert.deepEqual(await page.eval("call(fresh,'thread.list',{})"), {state:'ok',threadIds:old.threadIds});
+  await page.eval('policy.messagesEnabled=false');
+  assert.deepEqual(await page.eval("__codexUse.discover(fresh).map(item=>item.tool)"),['thread.list','thread.read']);
+  assert.deepEqual(await page.eval("send(fresh)"),{state:'denied'});
+  await page.eval('policy.messagesEnabled=true');
+  const revoked = await page.eval(`(async()=>{
+    let pending;
+    await navigator.locks.request('codex-plus.supervisor-relay.delivery.v1',async()=>{
+      pending=send(fresh,'while-locked');
+      policy.documentEpoch=crypto.randomUUID();
+    });
+    return await pending;
+  })()`);
+  assert.deepEqual(revoked,{state:'denied'});
+  for (const event of ['focus','input']) {
+    await page.eval(`fresh.documentEpoch=policy.documentEpoch;editor.blur();
+      editor.addEventListener('${event}',()=>policy.documentEpoch=crypto.randomUUID(),{once:true})`);
+    assert.deepEqual(await page.eval("send(fresh,'"+event+"')"),{state:'denied'});
+    assert.deepEqual(await page.eval('[count,editor.textContent]'),[0,'']);
+  }
+  // The host invalidates the document after a possible click. The next
+  // authorized call must reconcile the old operation, never submit it again.
+  await page.eval(`fresh.documentEpoch=policy.documentEpoch;
+    document.querySelector('[aria-label="Queue message"]').onclick=()=>{
+      count++;
+      editor.textContent='';
+      policy.documentEpoch=crypto.randomUUID();
+    }`);
+  assert.deepEqual(await page.eval("send(fresh,'after-click')"),{state:'denied'});
+  await page.eval('fresh.documentEpoch=policy.documentEpoch');
+  assert.deepEqual(await page.eval("send(fresh,'after-click')"),{state:'unknown'});
+  assert.equal(await page.eval('count'),1);
+  await page.eval("fresh.documentEpoch=policy.documentEpoch;policy.grants=['codex-use/thread.read']");
+  assert.deepEqual(await page.eval("__codexUse.discover(fresh).map(item=>item.tool)"),['thread.read']);
+  assert.deepEqual(await page.eval("call(fresh,'thread.list',{})"),{state:'denied'});
+  await page.eval("dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}))");
+  assert.deepEqual(await page.eval('__codexUse.discover(fresh)'),[]);
+});
+
+test('revocation before returning discovery or thread data suppresses the entire reply', async t => {
+  const fixture = FIXTURE.replace('secretary-office','supervisor-specialist')
+    .replace('current:()=>window.policy','current:()=>--window.readsLeft===0 ? null : window.policy');
+  const page = await launch(t,fixture);
+  assert.deepEqual(await page.eval('readsLeft=5;__codexUse.discover(policy)'),[]);
+  assert.deepEqual(await page.eval(`readsLeft=2;__codexUse.call(policy,{
+    module:'codex-use',tool:'thread.list',arguments:{},requestId:'listing'
+  })`),{state:'denied'});
 });

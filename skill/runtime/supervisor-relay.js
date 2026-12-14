@@ -1022,15 +1022,16 @@
     return true;
   }
 
-  function injectText(editor, text) {
+  function injectText(editor, text, canWrite) {
     const bridge = composerBridge(editor);
     if (typeof bridge?.controller?.setText === "function") {
       bridge.controller.setInputActive?.(true);
+      if (canWrite && !canWrite()) return false;
       bridge.controller.setText(text);
       return true;
     }
     editor.focus({preventScroll: true});
-    if (!moveCaretToEnd(editor)) return false;
+    if (!moveCaretToEnd(editor) || (canWrite && !canWrite())) return false;
     document.execCommand("insertText", false, text);
     return true;
   }
@@ -1537,7 +1538,13 @@
   // The local host installs this fixed, synchronous reader before loading the bundle.
   // Never accept a policy reader or turn binding from the incoming request.
   const authority = globalThis.__smartShadowCodexUseAuthority;
+  const attachedDocument = globalThis.document;
+  let detached = false;
+  function detachGateway() { detached = true; }
+  globalThis.addEventListener?.("pagehide", detachGateway, {once: true});
+
   function currentPolicy() {
+    if (disposed || detached || globalThis.document !== attachedDocument) return null;
     try {
       if (authority && authority === globalThis.__smartShadowCodexUseAuthority) {
         return authority.current();
@@ -1549,7 +1556,11 @@
   }
 
   function allowed(context, tool, policy = currentPolicy()) {
-    if (!policy || policy.paused !== false || policy.roleId !== "supervisor-specialist" ||
+    if (!policy || !context || !validString(policy.documentEpoch, token) ||
+        context.documentEpoch !== policy.documentEpoch || context.generation !== policy.generation ||
+        context.projectId !== policy.projectId ||
+        (tool.startsWith("message.") && policy.messagesEnabled !== true) ||
+        policy.paused !== false || policy.roleId !== "supervisor-specialist" ||
         !validString(policy.projectId, token) || !validString(policy.generation, token) ||
         context?.subject !== policy.subject || context.windowBindingId !== policy.windowBindingId ||
         !Array.isArray(policy.grants) || !policy.grants.includes(MODULE + "/" + tool) ||
@@ -1580,7 +1591,9 @@
             result: {type: "string"}, truncated: {type: "boolean"}}},
       });
     }
-    return structuredClone(result);
+    const live = currentPolicy();
+    return live && result.every(item => allowed(context, item.tool, live))
+      ? structuredClone(result) : [];
   }
 
   function targetArea(id) {
@@ -1678,7 +1691,11 @@
     const operation = await sha256(JSON.stringify([
       MODULE, context.subject, writing ? requestId : args.enqueueId,
     ]));
+    // Keep the key stable across navigation so a new document cannot resend.
     const key = "codex-use.receipt.v1." + operation;
+    const scopeDigest = await sha256(JSON.stringify([
+      policy.projectId, policy.windowBindingId, policy.generation, policy.documentEpoch,
+    ]));
 
     const digest = writing ? await sha256(JSON.stringify([id, args.message])) : null;
     if (!current()) return {state: "denied"};
@@ -1691,7 +1708,7 @@
         return {state: "conflict"};
       }
       if (!/^[a-f0-9]{64}$/u.test(record.markerId) ||
-          record.projectId !== policy.projectId) return {state: "unknown"};
+          record.projectId !== policy.projectId || record.scopeDigest !== scopeDigest) return {state: "unknown"};
       return receiptState(area, record, writing ? requestId : args.enqueueId, !writing, current, key, raw);
     }
     if (!writing) return {state: "unknown"};
@@ -1704,7 +1721,7 @@
       crypto.randomUUID().replaceAll("-", "");
     const marker = "[[cu:" + markerId + "]]";
     const text = marker + "\n" + args.message;
-    const entry = {threadId: id, digest, markerId, projectId: policy.projectId};
+    const entry = {threadId: id, digest, markerId, scopeDigest, projectId: policy.projectId};
     const record = JSON.stringify(entry);
     // Persist before touching the composer. An interrupted attempt is reconciled only.
     localStorage.setItem(key, record);
@@ -1713,7 +1730,9 @@
     try {
       if (!current() || targetArea(id) !== area || !composerIsCurrent(id, root, editor) ||
           hasDraft(editor, root).draft) return {state: "denied"};
-      if (!injectText(editor, text)) return {state: "unknown"};
+      const canWrite = () => current() && targetArea(id) === area &&
+        composerIsCurrent(id, root, editor) && !hasDraft(editor, root).draft;
+      if (!injectText(editor, text, canWrite)) return {state: "unknown"};
       const button = await waitFor(() => queueButton(root), 1000);
       if (!button || localStorage.getItem(key) !== record ||
           targetArea(id) !== area || queueButton(root) !== button ||
@@ -1745,7 +1764,17 @@
         !Object.entries(fields).every(([field, schema]) => validString(args[field], schema))) {
       return {state: "invalid"};
     }
-    if (!allowed(context, tool)) return {state: "denied"};
+    const policy = currentPolicy();
+    if (!allowed(context, tool, policy)) return {state: "denied"};
+    const {generation, documentEpoch, projectId, subject, windowBindingId} = policy;
+    const target = args.threadId;
+    const current = () => {
+      const live = currentPolicy();
+      return allowed(context, tool, live) && (!target || context.threadIds.includes(target)) &&
+        live.generation === generation && live.documentEpoch === documentEpoch &&
+        live.projectId === projectId && live.subject === subject &&
+        live.windowBindingId === windowBindingId ? live : null;
+    };
     if (tool === "thread.list") {
       const threadIds = [...new Set(context.threadIds)].filter(id => {
         const rows = threadRows(id);
@@ -1753,27 +1782,21 @@
         const raw = rows[0].getAttribute("data-app-action-sidebar-thread-id");
         return raw === id || raw === "local:" + id;
       });
-      return {state: "ok", threadIds};
+      const live = current();
+      return live && threadIds.every(id => live.threadIds.includes(id) && context.threadIds.includes(id))
+        ? {state: "ok", threadIds} : {state: "denied"};
     }
     if (!context.threadIds.includes(args.threadId)) return {state: "denied"};
     if (tool === "thread.read") {
       const area = targetArea(args.threadId);
       if (!area) return {state: "target_mismatch"};
-      return {state: "ok", threadId: args.threadId,
-        turnCount: area.querySelectorAll("[data-content-search-turn-key]").length};
+      const turnCount = area.querySelectorAll("[data-content-search-turn-key]").length;
+      return current() && targetArea(target) === area
+        ? {state: "ok", threadId: target, turnCount} : {state: "denied"};
     }
     if (!globalThis.navigator?.locks?.request) return {state: "lock_unavailable"};
     try {
       const snapshot = structuredClone(args);
-      const policy = currentPolicy();
-      if (!allowed(context, tool, policy)) return {state: "denied"};
-      const {generation, projectId, subject, windowBindingId} = policy;
-      const current = () => {
-        const live = currentPolicy();
-        return allowed(context, tool, live) && context.threadIds.includes(snapshot.threadId) &&
-          live.generation === generation && live.projectId === projectId &&
-          live.subject === subject && live.windowBindingId === windowBindingId ? live : null;
-      };
       const result = await navigator.locks.request(LOCK_NAME, {mode: "exclusive"},
         () => gatewayMessage(context, tool, snapshot, requestId, current));
       if (!current()) return {state: "denied"};
@@ -1799,6 +1822,7 @@
   function dispose() {
     if (disposed) return;
     disposed = true;
+    globalThis.removeEventListener?.("pagehide", detachGateway);
     if (globalThis.__codexUse === codexUse) delete globalThis.__codexUse;
     if (appServerMessageListener) {
       window.removeEventListener("message", appServerMessageListener);
