@@ -17,7 +17,7 @@ Smart Shadow 负责一个受管宿主、一个专员主页面和一个原生窗�
 
 在源码目录执行 `python3 scripts/codex-plus-reload-status.py --diagnose`。该命令不启动或重载应用，不发送消息。主页面数量不为一或宿主证明缺失时，先拒绝，再由宿主恢复。身份核验后分别核对安装清单、包摘要、页面实际版本、运行状态、消息桥、侧栏初始化方法、基线和持久化状态。成功诊断不替代正式重载回执。版本检查和诊断均在返回前复核会话、目标、文档和制品。
 
-侧栏数据只接受同文档 `electronBridge.getInitialSidebarBootstrap()` 返回的当前 `documentEpoch` 和 `globalStateEntries`。其中 `local-projects`、`thread-project-assignments` 和 `projectless-thread-ids` 必须各出现一次。缺失不可视为空，冲突不可按先后顺序选取。通过 `__codexPlusSkill.status().projectPersistence` 查看基线验证和映射状态。保留已有实例及在途工作，不从其他页面借用数据。
+侧栏数据只接受同文档宿主读取器 `await globalThis.__smartShadowManagedSidebar.read()` 返回的已验证 `documentEpoch` 和 `globalStateEntries` 数组。由宿主解码、释放原始资源并核实文档代次，插件不得自行补签。数组中 `local-projects` 是按编号索引的对象，`thread-project-assignments` 是对象，`projectless-thread-ids` 是数组，三个键必须各出现一次。受管页不回退到旧的原生桥方法。读取中途更换文档、读取器或方法时拒绝结果。刷新后须由宿主重新签发。缺失不可视为空，冲突不可按先后顺序选取。通过 `__codexPlusSkill.status().projectPersistence` 查看基线验证和映射状态。保留已有实例及在途工作，不从其他页面借用数据。
 
 ## Codex Use 页面接口
 

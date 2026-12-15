@@ -282,7 +282,7 @@ test('a failed thread read stays unknown and never writes by default', async () 
   guard.dispose();
 });
 
-function managedPage(){
+function managedPage(epoch='epoch-a'){
   const role='supervisor-specialist';
   const timers=new Set();
   const page={
@@ -290,8 +290,9 @@ function managedPage(){
     location:new URL('app://-/index.html?smart-shadow.managed-codex-role='+role+
       '&smart-shadow.managed-codex-nonce=fixture'),
     __smartShadowCodexWindowRole:{schemaVersion:1,roleId:role,windowBindingId:'fixture-'+role,
-      targetId:'page-1',windowId:'native-1',documentEpoch:'epoch-a',bundleSHA256:'a'.repeat(64)},
+      targetId:'page-1',windowId:'native-1',documentEpoch:epoch,bundleSHA256:'a'.repeat(64)},
     MutationObserver:class {},
+    __smartShadowManagedSidebar:{},
     electronBridge:{sendMessageFromView:()=>assert.fail('unexpected request')},
     setInterval(fn){timers.add(fn);return fn;},
     clearInterval(fn){timers.delete(fn);},
@@ -310,8 +311,11 @@ function managedPage(){
 
 test('missing sidebar bootstrap is diagnosable, bounded and safe on late preload',async()=>{
   const {page,timers,api:{autoInstall,diagnostics}}=managedPage();
+  let legacyReads=0;
+  page.electronBridge.getInitialSidebarBootstrap=()=>{legacyReads++;};
   assert.equal(autoInstall(page),null);
   assert.equal(autoInstall(page),null);
+  assert.equal(legacyReads,0);
   assert.equal(timers.size,1);
   assert.deepEqual({...diagnostics()},{
     phase:'waiting',reason:'sidebar-bootstrap-unavailable',exhausted:false,
@@ -323,7 +327,7 @@ test('missing sidebar bootstrap is diagnosable, bounded and safe on late preload
     phase:'blocked',reason:'sidebar-bootstrap-unavailable',exhausted:true,
   });
   let calls=0;
-  page.electronBridge.getInitialSidebarBootstrap=async()=>{calls++;return null;};
+  page.__smartShadowManagedSidebar.read=async()=>{calls++;return null;};
   const guard=autoInstall(page);
   assert.equal(autoInstall(page),guard);
   await new Promise(resolve=>setImmediate(resolve));
@@ -336,7 +340,7 @@ test('managed bootstrap requires the exact writer and refuses a changed binding 
   const {page,timers,api:{autoInstall,diagnostics}}=managedPage();
   let read=0;
   let release;
-  page.electronBridge.getInitialSidebarBootstrap=()=>new Promise(resolve=>{
+  page.__smartShadowManagedSidebar.read=()=>new Promise(resolve=>{
     read++;release=resolve;
   });
   const role=page.__smartShadowCodexWindowRole;
@@ -430,12 +434,13 @@ test('same document must supply a complete non-conflicting baseline before any r
     {key:'thread-project-assignments',value:{[THREAD_A]:{projectKind:'local',projectId:CABINET_LOCAL}}},
     {key:'projectless-thread-ids',value:[]},
   ];
-  for(const entries of [good.slice(0,2),good.slice(1),[good[0],good[2]],
+  for(const entries of [[{key:'local-projects',value:Object.values(localProjects)},...good.slice(1)],
+      [...good,good[0]], [...good,good[1]],good.slice(0,2),good.slice(1),[good[0],good[2]],
       [...good,good[2]],[...good.slice(0,2),{...good[2],value:[THREAD_A]}]]){
     const {page,api}=managedPage();
     let requests=0;
     page.electronBridge.sendMessageFromView=()=>requests++;
-    page.electronBridge.getInitialSidebarBootstrap=async()=>({documentEpoch:'epoch-a',globalStateEntries:entries});
+    page.__smartShadowManagedSidebar.read=async()=>({documentEpoch:'epoch-a',globalStateEntries:entries});
     const guard=api.autoInstall(page);
     await assert.rejects(guard.initialize());
     assert.equal(requests,0);
@@ -445,13 +450,15 @@ test('same document must supply a complete non-conflicting baseline before any r
 });
 
 test('bootstrap from another document cannot be adopted after navigation or reattachment',async()=>{
-  for(const change of ['documentEpoch','windowId','targetId','pagehide','replaceBridge','staleData','missingEpoch']){
+  for(const change of ['documentEpoch','windowId','targetId','pagehide','replaceBridge','replaceReader','replaceRead','staleData','missingEpoch']){
     const {page,events,api}=managedPage();
     let requests=0;
     page.electronBridge.sendMessageFromView=()=>requests++;
-    page.electronBridge.getInitialSidebarBootstrap=async()=>{
+    page.__smartShadowManagedSidebar.read=async()=>{
       if(change==='pagehide')events.pagehide();
       else if(change==='replaceBridge')page.electronBridge={...page.electronBridge};
+      else if(change==='replaceReader')page.__smartShadowManagedSidebar={...page.__smartShadowManagedSidebar};
+      else if(change==='replaceRead')page.__smartShadowManagedSidebar.read=async()=>null;
       else if(!['staleData','missingEpoch'].includes(change))page.__smartShadowCodexWindowRole[change]='changed';
       return {documentEpoch:change==='missingEpoch'?undefined:change==='staleData'?'epoch-b':'epoch-a',globalStateEntries:[
         {key:'local-projects',value:localProjects},
@@ -470,7 +477,7 @@ test('bootstrap from another document cannot be adopted after navigation or reat
 test('same-document sidebar baseline with one mapping becomes ready without touching a thread',async()=>{
   const {page,api,events}=managedPage();
   const requests=[];
-  page.electronBridge.getInitialSidebarBootstrap=async()=>({
+  page.__smartShadowManagedSidebar.read=async()=>({
     documentEpoch:'epoch-a',globalStateEntries:[
       {key:'local-projects',value:localProjects},
       {key:'thread-project-assignments',value:{[THREAD_A]:{projectKind:'local',projectId:CABINET_LOCAL}}},
@@ -489,4 +496,44 @@ test('same-document sidebar baseline with one mapping becomes ready without touc
   assert.equal(guard.diagnostics().phase,'ready');
   assert.deepEqual(requests,['project/list']);
   guard.dispose();
+});
+
+
+test('refresh requires a freshly signed dictionary from the new document',async()=>{
+  const entries=[
+    {key:'local-projects',value:{sample:{rootPaths:['/demo']}}},
+    {key:'thread-project-assignments',value:{[THREAD_A]:{projectKind:'local',projectId:'sample'}}},
+    {key:'projectless-thread-ids',value:[THREAD_B]},
+  ];
+  const requests=[];
+  async function start(epoch,signature){
+    const {page,events,api}=managedPage(epoch);
+    page.__smartShadowManagedSidebar=Object.freeze({
+      async read(){
+        assert.equal(this,page.__smartShadowManagedSidebar);
+        return {documentEpoch:signature,globalStateEntries:entries};
+      }
+    });
+    page.electronBridge.sendMessageFromView=({request})=>{
+      requests.push(request.method);
+      events.message({data:{type:'mcp-response',message:{id:request.id,result:{
+        data:[{id:'sample-server',roots:['/demo']}],nextCursor:null,
+      }}}});
+    };
+    return {guard:api.autoInstall(page),events};
+  }
+  const first=await start('epoch-a','epoch-a');
+  await first.guard.initialize();
+  assert.equal(first.guard.diagnostics().phase,'ready');
+  first.events.pagehide();
+  assert.equal(first.guard.diagnostics().phase,'blocked');
+  const stale=await start('epoch-b','epoch-a');
+  await assert.rejects(stale.guard.initialize(),/sidebar document changed/);
+  assert.equal(stale.guard.diagnostics().baselineVerified,false);
+  const fresh=await start('epoch-b','epoch-b');
+  await fresh.guard.initialize();
+  assert.equal(fresh.guard.diagnostics().phase,'ready');
+  assert.equal(fresh.guard.status().baselineCount,2);
+  assert.deepEqual(requests,['project/list','project/list']);
+  for(const item of [first,stale,fresh])item.guard.dispose();
 });

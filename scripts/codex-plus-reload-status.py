@@ -216,7 +216,7 @@ PROBE = """(() => {
   return {
     loaded: document.readyState === "complete",
     bridge: typeof globalThis.electronBridge?.sendMessageFromView === "function",
-    bootstrap: typeof globalThis.electronBridge?.getInitialSidebarBootstrap === "function",
+    bootstrap: typeof globalThis.__smartShadowManagedSidebar?.read === "function",
     installed: status?.installed === true, active: status?.phase === "ready", version: status?.version,
     role: document.documentElement.dataset.codexPlusWindowRole,
     bound: role?.schemaVersion === 1 && !!page && role.roleId === "supervisor-specialist" &&

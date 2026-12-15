@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import vm from 'node:vm';
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
 import {
@@ -267,4 +268,19 @@ test('single-page diagnostics separate bootstrap, baseline and persistence', t =
     assert.equal(report.ready,mode!=='conflict');
     assert.doesNotMatch(result.stdout,/已重载/u);
   }
+});
+
+test('diagnostic checks managed reader availability without invoking it or accepting the legacy bridge',()=>{
+  const helper=readFileSync(path.join(root,'scripts/codex-plus-reload-status.py'),'utf8');
+  const probe=helper.match(/PROBE = """([\s\S]*?)"""/u)[1];
+  const context=vm.createContext({
+    document:{readyState:'complete',documentElement:{dataset:{}}},
+    electronBridge:{sendMessageFromView(){},getInitialSidebarBootstrap(){assert.fail('legacy read');}},
+  });
+  assert.equal(vm.runInContext(probe,context).bootstrap,false);
+  context.__smartShadowManagedSidebar={read(){assert.fail('diagnostic should not read data');}};
+  const flags=vm.runInContext(probe,context);
+  assert.equal(flags.bootstrap,true);
+  assert.equal(flags.baseline,false);
+  assert.equal(flags.ready,false);
 });

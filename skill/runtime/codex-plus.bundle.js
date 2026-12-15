@@ -38,14 +38,24 @@ function captureManagedDocument(page) {
 
 async function readManagedSidebar() {
   if (!managedIdentityCurrent()) throw new Error("page binding changed");
-  const bridge = globalThis.electronBridge;
-  const read = bridge?.getInitialSidebarBootstrap;
+  const reader = globalThis.__smartShadowManagedSidebar;
+  const read = reader?.read;
   if (typeof read !== "function") throw new Error("sidebar bootstrap unavailable");
-  const data = await read.call(bridge);
-  if (!managedIdentityCurrent() || globalThis.electronBridge !== bridge ||
-      bridge.getInitialSidebarBootstrap !== read) throw new Error("page binding changed");
+  const data = await read.call(reader);
+  if (!managedIdentityCurrent() || globalThis.__smartShadowManagedSidebar !== reader ||
+      reader.read !== read) throw new Error("page binding changed");
   if (data?.documentEpoch !== managedIdentity.documentEpoch) {
     throw new Error("sidebar document changed");
+  }
+  const entries = data.globalStateEntries;
+  const dictionary = value => value !== null && typeof value === "object" && !Array.isArray(value);
+  if (!Array.isArray(entries)) throw new Error("sidebar entries unavailable");
+  for (const key of ["local-projects", "thread-project-assignments", "projectless-thread-ids"]) {
+    const matches = entries.filter(entry => entry?.key === key);
+    const valid = key === "projectless-thread-ids" ? Array.isArray : dictionary;
+    if (matches.length !== 1 || !valid(matches[0].value)) {
+      throw new Error("invalid sidebar entry: " + key);
+    }
   }
   return data;
 }
@@ -11607,7 +11617,10 @@ const managedIdentityCurrent = managedCapture?.current;
     if(typeof clientRoot.document?.querySelectorAll!=='function')return 'document-unavailable';
     if(typeof clientRoot.MutationObserver!=='function')return 'observer-unavailable';
     if(typeof clientRoot.electronBridge?.sendMessageFromView!=='function')return 'page-bridge-unavailable';
-    if(typeof clientRoot.electronBridge.getInitialSidebarBootstrap!=='function'){
+    const read=clientRoot.location?.protocol==='app:'
+      ?clientRoot.__smartShadowManagedSidebar?.read
+      :clientRoot.electronBridge.getInitialSidebarBootstrap;
+    if(typeof read!=='function'){
       return 'sidebar-bootstrap-unavailable';
     }
     if(!pageBinding(clientRoot))return 'managed-page-unverified';
@@ -11648,11 +11661,16 @@ const managedIdentityCurrent = managedCapture?.current;
       const binding=pageBinding(clientRoot);
       const document=clientRoot.document;
       const bridge=clientRoot.electronBridge;
-      const initialSidebar=bridge.getInitialSidebarBootstrap;
+      const reader=binding==='legacy'?bridge:clientRoot.__smartShadowManagedSidebar;
+      const method=binding==='legacy'?'getInitialSidebarBootstrap':'read';
+      const initialSidebar=reader[method];
       const request=createAppServerRequest(clientRoot);
       const check=()=>{
         if(clientRoot.document!==document||missingCapability(clientRoot)||pageBinding(clientRoot)!==binding||
-            clientRoot.electronBridge!==bridge||bridge.getInitialSidebarBootstrap!==initialSidebar)throw new Error('page binding changed');
+            clientRoot.electronBridge!==bridge||reader[method]!==initialSidebar||
+            (binding!=='legacy'&&clientRoot.__smartShadowManagedSidebar!==reader)){
+          throw new Error('page binding changed');
+        }
       };
       const guard=createProjectPersistenceGuard({
         sidebarDocument:clientRoot.document,
