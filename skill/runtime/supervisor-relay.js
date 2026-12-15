@@ -1562,7 +1562,6 @@
           policy.documentEpoch !== managedIdentity.documentEpoch) ||
         context.documentEpoch !== policy.documentEpoch || context.generation !== policy.generation ||
         context.projectId !== policy.projectId ||
-        (tool.startsWith("message.") && policy.messagesEnabled !== true) ||
         policy.paused !== false || policy.roleId !== "supervisor-specialist" ||
         !validString(policy.projectId, token) || !validString(policy.generation, token) ||
         context?.subject !== policy.subject || context.windowBindingId !== policy.windowBindingId ||
@@ -1574,6 +1573,14 @@
         !Array.isArray(context.grants) || !context.grants.includes(MODULE + "/" + tool) ||
         !Array.isArray(context.threadIds) || !context.threadIds.length ||
         !context.threadIds.every(id => validString(id, threadId))) return false;
+    // The page role is shared by managers and specialists. Only the host can
+    // attest to the current manager for this project. Never infer it from a row.
+    if (tool.startsWith("message.") && (
+        policy.messagesEnabled !== true || policy.targetRole !== "manager" ||
+        !validString(policy.managerThreadId, threadId) ||
+        policy.threadIds.length !== 1 || policy.threadIds[0] !== policy.managerThreadId ||
+        context.threadIds.length !== 1 || context.threadIds[0] !== policy.managerThreadId
+    )) return false;
     const role = globalThis.__smartShadowCodexWindowRole;
     return role?.schemaVersion === 1 && role.roleId === "supervisor-specialist" &&
       role.windowBindingId === context.windowBindingId &&

@@ -29,7 +29,8 @@ const FIXTURE = `<!doctype html><meta charset=utf-8><body>
 <pre id="result"></pre>
 <script>localStorage.clear(); window.policy = {
   subject:'test', projectId:'demo', generation:'1', documentEpoch:crypto.randomUUID(),
-  messagesEnabled:true, roleId:'supervisor-specialist',
+  messagesEnabled:true, targetRole:'manager',
+  managerThreadId:'00000000-0000-0000-0000-000000000001', roleId:'supervisor-specialist',
   windowBindingId:'browser-role', paused:false, bindings:[],
   threadIds:['00000000-0000-0000-0000-000000000001'],
   grants:['thread.list','thread.read','message.enqueue','message.result'].map(t=>'codex-use/'+t)
@@ -246,6 +247,30 @@ test('Codex Use queues only on the authorized page and reconciles without replay
   assert.equal(await state('enqueue()'), 'draft');
   await page.eval("document.querySelector('[data-attachment-id]').remove()");
   assert.equal(await page.eval('clicks'), 0);
+  const invalidTargets = await page.eval(`(async()=>{
+    const other='00000000-0000-0000-0000-000000000002';
+    const original=window.policy;
+    const results=[];
+    for (const patch of [
+      {targetRole:'specialist'}, {targetRole:undefined},
+      {managerThreadId:undefined}, {managerThreadId:other},
+      {threadIds:[fixtureId,other]}, {threadIds:[fixtureId,fixtureId]}
+    ]) {
+      window.policy={...original,...patch};
+      const tools=__codexUse.discover(ctx).map(t=>t.tool);
+      const result=await enqueue({targetRole:'manager',managerThreadId:fixtureId});
+      results.push([tools,result,await receipt(),clicks,editor.textContent]);
+    }
+    window.policy=original;
+    return results;
+  })()`);
+  for (const result of invalidTargets) {
+    assert.deepEqual(result,[['thread.list','thread.read'],{state:'denied'},{state:'denied'},0,'']);
+  }
+  await page.eval("editor.addEventListener('input',()=>policy.targetRole='specialist',{once:true})");
+  assert.equal(await state("enqueue({},'synthetic','changed-manager')"),'denied');
+  assert.deepEqual(await page.eval('[clicks,editor.textContent]'),[0,'']);
+  await page.eval("policy.targetRole='manager'");
   const revoked = await page.eval(`(async()=>{
     let pending;
     await navigator.locks.request('codex-plus.supervisor-relay.delivery.v1',async()=>{
@@ -301,7 +326,9 @@ test('Codex Use queues only on the authorized page and reconciles without replay
     assert.deepEqual(await page.eval('receipt()'), {state:'unknown'});
     await page.eval(restore);
   }
-  await page.eval("policy.projectId='other'");
+  await page.eval("policy.targetRole='specialist'");
+  assert.deepEqual(await page.eval('receipt()'), {state:'denied'});
+  await page.eval("policy.targetRole='manager';policy.projectId='other'");
   assert.deepEqual(await page.eval('receipt()'), {state:'denied'});
   await page.eval("policy.projectId='demo'");
   await page.eval(`window.realRequest=navigator.locks.request.bind(navigator.locks);
