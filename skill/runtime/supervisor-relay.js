@@ -224,6 +224,7 @@
   }
 
   function appServerRequest(method, params) {
+    if (globalThis.location?.protocol === "app:") return Promise.reject(new Error("managed page is read-only"));
     if (disposed) {
       return Promise.reject(new Error("runtime_disposed"));
     }

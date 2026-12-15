@@ -468,3 +468,51 @@ test('bundle reports missing sidebar bootstrap without exposing identity or star
   assert.equal(await page.eval('timerBefore!==__codexPlusProjectPersistenceRetry'),true);
   assert.deepEqual(await page.eval(probe),status);
 });
+
+test('managed bundle waits for local sidebar proof without Electron requests or server lookup',async t=>{
+  // Use the shipped bundle unmodified with a synthetic app URL in isolated Chrome.
+  const fixture=FIXTURE.replace('<script>'+BUNDLE+'</script>',()=>`<script>
+    window.rpcCalls=0;
+    policy.messagesEnabled=false;
+    policy.windowBindingId='test-supervisor-specialist';
+    policy.documentEpoch='epoch-a';
+    window.electronBridge={sendMessageFromView(){rpcCalls++;throw Error('unsupported');}};
+    window.__smartShadowCodexWindowRole={
+      schemaVersion:1,roleId:'supervisor-specialist',windowBindingId:'test-supervisor-specialist',
+      targetId:'test-target',windowId:'test-window',documentEpoch:'epoch-a',bundleSHA256:'a'.repeat(64)
+    };
+    const proof=new Promise(resolve=>{window.finishRead=resolve;});
+    window.__smartShadowManagedSidebar=Object.freeze({read:()=>proof});
+    const managed=new Proxy({__smartShadowCodexWindowRole:window.__smartShadowCodexWindowRole},{
+      get(_,key){
+        if(key==='location')return new URL('app://-/index.html?smart-shadow.managed-codex-role=supervisor-specialist&smart-shadow.managed-codex-nonce=test');
+        const value=window[key];
+        return typeof value==='function'&&!value.prototype?value.bind(window):value;
+      },
+      set(_,key,value){window[key]=value;return true;},
+      deleteProperty(_,key){return delete window[key];}
+    });
+    (function(globalThis){${BUNDLE}
+    })(managed);
+  </script>`);
+  const page=await launch(t,fixture);
+  const probe='__codexPlusSkill.status().projectPersistence';
+  assert.equal(await page.eval(probe+'.phase'),'initializing');
+  await page.eval(`finishRead({documentEpoch:'epoch-a',globalStateEntries:[
+    {key:'local-projects',value:{demo:{rootPaths:['/demo']}}},
+    {key:'thread-project-assignments',value:{}},
+    {key:'projectless-thread-ids',value:[]}
+  ]})`);
+  await waitFor(async()=>await page.eval(probe+'.phase')==='ready');
+  const status=await page.eval(probe);
+  assert.equal(status.baselineVerified,true);
+  assert.equal(status.unresolved,0);
+  assert.equal(status.serverMappingVerified,false);
+  assert.deepEqual(await page.eval('__codexUse.discover(policy).map(item=>item.tool)'),
+    ['thread.list','thread.read']);
+  assert.deepEqual(await page.eval(`__codexUse.call(policy,{
+    module:'codex-use',tool:'thread.list',arguments:{},requestId:'sample'
+  })`),{state:'ok',threadIds:[]});
+  assert.deepEqual(await page.eval('[rpcCalls,typeof __codexPlusAppServerAdapter,typeof __codexPlusPinProjectBoard]'),
+    [0,'undefined','undefined']);
+});

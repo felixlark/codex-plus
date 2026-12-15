@@ -22,6 +22,8 @@
 
   const old = globalThis.__codexPlusPinProjectBoard;
   old?.dispose?.();
+  // No background RPC or delivery on the host-managed read-only page.
+  if (globalThis.location?.protocol === "app:") return;
 
   let disposed = false;
   let queued = false;

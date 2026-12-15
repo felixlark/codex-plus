@@ -17,9 +17,11 @@ Smart Shadow 负责一个受管宿主、一个专员主页面和一个原生窗�
 
 在源码目录执行 `python3 scripts/codex-plus-reload-status.py --diagnose`。该命令不启动或重载应用，不发送消息。主页面数量不为一或宿主证明缺失时，先拒绝，再由宿主恢复。身份核验后分别核对安装清单、包摘要、页面实际版本、运行状态、消息桥、侧栏初始化方法、基线和持久化状态。成功诊断不替代正式重载回执。版本检查和诊断均在返回前复核会话、目标、文档和制品。
 
-侧栏数据只接受同文档宿主读取器 `await globalThis.__smartShadowManagedSidebar.read()` 返回的已验证 `documentEpoch` 和 `globalStateEntries` 数组。由宿主解码、释放原始资源并核实文档代次，插件不得自行补签。数组中 `local-projects` 是按编号索引的对象，`thread-project-assignments` 是对象，`projectless-thread-ids` 是数组，三个键必须各出现一次。受管页不回退到旧的原生桥方法。读取中途更换文档、读取器或方法时拒绝结果。刷新后须由宿主重新签发。缺失不可视为空，冲突不可按先后顺序选取。通过 `__codexPlusSkill.status().projectPersistence` 查看基线验证和映射状态。保留已有实例及在途工作，不从其他页面借用数据。
+侧栏数据只接受同文档宿主读取器 `await globalThis.__smartShadowManagedSidebar.read()` 返回的已验证 `documentEpoch` 和 `globalStateEntries` 数组。由宿主解码、释放原始资源并核实文档代次，插件不得自行补签。数组中 `local-projects` 是按编号索引的对象，`thread-project-assignments` 是对象，`projectless-thread-ids` 是数组，三个键必须各出现一次。受管页不回退到旧的原生桥方法。读取中途更换文档、读取器或方法时拒绝结果。刷新后须由宿主重新签发。缺失不可视为空，冲突不可按先后顺序选取。通过 `__codexPlusSkill.status().projectPersistence` 查看基线验证和映射状态。重新注入时旧快照失效，迟到的读取结果不覆盖新实例。
 
 远程关联和已找不到本地项目的历史关联单独保留，不归入无项目集合，不根据侧栏位置回填，不授予消息权限。有效本地项目可独立映射。无项目集合与已有归属冲突时拒绝整份基线。受管消息目标必须同时满足本地项目唯一映射和宿主现行授权，侧栏归属本身不能授予权限。
+
+受管页面采用 `local-read-only` 模式。等待同文档读取完成后，按线程归属和本地项目字典核对页面上的项目行。读取中为 `initializing`，读取失败为 `blocked`，可见归属冲突时为 `partial`。就绪只证明本地基线通过。服务端映射仍为 `serverMappingVerified=false`，本地编号不能代替服务端编号。此模式不轮询项目、不写回归属、不启动依赖旧接口的 Pin 轮询或 App Server 适配器。消息接口保持关闭。重新签发后由宿主重新注入。
 
 ## Codex Use 页面接口
 

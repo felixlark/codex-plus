@@ -410,6 +410,7 @@ const managedIdentityCurrent = managedCapture?.current;
   }
 
   function appServerRequest(method, params) {
+    if (globalThis.location?.protocol === "app:") return Promise.reject(new Error("managed page is read-only"));
     const bridge = globalThis.electronBridge;
     if (typeof bridge?.sendMessageFromView !== "function") {
       return Promise.reject(new Error("Codex 页面接口不可用"));
@@ -3421,6 +3422,7 @@ const managedIdentityCurrent = managedCapture?.current;
   }
 
   function appServerRequest(method, params) {
+    if (globalThis.location?.protocol === "app:") return Promise.reject(new Error("managed page is read-only"));
     const bridge = globalThis.electronBridge;
     if (typeof bridge?.sendMessageFromView !== "function") {
       return Promise.reject(new Error("Codex 页面接口不可用"));
@@ -6309,6 +6311,7 @@ const managedIdentityCurrent = managedCapture?.current;
   }
 
   function ensureThreadStatuses(ids) {
+    if (globalThis.location?.protocol === "app:") return;
     const signature = ids.join("|");
     if (!signature || signature === statusSignature) return;
     statusSignature = signature;
@@ -6320,6 +6323,7 @@ const managedIdentityCurrent = managedCapture?.current;
   }
 
   function appServerRequest(method, params) {
+    if (globalThis.location?.protocol === "app:") return Promise.reject(new Error("managed page is read-only"));
     const bridge = globalThis.electronBridge;
     if (typeof bridge?.sendMessageFromView !== "function") {
       return Promise.reject(new Error("Codex 页面接口不可用"));
@@ -6753,6 +6757,8 @@ const managedIdentityCurrent = managedCapture?.current;
 
   const old = globalThis.__codexPlusAppServerAdapter;
   old?.dispose?.();
+  // No background RPC or delivery on the host-managed read-only page.
+  if (globalThis.location?.protocol === "app:") return;
 
   let disposed = false;
   let clientPromise = null;
@@ -7157,6 +7163,7 @@ const managedIdentityCurrent = managedCapture?.current;
   }
 
   function appServerRequest(method, params) {
+    if (globalThis.location?.protocol === "app:") return Promise.reject(new Error("managed page is read-only"));
     if (disposed) {
       return Promise.reject(new Error("runtime_disposed"));
     }
@@ -8826,6 +8833,8 @@ const managedIdentityCurrent = managedCapture?.current;
 
   const old = globalThis.__codexPlusPinProjectBoard;
   old?.dispose?.();
+  // No background RPC or delivery on the host-managed read-only page.
+  if (globalThis.location?.protocol === "app:") return;
 
   let disposed = false;
   let queued = false;
@@ -11024,6 +11033,12 @@ const managedIdentityCurrent = managedCapture?.current;
     root.clearInterval(root.__codexPlusProjectPersistenceRetry);
     root.__codexPlusProjectPersistenceRetry=null;
   }
+  // A managed injection owns one document snapshot. Never reuse a failed
+  // legacy writer (or a late response from it) across bundle replacements.
+  if(root.location?.protocol==='app:'&&root.__codexPlusProjectPersistence){
+    root.__codexPlusProjectPersistence.dispose();
+    delete root.__codexPlusProjectPersistence;
+  }
   root.__codexPlusProjectPersistenceFactory=api;
   api.autoInstall(root);
 })(typeof globalThis==='object'?globalThis:this,function(root){
@@ -11605,6 +11620,7 @@ const managedIdentityCurrent = managedCapture?.current;
       });
     };
     return function request(method,params){
+      if(clientRoot.location?.protocol==='app:')return Promise.reject(new Error('managed page is read-only'));
       const bridge=clientRoot.electronBridge;
       if(typeof bridge?.sendMessageFromView!=='function'){
         return Promise.reject(new Error('Codex page bridge unavailable'));
@@ -11634,6 +11650,54 @@ const managedIdentityCurrent = managedCapture?.current;
   const exhausted=new WeakSet();
   const startFailed=new WeakSet();
 
+  // The host attests local IDs only. They are not server project IDs.
+  // Sample the visible rows on demand, without a polling or write loop.
+  function managedSnapshot(sidebarDocument,bootstrap,check){
+    let pending, parsed, lastError=null, disposed=false;
+    function initialize(){
+      if(disposed)return Promise.reject(new Error('disposed'));
+      return pending??=bootstrap().then(data=>{
+        check();
+        if(disposed)throw new Error('disposed');
+        const snapshot=baselineFromBootstrap(data);
+        if(snapshot.status!=='ready')throw new Error(snapshot.reason);
+        parsed=snapshot;
+      }).catch(error=>{
+        lastError='initialization-failed';
+        throw error;
+      });
+    }
+    function status(){
+      let current=!disposed;
+      try{check();}catch{current=false;}
+      const verified=current&&!!parsed;
+      let observed=0,unresolved=0;
+      if(verified){
+        for(const row of collectSidebarAssignments(sidebarDocument)){
+          if(parsed.excluded.has(row.threadId))continue;
+          if(row.reason||parsed.baseline.get(row.threadId)!==row.localProjectId)unresolved++;
+          else observed++;
+        }
+      }
+      return {
+        version:VERSION,mode:'local-read-only',started:!disposed,
+        ready:verified&&unresolved===0,baselineVerified:verified,
+        baselineCount:verified?parsed.baseline.size:0,excludedCount:verified?parsed.excluded.size:0,
+        observed,unresolved,written:0,lastError:current?lastError:'page-binding-changed',
+        serverMappingVerified:false,
+      };
+    }
+    function diagnostics(){
+      const {mode,baselineVerified,excludedCount,unresolved,lastError,serverMappingVerified}=status();
+      return {mode,baselineVerified,excludedCount,unresolved,serverMappingVerified,
+        phase:disposed?'disposed':lastError?'blocked':!baselineVerified?'initializing':unresolved?'partial':'ready',
+        reason:lastError|| (unresolved?'mapping-unresolved':null)};
+    }
+    return {initialize,start(){initialize().catch(()=>{});},status,diagnostics,
+      async tick(){await initialize();return status();},
+      canTarget:()=>false,dispose(){disposed=true;parsed=null;}};
+  }
+
   function pageBinding(clientRoot){
     if(clientRoot.location?.protocol!=='app:')return 'legacy';
     if(typeof managedPageIdentity!=='function')return null;
@@ -11645,8 +11709,8 @@ const managedIdentityCurrent = managedCapture?.current;
 
   function missingCapability(clientRoot){
     if(typeof clientRoot.document?.querySelectorAll!=='function')return 'document-unavailable';
-    if(typeof clientRoot.MutationObserver!=='function')return 'observer-unavailable';
-    if(typeof clientRoot.electronBridge?.sendMessageFromView!=='function')return 'page-bridge-unavailable';
+    if(clientRoot.location?.protocol!=='app:'&&typeof clientRoot.MutationObserver!=='function')return 'observer-unavailable';
+    if(clientRoot.location?.protocol!=='app:'&&typeof clientRoot.electronBridge?.sendMessageFromView!=='function')return 'page-bridge-unavailable';
     const read=clientRoot.location?.protocol==='app:'
       ?clientRoot.__smartShadowManagedSidebar?.read
       :clientRoot.electronBridge.getInitialSidebarBootstrap;
@@ -11694,7 +11758,7 @@ const managedIdentityCurrent = managedCapture?.current;
       const reader=binding==='legacy'?bridge:clientRoot.__smartShadowManagedSidebar;
       const method=binding==='legacy'?'getInitialSidebarBootstrap':'read';
       const initialSidebar=reader[method];
-      const request=createAppServerRequest(clientRoot);
+
       const check=()=>{
         if(clientRoot.document!==document||missingCapability(clientRoot)||pageBinding(clientRoot)!==binding||
             clientRoot.electronBridge!==bridge||reader[method]!==initialSidebar||
@@ -11702,21 +11766,27 @@ const managedIdentityCurrent = managedCapture?.current;
           throw new Error('page binding changed');
         }
       };
-      const guard=createProjectPersistenceGuard({
-        sidebarDocument:clientRoot.document,
-        request:async(method,params)=>{
-          check();
-          const result=await request(method,params);
-          check();
-          return result;
-        },
-        bootstrap:async()=>{
-          check();
-          const data=binding==='legacy'?await initialSidebar.call(bridge):await readManagedSidebar();
-          check();
-          return data;
-        },
-      });
+      const bootstrap=async()=>{
+        check();
+        const data=binding==='legacy'?await initialSidebar.call(bridge):await readManagedSidebar();
+        check();
+        return data;
+      };
+      let guard;
+      if(binding==='legacy'){
+        const request=createAppServerRequest(clientRoot);
+        guard=createProjectPersistenceGuard({
+          sidebarDocument:document,bootstrap,
+          request:async(method,params)=>{
+            check();
+            const result=await request(method,params);
+            check();
+            return result;
+          },
+        });
+      }else{
+        guard=managedSnapshot(document,bootstrap,check);
+      }
       const canTarget=guard.canTarget;
       guard.canTarget=(threadId,projectId)=>{
         try{check();return canTarget(threadId,projectId);}catch{return false;}
@@ -11726,8 +11796,8 @@ const managedIdentityCurrent = managedCapture?.current;
         try{check();}catch{return{phase:'blocked',reason:'page-binding-changed',baselineVerified:false};}
         return report();
       };
-      guard.start();
       clientRoot.__codexPlusProjectPersistence=guard;
+      guard.start();
       if(clientRoot.__codexPlusProjectPersistenceRetry){
         clientRoot.clearInterval(clientRoot.__codexPlusProjectPersistenceRetry);
         clientRoot.__codexPlusProjectPersistenceRetry=null;

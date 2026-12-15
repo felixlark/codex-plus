@@ -477,7 +477,7 @@ test('bootstrap from another document cannot be adopted after navigation or reat
 });
 
 test('same-document sidebar baseline with one mapping becomes ready without touching a thread',async()=>{
-  const {page,api,events}=managedPage();
+  const {page,api}=managedPage();
   const requests=[];
   page.__smartShadowManagedSidebar.read=async()=>({
     documentEpoch:'epoch-a',globalStateEntries:[
@@ -488,15 +488,14 @@ test('same-document sidebar baseline with one mapping becomes ready without touc
   });
   page.electronBridge.sendMessageFromView=({request})=>{
     requests.push(request.method);
-    events.message({data:{type:'mcp-response',message:{id:request.id,
-      result:{data:serverProjects,nextCursor:null}}}});
+    throw new Error('mcp-request is not implemented in Electron');
   };
   const guard=api.autoInstall(page);
   await guard.initialize();
   await guard.tick();
   assert.equal(guard.diagnostics().baselineVerified,true);
   assert.equal(guard.diagnostics().phase,'ready');
-  assert.deepEqual(requests,['project/list']);
+  assert.deepEqual(requests,[]);
   guard.dispose();
 });
 
@@ -518,9 +517,7 @@ test('refresh requires a freshly signed dictionary from the new document',async(
     });
     page.electronBridge.sendMessageFromView=({request})=>{
       requests.push(request.method);
-      events.message({data:{type:'mcp-response',message:{id:request.id,result:{
-        data:[{id:'sample-server',roots:['/demo']}],nextCursor:null,
-      }}}});
+      throw new Error('mcp-request is not implemented in Electron');
     };
     return {guard:api.autoInstall(page),events};
   }
@@ -536,7 +533,7 @@ test('refresh requires a freshly signed dictionary from the new document',async(
   await fresh.guard.initialize();
   assert.equal(fresh.guard.diagnostics().phase,'ready');
   assert.equal(fresh.guard.status().baselineCount,2);
-  assert.deepEqual(requests,['project/list','project/list']);
+  assert.deepEqual(requests,[]);
   for(const item of [first,stale,fresh])item.guard.dispose();
 });
 
@@ -560,16 +557,14 @@ test('mixed sidebar preserves remote and orphan assignments without granting mes
     generation:'1',documentEpoch:'epoch-a',projectId:'server',roleId:'supervisor-specialist',
     targetRole:'manager',messagesEnabled:true,grants:['codex-use/message.enqueue','codex-use/message.result'],
   };
-  const {page,api,events}=managedPage('epoch-a',{current:()=>policy});
+  const {page,api}=managedPage('epoch-a',{current:()=>policy});
   const containerRows=container('sample',[row(THREAD_A),row(THREAD_B),row(THREAD_C)]);
   page.document.querySelectorAll=sidebar([containerRows]).querySelectorAll;
   page.__smartShadowManagedSidebar.read=async()=>({documentEpoch:'epoch-a',globalStateEntries:entries});
   const requests=[];
   page.electronBridge.sendMessageFromView=({request})=>{
     requests.push(request.method);
-    events.message({data:{type:'mcp-response',message:{id:request.id,result:{
-      data:[{id:'server',roots:['/demo']}],nextCursor:null,
-    }}}});
+    throw new Error('mcp-request is not implemented in Electron');
   };
   const guard=api.autoInstall(page);
   await guard.initialize();
@@ -581,16 +576,14 @@ test('mixed sidebar preserves remote and orphan assignments without granting mes
     policy.managerThreadId=id;
     policy.threadIds=[id];
     const context=structuredClone(policy);
-    assert.equal(page.__codexUse.discover(context).length,id===THREAD_A?2:0);
-    if(id!==THREAD_A){
-      const result=await page.__codexUse.call(context,{
-        module:'codex-use',tool:'message.enqueue',arguments:{threadId:id,message:'sample'},requestId:'check',
-      });
-      assert.equal(result.state,'denied');
-    }
+    assert.equal(page.__codexUse.discover(context).length,0);
+    const result=await page.__codexUse.call(context,{
+      module:'codex-use',tool:'message.enqueue',arguments:{threadId:id,message:'sample'},requestId:'check',
+    });
+    assert.equal(result.state,'denied');
   }
   assert.equal(guard.canTarget(THREAD_A,'different'),false);
-  assert.deepEqual(requests,['project/list']);
+  assert.deepEqual(requests,[]);
   assert.deepEqual(entries,snapshot);
   const overlapping=structuredClone(entries);
   overlapping[2].value.push(THREAD_B);
@@ -624,5 +617,57 @@ test('an assignment that becomes remote during a thread read cannot be written',
   assert.equal(guard.diagnostics().excludedCount,1);
   assert.equal(guard.canTarget(THREAD_A,CABINET_SERVER),false);
   assert.deepEqual(writes,[]);
+  guard.dispose();
+});
+
+
+test('managed initialization shares one delayed read and never polls or infers a server ID',async()=>{
+  const {page,timers,api,install}=managedPage();
+  let resolveRead,reads=0;
+  delete page.electronBridge;
+  delete page.MutationObserver;
+  page.__smartShadowManagedSidebar.read=()=>new Promise(resolve=>{reads++;resolveRead=resolve;});
+  const data={documentEpoch:'epoch-a',globalStateEntries:[
+    {key:'local-projects',value:{sample:{rootPaths:['/demo']}}},
+    {key:'thread-project-assignments',value:{[THREAD_A]:{projectKind:'local',projectId:'sample'}}},
+    {key:'projectless-thread-ids',value:[]},
+  ]};
+  const first=api.autoInstall(page);
+  const pending=first.initialize();
+  assert.equal(first.diagnostics().phase,'initializing');
+  assert.equal(reads,1);
+  const releaseOld=resolveRead;
+  install();
+  const guard=page.__codexPlusProjectPersistence;
+  releaseOld(data);
+  await assert.rejects(pending,/disposed/);
+  assert.equal(guard.diagnostics().phase,'initializing');
+  resolveRead(data);
+  await Promise.all([guard.initialize(),guard.tick(),guard.tick()]);
+  assert.equal(guard.diagnostics().phase,'ready');
+  assert.equal(guard.diagnostics().serverMappingVerified,false);
+  assert.equal(guard.canTarget(THREAD_A,'sample'),false);
+  page.document.querySelectorAll=sidebar([container('other',[row(THREAD_A)])]).querySelectorAll;
+  assert.equal(guard.diagnostics().phase,'partial');
+  assert.equal(guard.diagnostics().unresolved,1);
+  page.document.querySelectorAll=sidebar([container('sample',[row(THREAD_A)])]).querySelectorAll;
+  assert.equal(guard.status().observed,1);
+  assert.equal(guard.diagnostics().phase,'ready');
+  assert.equal(guard.status().written,0);
+  assert.equal(reads,2);
+  assert.equal(timers.size,0);
+  guard.dispose();
+});
+
+test('rejected host snapshot stays blocked without resubmitting on inspection',async()=>{
+  const {page,timers,api}=managedPage();
+  let reads=0;
+  page.__smartShadowManagedSidebar.read=async()=>{reads++;throw new Error('unavailable');};
+  const guard=api.autoInstall(page);
+  await assert.rejects(guard.initialize(),/unavailable/);
+  await assert.rejects(guard.tick(),/unavailable/);
+  assert.equal(guard.diagnostics().phase,'blocked');
+  assert.equal(reads,1);
+  assert.equal(timers.size,0);
   guard.dispose();
 });
