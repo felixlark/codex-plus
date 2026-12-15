@@ -8054,6 +8054,11 @@ const managedIdentityCurrent = managedCapture?.current;
     });
   }
 
+  function sidebarAllowsTarget(id, projectId) {
+    if (globalThis.location?.protocol !== "app:") return true;
+    return globalThis.__codexPlusProjectPersistence?.canTarget?.(id, projectId) === true;
+  }
+
   async function deliverLocked(payload, digest, payloadHash) {
     let ledgerWritten = false;
     let messageDelivered = false;
@@ -8090,6 +8095,8 @@ const managedIdentityCurrent = managedCapture?.current;
       });
     }
 
+    const stillLocal = () => sidebarAllowsTarget(payload.targetThreadID, identity.project?.id);
+    if (!stillLocal()) return makeResult("blocked", payload, digest, {error: "sidebar_target_unverified"});
     const ui = await captureUIState();
     if (ui.error) {
       return makeResult("blocked", payload, digest, {error: ui.error});
@@ -8182,7 +8189,7 @@ const managedIdentityCurrent = managedCapture?.current;
       }
 
       const text = taskText(payload, marker);
-      if (!injectText(editor, text)) {
+      if (!stillLocal() || !injectText(editor, text, stillLocal)) {
         return makeResult("unknown", payload, digest, {
           error: "composer_injection_unconfirmed",
           receipt: {
@@ -8251,7 +8258,7 @@ const managedIdentityCurrent = managedCapture?.current;
         });
       }
       if (
-        !composerIsCurrent(payload.targetThreadID, root, editor) ||
+        !stillLocal() || !composerIsCurrent(payload.targetThreadID, root, editor) ||
         !sameEditorText(editorText(editor), text)
       ) {
         const replaced = !composerIsCurrent(
@@ -8512,7 +8519,8 @@ const managedIdentityCurrent = managedCapture?.current;
         policy.messagesEnabled !== true || policy.targetRole !== "manager" ||
         !validString(policy.managerThreadId, threadId) ||
         policy.threadIds.length !== 1 || policy.threadIds[0] !== policy.managerThreadId ||
-        context.threadIds.length !== 1 || context.threadIds[0] !== policy.managerThreadId
+        context.threadIds.length !== 1 || context.threadIds[0] !== policy.managerThreadId ||
+        !sidebarAllowsTarget(policy.managerThreadId, policy.projectId)
     )) return false;
     const role = globalThis.__smartShadowCodexWindowRole;
     return role?.schemaVersion === 1 && role.roleId === "supervisor-specialist" &&
@@ -11206,27 +11214,34 @@ const managedIdentityCurrent = managedCapture?.current;
     if(!Array.isArray(projectless)){
       return{status:'unknown',reason:'projectless-thread-ids-unavailable'};
     }
+    const projects=globalStateValue(bootstrap,'local-projects');
+    if(!projects||typeof projects!=='object'||Array.isArray(projects)){
+      return{status:'unknown',reason:'local-projects-unavailable'};
+    }
     const baseline=new Map();
+    // These assignments exist, but this local writer does not own them.
+    const excluded=new Set();
     for(const [rawThreadId,assignment] of Object.entries(assignments)){
       const threadId=normalizeThreadID(rawThreadId);
-      if(!threadId||baseline.has(threadId)){
+      if(!threadId||baseline.has(threadId)||excluded.has(threadId)){
         return{status:'unknown',reason:'assignment-identity-invalid'};
       }
-      const localProjectId=assignment?.projectKind==='local'&&
-        typeof assignment.projectId==='string'
-        ?assignment.projectId.trim()
-        :null;
-      if(!localProjectId)return{status:'unknown',reason:'assignment-project-unverified'};
+      const localProjectId=typeof assignment?.projectId==='string'?assignment.projectId.trim():'';
+      if(assignment?.projectKind!=='local'||!localProjectId||
+          !Object.hasOwn(projects,localProjectId)||!findLocalProject(projects,localProjectId)){
+        excluded.add(threadId);
+        continue;
+      }
       baseline.set(threadId,localProjectId);
     }
     for(const rawThreadId of projectless){
       const threadId=normalizeThreadID(rawThreadId);
-      if(!threadId||baseline.has(threadId)){
+      if(!threadId||baseline.has(threadId)||excluded.has(threadId)){
         return{status:'unknown',reason:'projectless-identity-conflict'};
       }
       baseline.set(threadId,null);
     }
-    return{status:'ready',baseline};
+    return{status:'ready',baseline,excluded};
   }
 
   async function listAllServerProjects(request){
@@ -11269,6 +11284,8 @@ const managedIdentityCurrent = managedCapture?.current;
     let observer=null;
     let debounce=null;
     let baseline=new Map();
+    let verifiedAssignments=new Map();
+    let excluded=new Set();
     let localProjects=null;
     let serverProjects=[];
     let serverProjectByLocalId={};
@@ -11311,46 +11328,44 @@ const managedIdentityCurrent = managedCapture?.current;
       if(!nextLocalProjects||typeof nextLocalProjects!=='object'||Array.isArray(nextLocalProjects)){
         throw new Error('local projects unavailable');
       }
-      baselineVerified=true;
-      serverProjects=await listAllServerProjects(request);
+      const nextServerProjects=await listAllServerProjects(request);
+      if(disposed)return;
       localProjects=nextLocalProjects;
+      serverProjects=nextServerProjects;
       projectMap=buildServerProjectMap(localProjects,serverProjects);
       serverProjectByLocalId=projectMap.resolved;
+      verifiedAssignments=parsed.baseline;
+      excluded=parsed.excluded;
+      if(!ready){
+        baseline=new Map(verifiedAssignments);
+        state.baselineCount=baseline.size;
+      }
       state.unknowns=projectMap.unknown.slice();
       projectsLoadedAt=now;
+      baselineVerified=true;
     }
 
     async function initialize(){
       if(ready)return;
       if(initializing)return initializing;
-      initializing=(async()=>{
-        const data=await bootstrap();
-        if(!data||typeof data!=='object'){
-          throw new Error('sidebar bootstrap unavailable');
+      initializing=loadProjects(true).then(()=>{
+        if(!disposed){
+          ready=true;
+          state.ready=true;
         }
-        const parsed=baselineFromBootstrap(data);
-        if(parsed.status!=='ready'){
-          throw new Error(parsed.reason);
-        }
-        baseline=parsed.baseline;
-        state.baselineCount=baseline.size;
-        const nextLocalProjects=globalStateValue(data,'local-projects');
-        if(!nextLocalProjects||typeof nextLocalProjects!=='object'||Array.isArray(nextLocalProjects)){
-          throw new Error('local projects unavailable');
-        }
-        baselineVerified=true;
-        localProjects=nextLocalProjects;
-        serverProjects=await listAllServerProjects(request);
-        projectMap=buildServerProjectMap(localProjects,serverProjects);
-        serverProjectByLocalId=projectMap.resolved;
-        state.unknowns=projectMap.unknown.slice();
-        projectsLoadedAt=Date.now();
-        ready=true;
-        state.ready=true;
-      })().finally(()=>{
-        initializing=null;
-      });
+      }).finally(()=>{initializing=null;});
       return initializing;
+    }
+
+    function canTarget(threadId,projectId){
+      if(!started||disposed||!ready||!baselineVerified||lastTickFailed||
+          Date.now()-projectsLoadedAt>=PROJECT_CACHE_MS)return false;
+      const localId=verifiedAssignments.get(threadId);
+      if(!localId||excluded.has(threadId)||!projectId||
+          !Object.hasOwn(serverProjectByLocalId,localId)||
+          serverProjectByLocalId[localId]!==projectId||baseline.get(threadId)!==localId)return false;
+      const row=collectSidebarAssignments(sidebarDocument).find(item=>item.threadId===threadId);
+      return !row||row.localProjectId===localId;
     }
 
     async function tick(){
@@ -11364,7 +11379,8 @@ const managedIdentityCurrent = managedCapture?.current;
           if(Date.now()-projectsLoadedAt>=PROJECT_CACHE_MS){
             await loadProjects();
           }
-          const current=collectSidebarAssignments(sidebarDocument);
+          const current=collectSidebarAssignments(sidebarDocument)
+            .filter(item=>!excluded.has(item.threadId));
           state.observed=current.length;
           const conflicts=current.filter(item=>item.reason);
           state.unknowns=state.unknowns.filter(item=>item.reason!=='sidebar-project-ambiguous');
@@ -11431,6 +11447,19 @@ const managedIdentityCurrent = managedCapture?.current;
               continue;
             }
             if(op.status==='write'){
+              // A sidebar move can race the asynchronous thread lookup.
+              const latest=await bootstrap();
+              const parsed=baselineFromBootstrap(latest);
+              if(parsed.status!=='ready')throw new Error(parsed.reason);
+              excluded=parsed.excluded;
+              verifiedAssignments=parsed.baseline;
+              if(disposed||excluded.has(op.threadId))continue;
+              const mapping=resolveServerProject({
+                localProjectId:op.localProjectId,
+                localProjects:globalStateValue(latest,'local-projects'),
+                serverProjects,
+              });
+              if(mapping.status!=='resolved'||mapping.serverProjectId!==op.serverProjectId)continue;
               const live=collectSidebarAssignments(sidebarDocument)
                 .find(item=>item.threadId===op.threadId);
               if(live?.localProjectId!==op.localProjectId)continue;
@@ -11540,11 +11569,12 @@ const managedIdentityCurrent = managedCapture?.current;
         reason:!ready&&state.failures?'initialization-failed':
           lastTickFailed?'synchronization-failed':state.unknowns.length?'mapping-unresolved':null,
         baselineVerified,
+        excludedCount:excluded.size,
         unresolved:state.unknowns.length,
       };
     }
 
-    return{start,dispose,tick,status,initialize,diagnostics};
+    return{start,dispose,tick,status,initialize,diagnostics,canTarget};
   }
 
   function createAppServerRequest(clientRoot){
@@ -11687,6 +11717,10 @@ const managedIdentityCurrent = managedCapture?.current;
           return data;
         },
       });
+      const canTarget=guard.canTarget;
+      guard.canTarget=(threadId,projectId)=>{
+        try{check();return canTarget(threadId,projectId);}catch{return false;}
+      };
       const report=guard.diagnostics;
       guard.diagnostics=()=>{
         try{check();}catch{return{phase:'blocked',reason:'page-binding-changed',baselineVerified:false};}

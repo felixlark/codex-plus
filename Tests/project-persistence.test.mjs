@@ -282,7 +282,7 @@ test('a failed thread read stays unknown and never writes by default', async () 
   guard.dispose();
 });
 
-function managedPage(epoch='epoch-a'){
+function managedPage(epoch='epoch-a',authority=null){
   const role='supervisor-specialist';
   const timers=new Set();
   const page={
@@ -304,7 +304,9 @@ function managedPage(epoch='epoch-a'){
   assert.match(preamble,/function managedPageIdentity/);
   const events={};
   Object.assign(page,{URL,setTimeout,clearTimeout,addEventListener:(name,fn)=>{events[name]=fn;}});
-  const install=()=>vm.runInNewContext(preamble+persistence+'\n})();',page);
+  const relay=authority?readFileSync(new URL('../skill/runtime/supervisor-relay.js',import.meta.url),'utf8'):'';
+  Object.assign(page,{structuredClone,__smartShadowCodexUseAuthority:authority});
+  const install=()=>vm.runInNewContext(preamble+relay+';\n'+persistence+'\n})();',page);
   install();
   return {page,timers,events,install,api:page.__codexPlusProjectPersistenceFactory};
 }
@@ -536,4 +538,91 @@ test('refresh requires a freshly signed dictionary from the new document',async(
   assert.equal(fresh.guard.status().baselineCount,2);
   assert.deepEqual(requests,['project/list','project/list']);
   for(const item of [first,stale,fresh])item.guard.dispose();
+});
+
+test('mixed sidebar preserves remote and orphan assignments without granting message access',async()=>{
+  const none='00000000-0000-0000-0000-000000000004';
+  const entries=[
+    {key:'local-projects',value:{sample:{rootPaths:['/demo']}}},
+    {key:'thread-project-assignments',value:{
+      [THREAD_A]:{projectKind:'local',projectId:'sample'},
+      [THREAD_B]:{projectKind:'remote',projectId:'sample'},
+      [THREAD_C]:{projectKind:'local',projectId:'missing'},
+    }},
+    {key:'projectless-thread-ids',value:[none]},
+  ];
+  const snapshot=structuredClone(entries);
+  const parsed=projectPersistence.baselineFromBootstrap({globalStateEntries:entries});
+  assert.deepEqual([...parsed.excluded],[THREAD_B,THREAD_C]);
+  assert.deepEqual([...parsed.baseline],[[THREAD_A,'sample'],[none,null]]);
+  const policy={
+    subject:'sample',windowBindingId:'fixture-supervisor-specialist',paused:false,
+    generation:'1',documentEpoch:'epoch-a',projectId:'server',roleId:'supervisor-specialist',
+    targetRole:'manager',messagesEnabled:true,grants:['codex-use/message.enqueue','codex-use/message.result'],
+  };
+  const {page,api,events}=managedPage('epoch-a',{current:()=>policy});
+  const containerRows=container('sample',[row(THREAD_A),row(THREAD_B),row(THREAD_C)]);
+  page.document.querySelectorAll=sidebar([containerRows]).querySelectorAll;
+  page.__smartShadowManagedSidebar.read=async()=>({documentEpoch:'epoch-a',globalStateEntries:entries});
+  const requests=[];
+  page.electronBridge.sendMessageFromView=({request})=>{
+    requests.push(request.method);
+    events.message({data:{type:'mcp-response',message:{id:request.id,result:{
+      data:[{id:'server',roots:['/demo']}],nextCursor:null,
+    }}}});
+  };
+  const guard=api.autoInstall(page);
+  await guard.initialize();
+  await guard.tick();
+  assert.equal(guard.diagnostics().phase,'ready');
+  assert.equal(guard.diagnostics().excludedCount,2);
+  assert.equal(guard.status().observed,1);
+  for(const id of [THREAD_A,THREAD_B,THREAD_C,none]){
+    policy.managerThreadId=id;
+    policy.threadIds=[id];
+    const context=structuredClone(policy);
+    assert.equal(page.__codexUse.discover(context).length,id===THREAD_A?2:0);
+    if(id!==THREAD_A){
+      const result=await page.__codexUse.call(context,{
+        module:'codex-use',tool:'message.enqueue',arguments:{threadId:id,message:'sample'},requestId:'check',
+      });
+      assert.equal(result.state,'denied');
+    }
+  }
+  assert.equal(guard.canTarget(THREAD_A,'different'),false);
+  assert.deepEqual(requests,['project/list']);
+  assert.deepEqual(entries,snapshot);
+  const overlapping=structuredClone(entries);
+  overlapping[2].value.push(THREAD_B);
+  assert.equal(projectPersistence.baselineFromBootstrap({globalStateEntries:overlapping}).status,'unknown');
+  guard.dispose();
+});
+
+test('an assignment that becomes remote during a thread read cannot be written',async()=>{
+  const assignments={};
+  const writes=[];
+  const guard=createProjectPersistenceGuard({
+    sidebarDocument:sidebar([container(CABINET_LOCAL,[row(THREAD_A)])]),
+    bootstrap:async()=>({globalStateEntries:[
+      {key:'local-projects',value:localProjects},
+      {key:'thread-project-assignments',value:assignments},
+      {key:'projectless-thread-ids',value:[]},
+    ]}),
+    request:async(method,params)=>{
+      if(method==='project/list')return {data:serverProjects,nextCursor:null};
+      if(method==='thread/read'){
+        assignments[THREAD_A]={projectKind:'remote',projectId:'remote-project'};
+        return {thread:{id:params.threadId,projectId:null}};
+      }
+      writes.push(method);
+    },
+    setIntervalFn:()=>null,MutationObserverClass:null,
+  });
+  guard.start();
+  await guard.initialize();
+  await guard.tick();
+  assert.equal(guard.diagnostics().excludedCount,1);
+  assert.equal(guard.canTarget(THREAD_A,CABINET_SERVER),false);
+  assert.deepEqual(writes,[]);
+  guard.dispose();
 });

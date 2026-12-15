@@ -1121,6 +1121,11 @@
     });
   }
 
+  function sidebarAllowsTarget(id, projectId) {
+    if (globalThis.location?.protocol !== "app:") return true;
+    return globalThis.__codexPlusProjectPersistence?.canTarget?.(id, projectId) === true;
+  }
+
   async function deliverLocked(payload, digest, payloadHash) {
     let ledgerWritten = false;
     let messageDelivered = false;
@@ -1157,6 +1162,8 @@
       });
     }
 
+    const stillLocal = () => sidebarAllowsTarget(payload.targetThreadID, identity.project?.id);
+    if (!stillLocal()) return makeResult("blocked", payload, digest, {error: "sidebar_target_unverified"});
     const ui = await captureUIState();
     if (ui.error) {
       return makeResult("blocked", payload, digest, {error: ui.error});
@@ -1249,7 +1256,7 @@
       }
 
       const text = taskText(payload, marker);
-      if (!injectText(editor, text)) {
+      if (!stillLocal() || !injectText(editor, text, stillLocal)) {
         return makeResult("unknown", payload, digest, {
           error: "composer_injection_unconfirmed",
           receipt: {
@@ -1318,7 +1325,7 @@
         });
       }
       if (
-        !composerIsCurrent(payload.targetThreadID, root, editor) ||
+        !stillLocal() || !composerIsCurrent(payload.targetThreadID, root, editor) ||
         !sameEditorText(editorText(editor), text)
       ) {
         const replaced = !composerIsCurrent(
@@ -1579,7 +1586,8 @@
         policy.messagesEnabled !== true || policy.targetRole !== "manager" ||
         !validString(policy.managerThreadId, threadId) ||
         policy.threadIds.length !== 1 || policy.threadIds[0] !== policy.managerThreadId ||
-        context.threadIds.length !== 1 || context.threadIds[0] !== policy.managerThreadId
+        context.threadIds.length !== 1 || context.threadIds[0] !== policy.managerThreadId ||
+        !sidebarAllowsTarget(policy.managerThreadId, policy.projectId)
     )) return false;
     const role = globalThis.__smartShadowCodexWindowRole;
     return role?.schemaVersion === 1 && role.roleId === "supervisor-specialist" &&

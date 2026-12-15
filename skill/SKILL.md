@@ -19,6 +19,8 @@ Smart Shadow 负责一个受管宿主、一个专员主页面和一个原生窗�
 
 侧栏数据只接受同文档宿主读取器 `await globalThis.__smartShadowManagedSidebar.read()` 返回的已验证 `documentEpoch` 和 `globalStateEntries` 数组。由宿主解码、释放原始资源并核实文档代次，插件不得自行补签。数组中 `local-projects` 是按编号索引的对象，`thread-project-assignments` 是对象，`projectless-thread-ids` 是数组，三个键必须各出现一次。受管页不回退到旧的原生桥方法。读取中途更换文档、读取器或方法时拒绝结果。刷新后须由宿主重新签发。缺失不可视为空，冲突不可按先后顺序选取。通过 `__codexPlusSkill.status().projectPersistence` 查看基线验证和映射状态。保留已有实例及在途工作，不从其他页面借用数据。
 
+远程关联和已找不到本地项目的历史关联单独保留，不归入无项目集合，不根据侧栏位置回填，不授予消息权限。有效本地项目可独立映射。无项目集合与已有归属冲突时拒绝整份基线。受管消息目标必须同时满足本地项目唯一映射和宿主现行授权，侧栏归属本身不能授予权限。
+
 ## Codex Use 页面接口
 
 模块名为 `codex-use`。旧 Skill 名、清单格式、安装目录、重载路径和 `__codexPlusSkill` 继续供原宿主使用。两组接口随同一 bundle 装载和卸载。
