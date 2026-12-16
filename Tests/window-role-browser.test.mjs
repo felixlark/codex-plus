@@ -187,42 +187,7 @@ test('browser bundle keeps hidden subsections stable while sampling read-only', 
 
 test('Codex Use queues only on the authorized page and reconciles without replay', async t => {
   const page = await launch(t, FIXTURE.replace('secretary-office', 'supervisor-specialist'));
-  const setup = await page.eval(`(() => {
-    const id = '00000000-0000-0000-0000-000000000001';
-    const tools = ['thread.list','thread.read','message.enqueue','message.result'];
-    const context = {
-      subject: 'test', paused: false, windowBindingId: 'browser-role',
-      projectId: policy.projectId, generation: policy.generation, documentEpoch: policy.documentEpoch,
-      threadIds: [id], grants: tools.map(name => 'codex-use/' + name),
-    };
-    const main = document.createElement('main');
-    main.dataset.appShellFocusArea = 'main';
-    main.innerHTML = '<div data-app-action-sidebar-thread-row data-app-action-sidebar-thread-id="' + id + '">test</div>' +
-      '<div data-codex-composer-root><div data-above-composer-conversation-id="' + id + '"></div>' +
-      '<div role="textbox" contenteditable="true" data-codex-composer></div>' +
-      '<button aria-label="Queue message">Queue</button></div>';
-    document.body.append(main);
-    const editor = main.querySelector('[role=textbox]');
-    const button = main.querySelector('button');
-    const bubble = document.createElement('div');
-    window.clicks = 0;
-    button.onclick = () => {
-      window.clicks++;
-      bubble.textContent = editor.innerText;
-      editor.textContent = '';
-      bubble.setAttribute('role','group');
-      bubble.setAttribute('aria-label','Preview queued message 1');
-      main.append(bubble);
-    };
-    const call = (tool, args, patch = {}, requestId = 'test-1') =>
-      window.__codexUse.call({...context, ...patch},
-        {module:'codex-use', tool, arguments:args, requestId});
-    Object.assign(window, {call, ctx:context, fixtureId:id, editor, button, bubble,
-      enqueue: (patch, message = 'synthetic', requestId) =>
-        call('message.enqueue',{threadId:id,message},patch,requestId),
-      receipt: () => call('message.result',{threadId:id,enqueueId:'test-1'})});
-    return window.__codexUse.discover(context).map(item => item.tool);
-  })()`);
+  const setup = await setupComposer(page);
   assert.deepEqual(setup, ['thread.list','thread.read','message.enqueue','message.result']);
   const state = async expr => (await page.eval(expr)).state;
   assert.deepEqual((await page.eval("call('thread.list',{})")).threadIds,
@@ -469,10 +434,19 @@ test('bundle reports missing sidebar bootstrap without exposing identity or star
   assert.deepEqual(await page.eval(probe),status);
 });
 
-test('managed bundle waits for local sidebar proof without Electron requests or server lookup',async t=>{
+function managedFixture(){
   // Use the shipped bundle unmodified with a synthetic app URL in isolated Chrome.
   const fixture=FIXTURE.replace('<script>'+BUNDLE+'</script>',()=>`<script>
     window.rpcCalls=0;
+    const claimed=new Set();
+    window.__smartShadowCodexUseAuthority=Object.freeze({current:()=>window.policy,
+      async claimEnqueue(entry){
+        if(claimed.has(entry.enqueueId))return {state:'duplicate'};
+        claimed.add(entry.enqueueId);
+        window.lastClaim=entry;
+        return {...entry,state:'claimed'};
+      }
+    });
     policy.messagesEnabled=false;
     policy.windowBindingId='test-supervisor-specialist';
     policy.documentEpoch='epoch-a';
@@ -495,6 +469,11 @@ test('managed bundle waits for local sidebar proof without Electron requests or 
     (function(globalThis){${BUNDLE}
     })(managed);
   </script>`);
+  return fixture;
+}
+
+test('managed bundle waits for local sidebar proof without Electron requests or server lookup',async t=>{
+  const fixture=managedFixture();
   const page=await launch(t,fixture);
   const probe='__codexPlusSkill.status().projectPersistence';
   assert.equal(await page.eval(probe+'.phase'),'initializing');
@@ -515,4 +494,106 @@ test('managed bundle waits for local sidebar proof without Electron requests or 
   })`),{state:'ok',threadIds:[]});
   assert.deepEqual(await page.eval('[rpcCalls,typeof __codexPlusAppServerAdapter,typeof __codexPlusPinProjectBoard]'),
     [0,'undefined','undefined']);
+});
+
+async function setupComposer(page){
+  return page.eval(`(() => {
+    const id = '00000000-0000-0000-0000-000000000001';
+    const tools = ['thread.list','thread.read','message.enqueue','message.result'];
+    const context = {
+      subject: 'test', paused: false, windowBindingId: policy.windowBindingId,
+      projectId: policy.projectId, generation: policy.generation, documentEpoch: policy.documentEpoch,
+      threadIds: [id], grants: tools.map(name => 'codex-use/' + name),
+    };
+    const main = document.createElement('main');
+    main.dataset.appShellFocusArea = 'main';
+    main.innerHTML = '<div data-app-action-sidebar-thread-row data-app-action-sidebar-thread-id="' + id + '">test</div>' +
+      '<div data-codex-composer-root><div data-above-composer-conversation-id="' + id + '"></div>' +
+      '<div role="textbox" contenteditable="true" data-codex-composer></div>' +
+      '<button aria-label="Queue message">Queue</button></div>';
+    document.body.append(main);
+    const editor = main.querySelector('[role=textbox]');
+    const button = main.querySelector('button');
+    const bubble = document.createElement('div');
+    window.clicks = 0;
+    button.onclick = () => {
+      window.clicks++;
+      bubble.textContent = editor.innerText;
+      editor.textContent = '';
+      bubble.setAttribute('role','group');
+      bubble.setAttribute('aria-label','Preview queued message 1');
+      main.append(bubble);
+    };
+    const call = (tool, args, patch = {}, requestId = 'test-1') =>
+      window.__codexUse.call({...context, ...patch},
+        {module:'codex-use', tool, arguments:args, requestId});
+    Object.assign(window, {call, ctx:context, fixtureId:id, editor, button, bubble,
+      enqueue: (patch, message = 'synthetic', requestId) =>
+        call('message.enqueue',{threadId:id,message},patch,requestId),
+      receipt: () => call('message.result',{threadId:id,enqueueId:'test-1'})});
+    return window.__codexUse.discover(context).map(item => item.tool);
+  })()`);
+}
+
+test('managed Queue requires two live attestations and correlates a single receipt',async t=>{
+  const page=await launch(t,managedFixture());
+  await page.eval(`finishRead({documentEpoch:'epoch-a',globalStateEntries:[
+    {key:'local-projects',value:{local:{rootPaths:['/demo']}}},
+    {key:'thread-project-assignments',value:{[policy.managerThreadId]:{projectKind:'local',projectId:'local'}}},
+    {key:'projectless-thread-ids',value:[]}
+  ]})`);
+  await waitFor(async()=>await page.eval('__codexPlusSkill.status().projectPersistence.phase')==='ready');
+  await setupComposer(page);
+  await page.eval(`window.button.setAttribute('aria-label','Queue');
+    policy.messagesEnabled=true;
+    window.evidence={senderRole:'secretary',senderThreadId:'00000000-0000-0000-0000-000000000002',
+      generation:policy.generation,documentEpoch:policy.documentEpoch,subject:policy.subject,
+      windowBindingId:policy.windowBindingId,expiresAtMs:Date.now()+60000,
+      registry:[{managerThreadId:fixtureId,projectId:'demo'}],
+      server:[{threadId:fixtureId,projectId:'demo',localProjectId:'local'}]};true`);
+  const state=expr=>page.eval('('+expr+').then(r=>r.state)');
+  assert.equal(await state('enqueue({targetProof:evidence})'),'denied');
+  await page.eval('window.oldGuard=__codexPlusProjectPersistence;window.__codexPlusProjectPersistence={canTarget:()=>true};true');
+  assert.equal(await state('enqueue()'),'denied');
+  await page.eval('window.__codexPlusProjectPersistence=oldGuard;true');
+  for(const change of ['p.registry=[]','p.registry.push(p.registry[0])','p.registry[0].managerThreadId=p.senderThreadId',
+    'p.server=[]','p.server.push(p.server[0])','p.server[0].localProjectId="demo"',
+    'p.server[0].projectId="wrong"','p.server[0].threadId=p.senderThreadId','p.senderRole="manager"',
+    'p.senderThreadId="local:"+fixtureId','p.documentEpoch="old"','p.expiresAtMs=1','p.generation="other"']){
+    await page.eval(`{const p=structuredClone(evidence);${change};policy.targetProof=p;}true`);
+    assert.equal(await page.eval('__codexUse.discover(ctx).length'),2,change);
+    assert.equal(await state('enqueue()'),'denied',change);
+  }
+  await page.eval(`policy.targetProof=structuredClone(evidence);window.button.setAttribute('aria-label','Steer')`);
+  assert.equal(await state('enqueue()'),'queue_unavailable');
+  await page.eval(`window.button.setAttribute('aria-label','Queue');
+    editor.addEventListener('input',()=>policy.targetProof.server=[],{once:true})`);
+  assert.equal(await state("enqueue({},'synthetic','withdrawn')"),'denied');
+  assert.deepEqual(await page.eval('[clicks,editor.textContent]'),[0,'']);
+  await page.eval('policy.targetProof=structuredClone(evidence);true');
+  assert.equal(await state('enqueue()'),'unknown');
+  await page.eval("policy.bindings=[{...lastClaim,queueId:'q',state:'queued'}];true");
+  assert.equal(await state('enqueue()'),'queued');
+  assert.equal(await state('enqueue()'),'queued');
+  await page.eval(`window.turn=document.createElement('div');turn.dataset.contentSearchTurnKey='t';
+    bubble.replaceWith(turn);bubble.removeAttribute('role');bubble.dataset.userMessageBubble='';turn.append(bubble);
+    const record=Object.keys(localStorage).filter(k=>k.startsWith('codex-use.receipt.'))
+      .map(k=>JSON.parse(localStorage[k])).find(r=>bubble.textContent.includes(r.markerId));
+    policy.bindings=[{...record,enqueueId:'test-1',turnId:'t',responseId:'a'}];true`);
+  assert.equal(await state('receipt()'),'unknown');
+  for(const phase of ['consumed','executing','completed']){
+    await page.eval(`policy.bindings[0].state='${phase}'`);
+    if(phase==='completed')await page.eval(`turn.insertAdjacentHTML('beforeend',
+      '<div data-response-update-item="a" data-conversation-role="assistant">done</div>')`);
+    assert.equal(await state('receipt()'),phase);
+  }
+  await page.eval("policy.bindings[0].responseId='wrong'");
+  assert.deepEqual(await page.eval('receipt()'),{state:'unknown'});
+  await page.eval('bubble.remove()');
+  assert.equal(await state('enqueue()'),'unknown');
+  await page.eval('localStorage.clear()');
+  assert.equal(await state('enqueue()'),'unknown');
+  await page.eval('policy.bindings=[];true');
+  assert.equal(await state('enqueue()'),'unknown');
+  assert.deepEqual(await page.eval('[clicks,rpcCalls]'),[1,0]);
 });

@@ -1122,9 +1122,9 @@
     });
   }
 
-  function sidebarAllowsTarget(id, projectId) {
+  function sidebarAllowsTarget(id, projectId, policy) {
     if (globalThis.location?.protocol !== "app:") return true;
-    return globalThis.__codexPlusProjectPersistence?.canTarget?.(id, projectId) === true;
+    return typeof managedTargetCheck === "function" && managedTargetCheck(id, projectId, policy) === true;
   }
 
   async function deliverLocked(payload, digest, payloadHash) {
@@ -1546,6 +1546,9 @@
   // The local host installs this fixed, synchronous reader before loading the bundle.
   // Never accept a policy reader or turn binding from the incoming request.
   const authority = globalThis.__smartShadowCodexUseAuthority;
+  const readAuthority = authority?.current;
+  const claimEnqueue = authority?.claimEnqueue;
+  const managedGateway = globalThis.location?.protocol === "app:";
   const attachedDocument = globalThis.document;
   let detached = false;
   function detachGateway() { detached = true; }
@@ -1556,7 +1559,7 @@
     if (typeof managedIdentity !== "undefined" && managedIdentity && !managedIdentityCurrent()) return null;
     try {
       if (authority && authority === globalThis.__smartShadowCodexUseAuthority) {
-        return authority.current();
+        return authority.current === readAuthority ? readAuthority.call(authority) : null;
       }
     } catch {
       // Missing or disconnected host.
@@ -1584,11 +1587,14 @@
     // The page role is shared by managers and specialists. Only the host can
     // attest to the current manager for this project. Never infer it from a row.
     if (tool.startsWith("message.") && (
+        (managedGateway && (!Array.isArray(policy.bindings) ||
+          (tool === "message.enqueue" && (typeof claimEnqueue !== "function" ||
+            authority.claimEnqueue !== claimEnqueue)))) ||
         policy.messagesEnabled !== true || policy.targetRole !== "manager" ||
         !validString(policy.managerThreadId, threadId) ||
         policy.threadIds.length !== 1 || policy.threadIds[0] !== policy.managerThreadId ||
         context.threadIds.length !== 1 || context.threadIds[0] !== policy.managerThreadId ||
-        !sidebarAllowsTarget(policy.managerThreadId, policy.projectId)
+        !sidebarAllowsTarget(policy.managerThreadId, policy.projectId, policy)
     )) return false;
     const role = globalThis.__smartShadowCodexWindowRole;
     return role?.schemaVersion === 1 && role.roleId === "supervisor-specialist" &&
@@ -1649,6 +1655,16 @@
         return unknown;
       }
       if (!node.matches("[data-user-message-bubble]")) {
+        if (managedGateway) {
+          const matches = policy.bindings.filter(item => item.enqueueId === enqueueId ||
+            item.markerId === record.markerId);
+          const queued = matches[0];
+          if (matches.length !== 1 || queued.state !== "queued" || queued.turnId ||
+              queued.enqueueId !== enqueueId || queued.markerId !== record.markerId ||
+              queued.threadId !== record.threadId || queued.digest !== digest ||
+              !validString(queued.queueId, token) ||
+              policy.bindings.some(item => item !== queued && item.queueId === queued.queueId)) return unknown;
+        }
         return record.turnId ? unknown : {state: "queued"};
       }
       const turn = node.closest("[data-content-search-turn-key]");
@@ -1669,10 +1685,13 @@
         record.turnId = turnId;
         localStorage.setItem(key, JSON.stringify(record));
       }
-      const status = turn.getAttribute("data-turn-status");
+      const status = managedGateway ? binding.state : turn.getAttribute("data-turn-status");
+      if (managedGateway && !["consumed","executing","completed","failed","interrupted"].includes(status)) {
+        return unknown;
+      }
       if (status === "failed" || status === "interrupted") return {state: status};
       const output = turn.querySelectorAll("[data-response-update-item]");
-      if (status !== "completed") return {state: output.length ? "executing" : "consumed"};
+      if (status !== "completed") return {state: managedGateway ? status : (output.length ? "executing" : "consumed")};
       if (!includeResult) return {state: "completed"};
       const answers = [...output].filter(item => item.matches('[data-conversation-role="assistant"]'));
       const answer = answers[0];
@@ -1696,8 +1715,9 @@
 
   function queueButton(root, requireEnabled = true) {
     const buttons = [...root.querySelectorAll(
-      'button[aria-label="Queue message"],button[aria-label="加入队列"]'
+      'button[aria-label="Queue"],button[aria-label="Queue message"],button[aria-label="加入队列"]'
     )].filter(button => visible(button) && (!requireEnabled || (!button.disabled &&
+      button.getAttribute("aria-busy") !== "true" &&
       button.getAttribute("aria-disabled") !== "true")));
     return buttons.length === 1 ? buttons[0] : null;
   }
@@ -1714,6 +1734,7 @@
     const key = "codex-use.receipt.v1." + operation;
     const scopeDigest = await sha256(JSON.stringify([
       policy.projectId, policy.windowBindingId, policy.generation, policy.documentEpoch,
+      ...(managedGateway ? [policy.targetProof.senderThreadId] : []),
     ]));
 
     const digest = writing ? await sha256(JSON.stringify([id, args.message])) : null;
@@ -1741,6 +1762,22 @@
     const marker = "[[cu:" + markerId + "]]";
     const text = marker + "\n" + args.message;
     const entry = {threadId: id, digest, markerId, scopeDigest, projectId: policy.projectId};
+    if (managedGateway) {
+      // The host atomically consumes a single-use permit, even if page storage
+      // was cleared. Ambiguous claims must never open a second submission.
+      const live = current();
+      if (!live || live.bindings.some(item => item.enqueueId === requestId)) return {state: "unknown"};
+      const claim = await claimEnqueue.call(authority, Object.freeze({
+        ...entry, enqueueId: requestId, senderThreadId: live.targetProof.senderThreadId,
+        subject: live.subject, generation: live.generation, documentEpoch: live.documentEpoch,
+        windowBindingId: live.windowBindingId,
+      }));
+      const refreshed = current();
+      if (!refreshed || claim?.state !== "claimed" || claim.markerId !== markerId ||
+          claim.enqueueId !== requestId || claim.digest !== digest ||
+          refreshed.bindings.some(item => item.enqueueId === requestId) ||
+          localStorage.getItem(key) !== null) return {state: "unknown"};
+    }
     const record = JSON.stringify(entry);
     // Persist before touching the composer. An interrupted attempt is reconciled only.
     localStorage.setItem(key, record);
@@ -1758,6 +1795,8 @@
           !composerIsCurrent(id, root, editor) || root.querySelector(ATTACHMENT_SELECTOR) ||
           editorText(editor) !== text) return {state: "unknown"};
       if (!current()) return {state: "denied"};
+      if (queueButton(root) !== button || !composerIsCurrent(id, root, editor) ||
+          editorText(editor) !== text) return {state: "unknown"};
       submitted = true;
       button.click();
       const receipt = await waitFor(() => {
@@ -1787,10 +1826,11 @@
     if (!allowed(context, tool, policy)) return {state: "denied"};
     const {generation, documentEpoch, projectId, subject, windowBindingId} = policy;
     const target = args.threadId;
+    const sender = policy.targetProof?.senderThreadId;
     const current = () => {
       const live = currentPolicy();
       return allowed(context, tool, live) && (!target || context.threadIds.includes(target)) &&
-        live.generation === generation && live.documentEpoch === documentEpoch &&
+        live.targetProof?.senderThreadId === sender && live.generation === generation && live.documentEpoch === documentEpoch &&
         live.projectId === projectId && live.subject === subject &&
         live.windowBindingId === windowBindingId ? live : null;
     };

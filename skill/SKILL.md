@@ -35,7 +35,16 @@ Smart Shadow 负责一个受管宿主、一个专员主页面和一个原生窗�
 
 定向消息仅接受宿主核实的当前项目唯一主管。宿主须先核对原案、授权和现任归属，再在可信读取器中提供 `targetRole: "manager"` 与唯一 `managerThreadId`。宿主和调用上下文的 `threadIds` 均须只含该线程。没有唯一绑定时不提供消息工具，不因共享窗口角色或线程可读而允许消息操作。主管变更即撤销原授权并更换代次。远端不能指定绑定依据。此项不授予任何消息权限。
 
-每条可信绑定包含 `enqueueId`、`threadId`、`markerId`、`digest`、`turnId`，返回完成内容还需 `responseId`。宿主须从独立的队列和回合记录建立唯一对应，不得从页面标记猜测。摘要为 UTF-8 编码的 `JSON.stringify([threadId, message])` 的 SHA-256 小写十六进制值，保留全部空白。预览须逐字匹配标记、换行和原文。首次确认后固定回合。绑定缺失、冲突或正文变化时仅返回未知，未关联的旧回执不重发。
+受管页面还要求上述可信读取器同步返回 `targetProof`。宿主须独立核实秘书来源和两组记录，禁止采用调用方提交的证明。字段如下。
+
+- `subject`、`generation`、`windowBindingId`、`documentEpoch` 与当前授权逐一相符。`expiresAtMs` 是有效期截止的 Unix 毫秒数。撤权或失联立即撤销证明。
+- `senderRole` 为 `secretary`，`senderThreadId` 为经过认证且与目标不同的线程 UUID。
+- `registry` 是唯一主管登记数组，仅一条 `{managerThreadId, projectId}`。`server` 是独立服务端归属核验数组，仅一条 `{threadId, projectId, localProjectId}`。前两项与登记相符，最后一项必须与当前文档的本地项目及线程归属相符。不能从本地项目名或路径推算服务端编号。全局只读快照不据此升级为服务端写入权限。
+- 仅使用目标已打开的主输入区内唯一明确入队按钮。出现 Steer、普通发送、控件不唯一或没有控件时不得降级直发。受管回合的 `bindings[].state` 由宿主独立核实，限 `consumed`、`executing`、`completed`、`failed`、`interrupted`。队列预览须与宿主独立队列记录一致才能证明 `queued`。宿主不能确认状态时返回未知，不以 DOM 猜测完成。
+
+受管入队还要求同一宿主对象提供固定的 `claimEnqueue(entry)`。这是宿主防重登记，不发送消息。宿主须在现行授权下按主体和 enqueueId 跨页面、跨进程原子占用一次，拒绝已占用、失联和不确定请求，不允许超时后自动释放重发。entry 含 subject、senderThreadId、threadId、projectId、generation、documentEpoch、windowBindingId、enqueueId、markerId、digest 和 scopeDigest，不含消息正文。首次成功返回 `{state:"claimed",enqueueId,markerId,digest}`，重复或未知不签发。占用不计作入队，不写入已投递的 bindings。实际入队后才由宿主在 bindings 提供唯一的 `{state:"queued",queueId,enqueueId,threadId,markerId,digest}`。缺少独立证据只可查账，不可重放。
+
+每条可信回合绑定包含 `enqueueId`、`threadId`、`markerId`、`digest`、`turnId`，返回完成内容还需 `responseId`。宿主须从独立的队列和回合记录建立唯一对应，不得从页面标记猜测。摘要为 UTF-8 编码的 `JSON.stringify([threadId, message])` 的 SHA-256 小写十六进制值，保留全部空白。预览须逐字匹配标记、换行和原文。首次确认后固定回合。绑定缺失、冲突或正文变化时仅返回未知，未关联的旧回执不重发。
 
 - `thread.list` 返回授权范围内侧栏可见且唯一的本地线程 ID。
 - `thread.read` 按 `threadId` 读取当前主编辑区的线程 ID 和已挂载回合数。其他线程须由宿主先定位到唯一正确的页面。

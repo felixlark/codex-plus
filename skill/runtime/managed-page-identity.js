@@ -1,3 +1,6 @@
+// The relay and guard share this closure. A replaced page global is not a proof.
+let managedTargetCheck = null;
+
 // The host verifies the native window and unique CDP target before injection.
 // The existing role name identifies the specialist page, never a second page.
 function managedPageIdentity(page) {
