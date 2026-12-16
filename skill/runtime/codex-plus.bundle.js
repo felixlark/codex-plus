@@ -1844,7 +1844,7 @@ const managedIdentityCurrent = managedCapture?.current;
 })()
 ;
 (() => {
-  const VERSION = "1.9.1";
+  const VERSION = "1.9.2";
   const WINDOW_ROLE_SCHEMA = 1;
   const WINDOW_ROLE_IDS = Object.freeze({
     "secretary-office": {label: "秘书办公室", glyph: "秘"},
@@ -2332,6 +2332,14 @@ const managedIdentityCurrent = managedCapture?.current;
     }
     if (merged) saveRoleSections(windowRole.roleId, saved);
     sectionRestoreDepth += 1;
+    try {
+      restoreMountedSections(saved);
+    } finally {
+      sectionRestoreDepth -= 1;
+    }
+  }
+
+  function restoreMountedSections(saved) {
     const headingToKey = {
       Pinned: "pinned",
       Departments: "departments",
@@ -2354,6 +2362,15 @@ const managedIdentityCurrent = managedCapture?.current;
       if (mountedLists.length === 0) continue;
       applySectionState(listed.section, key, collapsed);
     }
+    for (const {row,id,expanded} of mountedProjectRows(saved)) {
+      const list = document.querySelector?.(
+        `[data-app-action-sidebar-project-list-id="${id}"]`
+      );
+      applyProjectState(row, list, expanded);
+    }
+  }
+
+  function* mountedProjectRows(saved) {
     for (const container of document.querySelectorAll?.(
       "[data-sidebar-project-container-id]"
     ) ?? []) {
@@ -2364,28 +2381,19 @@ const managedIdentityCurrent = managedCapture?.current;
       const row = container.querySelector?.(
         "[data-app-action-sidebar-project-row][data-app-action-sidebar-project-id]"
       );
-      if (row?.getAttribute?.("aria-expanded") !== String(expanded)) {
-        row?.setAttribute("aria-expanded", String(expanded));
-      }
-      const desiredCollapsed = String(!expanded);
-      if (row?.getAttribute?.(
-        "data-app-action-sidebar-project-collapsed"
-      ) !== desiredCollapsed) {
-        row?.setAttribute(
-          "data-app-action-sidebar-project-collapsed",
-          desiredCollapsed
-        );
-      }
-      const list = document.querySelector?.(
-        `[data-app-action-sidebar-project-list-id="${id}"]`
-      );
-      if (!list) continue;
-      applyProjectState(row, list, expanded);
+      // Virtualized lists can precede their header. Keep the saved intent
+      // until the matching row appears and the observer can apply it.
+      if (!row || row.getAttribute("data-app-action-sidebar-project-id") !== id) continue;
+      yield {row,id,expanded};
     }
-    sectionRestoreDepth -= 1;
   }
 
   function savedSectionsMatchActual(saved, actual) {
+    // A virtualized header can be replaced while its list stays hidden.
+    for (const {row,expanded} of mountedProjectRows(saved)) {
+      if (row.getAttribute("aria-expanded") !== String(expanded) ||
+          row.getAttribute("data-app-action-sidebar-project-collapsed") !== String(!expanded)) return false;
+    }
     for (const [key, value] of Object.entries(actual.builtin ?? {})) {
       if (typeof value === "boolean" && saved.builtin?.[key] !== value) {
         return false;
@@ -2450,6 +2458,7 @@ const managedIdentityCurrent = managedCapture?.current;
         desiredCollapsed
       );
     }
+    if (!list) return;
     const desiredHidden = String(!expanded);
     if (list.getAttribute("aria-hidden") !== desiredHidden) {
       list.setAttribute("aria-hidden", desiredHidden);
