@@ -284,3 +284,29 @@ test('diagnostic checks managed reader availability without invoking it or accep
   assert.equal(flags.baseline,false);
   assert.equal(flags.ready,false);
 });
+
+test('reload accepts only verified local partial mappings and reports degraded coverage', t=>{
+  const helper=readFileSync(path.join(root,'scripts/codex-plus-reload-status.py'),'utf8');
+  const probe=helper.match(/PROBE = """([\s\S]*?)"""/u)[1];
+  const sample=patch=>{
+    const projectPersistence={phase:'partial',mode:'local-read-only',baselineVerified:true,
+      reason:'mapping-unresolved',unresolved:5,...patch};
+    return vm.runInNewContext(probe,{
+      document:{readyState:'complete',documentElement:{dataset:{}}},
+      __codexPlusSkill:{status:()=>({projectPersistence})},
+    });
+  };
+  assert.equal(sample({}).ready,true);
+  assert.equal(sample({unresolved:1}).partial,true);
+  for(const invalid of [{phase:'blocked'},{phase:'initializing'},{baselineVerified:false},
+    {mode:'legacy'},{reason:'page-binding-changed'},{unresolved:0},{unresolved:-1},
+    {unresolved:'1'},{unresolved:1.5},{unresolved:NaN},{phase:'ready'}]){
+    assert.equal(sample(invalid).ready,false,JSON.stringify(invalid));
+  }
+  const diagnostic=runStatusFixture(t,'partial','--diagnose');
+  assert.equal(diagnostic.status,0,diagnostic.stderr);
+  assert.equal(JSON.parse(diagnostic.stdout).partial,true);
+  const receipt=runStatusFixture(t,'partial');
+  assert.equal(receipt.status,0,receipt.stderr);
+  assert.equal(receipt.stdout.trim(),'Codex Plus 9.8.7 已重载');
+});
