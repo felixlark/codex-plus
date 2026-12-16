@@ -662,3 +662,50 @@ test('Stop never submits, failed staging cleans only owned text and cannot repla
     await page.eval('policy.paused=false');
   }
 });
+
+test('list-only project containers survive startup, reinjection and delayed row mount',async t=>{
+  const fixture=managedFixture().replace('window.rpcCalls=0;',`
+    window.rpcCalls=0;
+    const saved={};
+    for(let i=0;i<9;i++){
+      saved['late'+i]=false;
+      document.body.insertAdjacentHTML('beforeend','<div data-sidebar-project-container-id="project:late'+i+'"><div role="list" data-app-action-sidebar-project-list-id="late'+i+'">child</div></div>');
+    }
+    localStorage.setItem('codex-plus.window-role-sections.v1',JSON.stringify({'supervisor-specialist':{project:saved}}));
+    window.errors=[];window.addEventListener('error',event=>errors.push(event.message));`);
+  const page=await launch(t,fixture);
+  await page.eval(`finishRead({documentEpoch:'epoch-a',globalStateEntries:[
+    {key:'local-projects',value:{}},{key:'thread-project-assignments',value:{}},
+    {key:'projectless-thread-ids',value:[]}]})`);
+  const ready='__codexPlusSkill.status().projectPersistence?.phase==="ready"';
+  await waitFor(()=>page.eval(ready));
+  await page.eval('(function(globalThis){'+BUNDLE+'})(managed);true');
+  await waitFor(()=>page.eval(ready));
+  assert.deepEqual(await page.eval('[errors, rpcCalls,__codexPlusRoleSectionStatus().restoreDepth]'),[[],0,0]);
+  await page.eval(`window.late=document.querySelector('[data-app-action-sidebar-project-list-id="late0"]');
+    window.remount=()=>late.insertAdjacentHTML('beforebegin','<div data-app-action-sidebar-project-row data-app-action-sidebar-project-id="late0" aria-expanded="true">late</div>');
+    remount()`);
+  await waitFor(()=>page.eval('late.offsetHeight===0 && late.previousElementSibling.getAttribute("aria-expanded")==="false"'));
+  await page.eval(`late.previousElementSibling.remove();late.style.display='';late.removeAttribute('aria-hidden');remount()`);
+  await waitFor(()=>page.eval('late.offsetHeight===0 && late.previousElementSibling.getAttribute("aria-expanded")==="false"'));
+  await page.eval('late.previousElementSibling.remove();remount()');
+  await waitFor(()=>page.eval('late.offsetHeight===0 && late.previousElementSibling.getAttribute("aria-expanded")==="false"'));
+  assert.deepEqual(await page.eval('[errors, rpcCalls,__codexPlusRoleSectionStatus().restoreDepth]'),[[],0,0]);
+});
+
+test('a failed DOM update releases the restoration guard for the next mutation',async t=>{
+  const page=await launch(t);
+  await page.eval(`window.faults=0;
+    window.addEventListener('error',e=>{if(e.message.includes('synthetic failure')){faults++;e.preventDefault();}});
+    const header=document.querySelector('[data-app-action-sidebar-project-row]');
+    header.setAttribute('aria-expanded','false');
+    const original=header.setAttribute;
+    header.setAttribute=function(...args){
+      this.setAttribute=original;throw Error('synthetic failure');
+    };
+    child.style.display='none';child.setAttribute('aria-hidden','true');true`);
+  await waitFor(()=>page.eval('faults===1'));
+  assert.equal(await page.eval('__codexPlusRoleSectionStatus().restoreDepth'),0);
+  await page.eval('child.append(document.createTextNode("changed"))');
+  await waitFor(()=>page.eval('child.offsetHeight>0'));
+});
