@@ -1713,13 +1713,31 @@
     };
   }
 
-  function queueButton(root, requireEnabled = true) {
-    const buttons = [...root.querySelectorAll(
+  function queueControls(root) {
+    return [...root.querySelectorAll(
       'button[aria-label="Queue"],button[aria-label="Queue message"],button[aria-label="加入队列"]'
-    )].filter(button => visible(button) && (!requireEnabled || (!button.disabled &&
+    )].filter(visible);
+  }
+
+  function canStageQueue(root) {
+    const queues = queueControls(root);
+    if (queues.length) return queues.length === 1;
+    // A running turn may only render its Queue action once text exists.
+    // Stop is solely a pre-input signal. Never retain or invoke it.
+    if (!managedGateway) return false;
+    const actions = [...root.querySelectorAll(
+      'button[aria-label="Stop"],button[aria-label="停止"],button[aria-label="Send message"],' +
+      'button[aria-label="Send"],button[aria-label="Steer"],button[aria-label="发送"],button[aria-label="引导"]'
+    )].filter(visible);
+    return actions.length === 1 && ["Stop", "停止"].includes(actions[0].getAttribute("aria-label"));
+  }
+
+  function queueButton(root) {
+    const buttons = queueControls(root);
+    const button = buttons[0];
+    return buttons.length === 1 && !button.matches(":disabled") &&
       button.getAttribute("aria-busy") !== "true" &&
-      button.getAttribute("aria-disabled") !== "true")));
-    return buttons.length === 1 ? buttons[0] : null;
+      button.getAttribute("aria-disabled") !== "true" ? button : null;
   }
 
   async function gatewayMessage(context, tool, args, requestId, current) {
@@ -1753,7 +1771,7 @@
     }
     if (!writing) return {state: "unknown"};
     const {editor, root} = editorFor(id);
-    if (!editor?.isContentEditable || !queueButton(root, false)) return {state: "queue_unavailable"};
+    if (!editor?.isContentEditable || !canStageQueue(root)) return {state: "queue_unavailable"};
     if (hasDraft(editor, root).draft || normalizedEditorText(editorText(editor))) {
       return {state: "draft"};
     }
@@ -1787,15 +1805,21 @@
       if (!current() || targetArea(id) !== area || !composerIsCurrent(id, root, editor) ||
           hasDraft(editor, root).draft) return {state: "denied"};
       const canWrite = () => current() && targetArea(id) === area &&
-        composerIsCurrent(id, root, editor) && !hasDraft(editor, root).draft;
+        composerIsCurrent(id, root, editor) && canStageQueue(root) &&
+        !hasDraft(editor, root).draft && !normalizedEditorText(editorText(editor));
       if (!injectText(editor, text, canWrite)) return {state: "unknown"};
-      const button = await waitFor(() => queueButton(root), 1000);
+      const button = await waitFor(() => {
+        if (!current() || targetArea(id) !== area || !composerIsCurrent(id, root, editor) ||
+            root.querySelector(ATTACHMENT_SELECTOR) || queueControls(root).length > 1) return "abort";
+        return queueButton(root);
+      }, 1000);
+      if (!current()) return {state: "denied"};
       if (!button || localStorage.getItem(key) !== record ||
           targetArea(id) !== area || queueButton(root) !== button ||
           !composerIsCurrent(id, root, editor) || root.querySelector(ATTACHMENT_SELECTOR) ||
           editorText(editor) !== text) return {state: "unknown"};
       if (!current()) return {state: "denied"};
-      if (queueButton(root) !== button || !composerIsCurrent(id, root, editor) ||
+      if (queueButton(root) !== button || !composerIsCurrent(id, root, editor) || root.querySelector(ATTACHMENT_SELECTOR) ||
           editorText(editor) !== text) return {state: "unknown"};
       submitted = true;
       button.click();
