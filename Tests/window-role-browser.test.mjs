@@ -535,7 +535,7 @@ async function setupComposer(page){
   })()`);
 }
 
-test('managed Queue requires two live attestations and correlates a single receipt',async t=>{
+async function authorizedPage(t){
   const page=await launch(t,managedFixture());
   await page.eval(`finishRead({documentEpoch:'epoch-a',globalStateEntries:[
     {key:'local-projects',value:{local:{rootPaths:['/demo']}}},
@@ -551,6 +551,11 @@ test('managed Queue requires two live attestations and correlates a single recei
       windowBindingId:policy.windowBindingId,expiresAtMs:Date.now()+60000,
       registry:[{managerThreadId:fixtureId,projectId:'demo'}],
       server:[{threadId:fixtureId,projectId:'demo',localProjectId:'local'}]};true`);
+  return page;
+}
+
+test('managed Queue requires two live attestations and correlates a single receipt',async t=>{
+  const page=await authorizedPage(t);
   const state=expr=>page.eval('('+expr+').then(r=>r.state)');
   assert.equal(await state('enqueue({targetProof:evidence})'),'denied');
   await page.eval('window.oldGuard=__codexPlusProjectPersistence;window.__codexPlusProjectPersistence={canTarget:()=>true};true');
@@ -596,4 +601,64 @@ test('managed Queue requires two live attestations and correlates a single recei
   await page.eval('policy.bindings=[];true');
   assert.equal(await state('enqueue()'),'unknown');
   assert.deepEqual(await page.eval('[clicks,rpcCalls]'),[1,0]);
+});
+
+test('running composer reveals Queue only after input and ignores unrelated unmapped rows',async t=>{
+  const page=await authorizedPage(t);
+  await page.eval(`policy.targetProof=evidence;
+    window.inputs=0;window.stopClicks=0;
+    window.button.setAttribute('aria-label','Stop');
+    window.button.onclick=()=>stopClicks++;
+    const rows=document.querySelector('[data-sidebar-project-container-id]');
+    for(let i=2;i<=6;i++)rows.insertAdjacentHTML('beforeend',
+      '<div data-app-action-sidebar-thread-row data-app-action-sidebar-thread-id="00000000-0000-0000-0000-00000000000'+i+'">test</div>');
+    editor.addEventListener('input',()=>{
+      if(!editor.innerText.endsWith('synthetic'))return;
+      if(++inputs>1)return;
+      setTimeout(()=>{
+        const q=document.createElement('button');q.setAttribute('aria-label','Queue');
+        q.onclick=()=>{clicks++;bubble.textContent=editor.innerText;editor.textContent='';
+          bubble.setAttribute('role','group');bubble.setAttribute('aria-label','Preview queued message 1');
+          editor.parentElement.append(bubble);policy.bindings=[{...lastClaim,state:'queued',queueId:'queue1'}];};
+        window.button.replaceWith(q);
+      },80);
+    });true`);
+  assert.equal(await page.eval('__codexPlusSkill.status().projectPersistence.unresolved'),5);
+  assert.equal(await page.eval('enqueue().then(x=>x.state)'),'queued');
+  assert.equal(await page.eval('enqueue().then(x=>x.state)'),'queued');
+  assert.deepEqual(await page.eval('[inputs>0,clicks,stopClicks,rpcCalls]'),[true,1,0,0]);
+  await page.eval(`rows.insertAdjacentHTML('beforeend','<div data-app-action-sidebar-thread-row data-app-action-sidebar-thread-id="'+fixtureId+'">conflict</div>')`);
+  assert.equal(await page.eval('receipt().then(x=>x.state)'),'denied');
+});
+
+test('Stop never submits, failed staging cleans only owned text and cannot replay',async t=>{
+  const page=await authorizedPage(t);
+  const attempt=id=>page.eval("enqueue({},'sample','"+id+"').then(x=>x.state)");
+  await page.eval(`policy.targetProof=evidence;
+    window.inputs=0;window.button.setAttribute('aria-label','Stop');
+    editor.textContent='draft';
+    editor.addEventListener('input',()=>{if(editor.innerText.endsWith('sample'))inputs++});true`);
+  assert.equal(await attempt('draft'),'draft');
+  assert.deepEqual(await page.eval('[editor.textContent,typeof lastClaim]'),['draft','undefined']);
+  await page.eval("editor.textContent='';window.button.remove()");
+  assert.equal(await attempt('absent'),'queue_unavailable');
+  await page.eval('editor.after(window.button)');
+  assert.equal(await attempt('timeout'),'unknown');
+  const staged=await page.eval('inputs');
+  assert.ok(staged>0);
+  assert.equal(await attempt('timeout'),'unknown');
+  assert.deepEqual(await page.eval('[inputs,clicks,editor.textContent]'),[staged,0,'']);
+  for(const [id,action] of [
+    ['duplicate', "window.button.setAttribute('aria-label','Queue');window.button.after(window.button.cloneNode(true))"],
+    ['send', "window.button.setAttribute('aria-label','Send message')"],
+    ['steer', "window.button.setAttribute('aria-label','Steer')"],
+    ['revoked', "window.button.setAttribute('aria-label','Queue');policy.paused=true"],
+    ['edited', "editor.textContent='new user draft'"]
+  ]){
+    await page.eval(`window.button.setAttribute('aria-label','Stop');
+      window.button.nextElementSibling?.remove();editor.addEventListener('input',()=>queueMicrotask(()=>{${action}}),{once:true});true`);
+    assert.equal(await attempt(id),id==='revoked'?'denied':'unknown',id);
+    assert.deepEqual(await page.eval('[clicks,editor.textContent]'),[0,id==='edited'?'new user draft':''],id);
+    await page.eval('policy.paused=false');
+  }
 });
