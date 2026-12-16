@@ -641,6 +641,38 @@
         throw error;
       });
     }
+    // The live host verifies these independent records. Never trust an
+    // arbitrary proof supplied by the wire request or a legacy relay.
+    const authority=root.__smartShadowCodexUseAuthority;
+    const current=authority?.current;
+    function canTarget(id,projectId,requestPolicy){
+      if(!requestPolicy||!authority||authority!==root.__smartShadowCodexUseAuthority||
+          typeof current!=='function'||authority.current!==current)return false;
+      const policy=current.call(authority);
+      if(!policy||policy.documentEpoch!==managedIdentity.documentEpoch||
+          policy.windowBindingId!==managedIdentity.windowBindingId||
+          policy.subject!==requestPolicy.subject||policy.generation!==requestPolicy.generation||
+          policy.targetProof?.senderThreadId!==requestPolicy.targetProof?.senderThreadId||
+          !Array.isArray(policy.threadIds)||policy.threadIds.length!==1||policy.threadIds[0]!==id)return false;
+      if(disposed||!parsed||policy.managerThreadId!==id||
+          policy.projectId!==projectId||!projectId||policy.messagesEnabled!==true||
+          policy.paused!==false||policy.targetRole!=='manager')return false;
+      const proof=policy.targetProof;
+      const localId=parsed.baseline.get(id);
+      if(!localId||!proof||proof.documentEpoch!==policy.documentEpoch||
+          proof.generation!==policy.generation||proof.windowBindingId!==policy.windowBindingId||
+          proof.subject!==policy.subject||proof.senderRole!=='secretary'||
+          !normalizeThreadID(proof.senderThreadId)||
+          normalizeThreadID(proof.senderThreadId).toLowerCase()===id.toLowerCase()||
+          !Number.isSafeInteger(proof.expiresAtMs)||proof.expiresAtMs<=Date.now())return false;
+      const {registry,server}=proof;
+      if(!Array.isArray(registry)||registry.length!==1||
+          registry[0]?.managerThreadId!==id||registry[0]?.projectId!==projectId||
+          !Array.isArray(server)||server.length!==1||server[0]?.threadId!==id||
+          server[0]?.projectId!==projectId||server[0]?.localProjectId!==localId)return false;
+      const row=collectSidebarAssignments(sidebarDocument).find(item=>item.threadId===id);
+      return !row||(!row.reason&&row.localProjectId===localId);
+    }
     function status(){
       let current=!disposed;
       try{check();}catch{current=false;}
@@ -669,7 +701,7 @@
     }
     return {initialize,start(){initialize().catch(()=>{});},status,diagnostics,
       async tick(){await initialize();return status();},
-      canTarget:()=>false,dispose(){disposed=true;parsed=null;}};
+      canTarget,dispose(){disposed=true;parsed=null;}};
   }
 
   function pageBinding(clientRoot){
@@ -762,9 +794,15 @@
         guard=managedSnapshot(document,bootstrap,check);
       }
       const canTarget=guard.canTarget;
-      guard.canTarget=(threadId,projectId)=>{
-        try{check();return canTarget(threadId,projectId);}catch{return false;}
+      guard.canTarget=(threadId,projectId,policy)=>{
+        try{check();return canTarget(threadId,projectId,policy);}catch{return false;}
       };
+      if(binding!=='legacy'){
+        const verify=guard.canTarget;
+        managedTargetCheck=(id,projectId,policy)=>
+          clientRoot.__codexPlusProjectPersistence===guard&&guard.canTarget===verify&&
+          verify(id,projectId,policy);
+      }
       const report=guard.diagnostics;
       guard.diagnostics=()=>{
         try{check();}catch{return{phase:'blocked',reason:'page-binding-changed',baselineVerified:false};}
