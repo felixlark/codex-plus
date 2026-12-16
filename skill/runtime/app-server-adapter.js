@@ -7,6 +7,8 @@
 
   const old = globalThis.__codexPlusAppServerAdapter;
   old?.dispose?.();
+  // No background RPC or delivery on the host-managed read-only page.
+  if (globalThis.location?.protocol === "app:") return;
 
   let disposed = false;
   let clientPromise = null;

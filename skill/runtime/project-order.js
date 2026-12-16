@@ -155,8 +155,9 @@
 
   async function loadBootstrap() {
     try {
-      const value = await globalThis.electronBridge
-        ?.getInitialSidebarBootstrap?.();
+      const value = typeof managedIdentity !== "undefined" && managedIdentity
+        ? await readManagedSidebar()
+        : await globalThis.electronBridge?.getInitialSidebarBootstrap?.();
       if (disposed) return;
       applyBootstrap(value);
     } catch {
@@ -1121,6 +1122,7 @@
   }
 
   function ensureThreadStatuses(ids) {
+    if (globalThis.location?.protocol === "app:") return;
     const signature = ids.join("|");
     if (!signature || signature === statusSignature) return;
     statusSignature = signature;
@@ -1132,6 +1134,7 @@
   }
 
   function appServerRequest(method, params) {
+    if (globalThis.location?.protocol === "app:") return Promise.reject(new Error("managed page is read-only"));
     const bridge = globalThis.electronBridge;
     if (typeof bridge?.sendMessageFromView !== "function") {
       return Promise.reject(new Error("Codex 页面接口不可用"));

@@ -27,7 +27,16 @@ const FIXTURE = `<!doctype html><meta charset=utf-8><body>
   </div>
 </section>
 <pre id="result"></pre>
-<script>localStorage.clear(); window.__smartShadowCodexWindowRole =
+<script>localStorage.clear(); window.policy = {
+  subject:'test', projectId:'demo', generation:'1', documentEpoch:crypto.randomUUID(),
+  messagesEnabled:true, targetRole:'manager',
+  managerThreadId:'00000000-0000-0000-0000-000000000001', roleId:'supervisor-specialist',
+  windowBindingId:'browser-role', paused:false, bindings:[],
+  threadIds:['00000000-0000-0000-0000-000000000001'],
+  grants:['thread.list','thread.read','message.enqueue','message.result'].map(t=>'codex-use/'+t)
+};
+window.__smartShadowCodexUseAuthority=Object.freeze({current:()=>window.policy});
+window.__smartShadowCodexWindowRole =
   {schemaVersion:1,roleId:"secretary-office",windowBindingId:"browser-role"};</script>
 <script>${BUNDLE}</script>
 <script>
@@ -67,11 +76,11 @@ async function waitFor(probe, timeout = 10_000) {
   throw new Error('timed out');
 }
 
-async function launch(t) {
+async function launch(t, fixture = FIXTURE) {
   assert.equal(existsSync(CHROME), true, `Chrome missing: ${CHROME}`);
   const server = http.createServer((_, response) => {
     response.writeHead(200, {'content-type': 'text/html; charset=utf-8'});
-    response.end(FIXTURE);
+    response.end(fixture);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${server.address().port}/`;
@@ -97,7 +106,7 @@ async function launch(t) {
     });
     server.closeAllConnections?.();
     await new Promise(resolve => server.close(resolve));
-    rmSync(profile, {recursive: true, force: true});
+    rmSync(profile, {recursive: true, force: true, maxRetries: 4, retryDelay: 100});
   });
   const portFile = path.join(profile, 'DevToolsActivePort');
   const port = await waitFor(() => existsSync(portFile)
@@ -174,4 +183,336 @@ test('browser bundle keeps hidden subsections stable while sampling read-only', 
   assert.equal(shownSamples.length, 1);
   assert.deepEqual(shownSamples.map(sample => sample[1]), [0]);
   assert.deepEqual(shownSamples.map(sample => sample[2]), [0]);
+});
+
+test('Codex Use queues only on the authorized page and reconciles without replay', async t => {
+  const page = await launch(t, FIXTURE.replace('secretary-office', 'supervisor-specialist'));
+  const setup = await page.eval(`(() => {
+    const id = '00000000-0000-0000-0000-000000000001';
+    const tools = ['thread.list','thread.read','message.enqueue','message.result'];
+    const context = {
+      subject: 'test', paused: false, windowBindingId: 'browser-role',
+      projectId: policy.projectId, generation: policy.generation, documentEpoch: policy.documentEpoch,
+      threadIds: [id], grants: tools.map(name => 'codex-use/' + name),
+    };
+    const main = document.createElement('main');
+    main.dataset.appShellFocusArea = 'main';
+    main.innerHTML = '<div data-app-action-sidebar-thread-row data-app-action-sidebar-thread-id="' + id + '">test</div>' +
+      '<div data-codex-composer-root><div data-above-composer-conversation-id="' + id + '"></div>' +
+      '<div role="textbox" contenteditable="true" data-codex-composer></div>' +
+      '<button aria-label="Queue message">Queue</button></div>';
+    document.body.append(main);
+    const editor = main.querySelector('[role=textbox]');
+    const button = main.querySelector('button');
+    const bubble = document.createElement('div');
+    window.clicks = 0;
+    button.onclick = () => {
+      window.clicks++;
+      bubble.textContent = editor.innerText;
+      editor.textContent = '';
+      bubble.setAttribute('role','group');
+      bubble.setAttribute('aria-label','Preview queued message 1');
+      main.append(bubble);
+    };
+    const call = (tool, args, patch = {}, requestId = 'test-1') =>
+      window.__codexUse.call({...context, ...patch},
+        {module:'codex-use', tool, arguments:args, requestId});
+    Object.assign(window, {call, ctx:context, fixtureId:id, editor, button, bubble,
+      enqueue: (patch, message = 'synthetic', requestId) =>
+        call('message.enqueue',{threadId:id,message},patch,requestId),
+      receipt: () => call('message.result',{threadId:id,enqueueId:'test-1'})});
+    return window.__codexUse.discover(context).map(item => item.tool);
+  })()`);
+  assert.deepEqual(setup, ['thread.list','thread.read','message.enqueue','message.result']);
+  const state = async expr => (await page.eval(expr)).state;
+  assert.deepEqual((await page.eval("call('thread.list',{})")).threadIds,
+    ['00000000-0000-0000-0000-000000000001']);
+  assert.equal(await state("call('thread.read',{threadId:fixtureId})"), 'ok');
+  assert.equal(await state("call('eval',{})"), 'invalid');
+  assert.equal(await state("call('thread.list',{subject:'fake'})"), 'invalid');
+  for (const patch of ['{paused:true}', '{paused:null}', '{grants:[]}',
+    '{windowBindingId:"other"}', '{threadIds:[]}']) {
+    assert.equal(await state('enqueue(' + patch + ')'), 'denied');
+  }
+  assert.equal(await state(`(editor.textContent='draft',enqueue())`), 'draft');
+  assert.equal(await page.eval('editor.textContent'), 'draft');
+  await page.eval(`editor.textContent='';window.button.setAttribute('aria-label','Send')`);
+  assert.equal(await state('enqueue()'), 'queue_unavailable');
+  await page.eval(`window.button.setAttribute('aria-label','Queue message');
+    window.markerNode = document.querySelector('[data-above-composer-conversation-id]');
+    markerNode.dataset.aboveComposerConversationId='other:'+fixtureId`);
+  assert.equal(await state('enqueue()'), 'target_mismatch');
+  await page.eval('markerNode.dataset.aboveComposerConversationId=fixtureId');
+  await page.eval("editor.insertAdjacentHTML('beforebegin','<span data-attachment-id=sample></span>')");
+  assert.equal(await state('enqueue()'), 'draft');
+  await page.eval("document.querySelector('[data-attachment-id]').remove()");
+  assert.equal(await page.eval('clicks'), 0);
+  const invalidTargets = await page.eval(`(async()=>{
+    const other='00000000-0000-0000-0000-000000000002';
+    const original=window.policy;
+    const results=[];
+    for (const patch of [
+      {targetRole:'specialist'}, {targetRole:undefined},
+      {managerThreadId:undefined}, {managerThreadId:other},
+      {threadIds:[fixtureId,other]}, {threadIds:[fixtureId,fixtureId]}
+    ]) {
+      window.policy={...original,...patch};
+      const tools=__codexUse.discover(ctx).map(t=>t.tool);
+      const result=await enqueue({targetRole:'manager',managerThreadId:fixtureId});
+      results.push([tools,result,await receipt(),clicks,editor.textContent]);
+    }
+    window.policy=original;
+    return results;
+  })()`);
+  for (const result of invalidTargets) {
+    assert.deepEqual(result,[['thread.list','thread.read'],{state:'denied'},{state:'denied'},0,'']);
+  }
+  await page.eval("editor.addEventListener('input',()=>policy.targetRole='specialist',{once:true})");
+  assert.equal(await state("enqueue({},'synthetic','changed-manager')"),'denied');
+  assert.deepEqual(await page.eval('[clicks,editor.textContent]'),[0,'']);
+  await page.eval("policy.targetRole='manager'");
+  const revoked = await page.eval(`(async()=>{
+    let pending;
+    await navigator.locks.request('codex-plus.supervisor-relay.delivery.v1',async()=>{
+      pending=enqueue({},'synthetic','revoked');
+      policy.generation='2';
+    });
+    return [(await pending).state, clicks, editor.textContent];
+  })()`);
+  assert.deepEqual(revoked,['denied',0,'']);
+  assert.equal(await state("enqueue()"), 'denied');
+  await page.eval("ctx.generation=policy.generation");
+  await page.eval("editor.addEventListener('input',()=>policy.paused=true,{once:true})");
+  assert.equal(await state("enqueue({},'synthetic','paused')"), 'denied');
+  assert.deepEqual(await page.eval('[clicks,editor.textContent]'), [0,'']);
+  await page.eval('policy.paused=false');
+  const pair = await page.eval('Promise.all([enqueue(),enqueue()])');
+  assert.deepEqual(pair.map(r => r.state), ['queued','queued']);
+  assert.equal(await page.eval('clicks'), 1);
+  assert.equal(await state("enqueue({},'changed')"), 'conflict');
+  await page.eval(`window.oldGateway=__codexUse;` + BUNDLE);
+  assert.equal(await page.eval('oldGateway.discover(ctx).length'), 0);
+  assert.equal(await state('enqueue()'), 'queued');
+  await page.eval("window.original=bubble.textContent;bubble.textContent+=' '");
+  assert.equal(await state("receipt()"), 'unknown');
+  assert.equal(await state("enqueue()"), 'unknown');
+  assert.equal(await page.eval('clicks'), 1);
+  await page.eval(`bubble.textContent=original;
+    window.turn=document.createElement('div');
+    turn.dataset.contentSearchTurnKey='turn1';
+    bubble.replaceWith(turn);
+    bubble.removeAttribute('role');
+    bubble.dataset.userMessageBubble='';
+    turn.append(bubble)`);
+  assert.deepEqual(await page.eval('receipt()'), {state:'unknown'});
+  await page.eval(`const entry=Object.keys(localStorage).filter(k=>k.startsWith('codex-use.receipt.'))
+    .map(k=>JSON.parse(localStorage[k])).find(row=>original.includes(row.markerId));
+    policy.bindings=[{...entry,enqueueId:'test-1',turnId:'turn1',responseId:'answer'}]`);
+  assert.equal(await state('receipt()'), 'consumed');
+  await page.eval(`turn.insertAdjacentHTML('beforeend',
+    '<div data-response-update-item="answer" data-conversation-role="assistant">done</div>')`);
+  assert.equal(await state('receipt()'), 'executing');
+  await page.eval("turn.dataset.turnStatus='completed'");
+  assert.deepEqual(await page.eval('receipt()'),
+    {state:'completed', result:'done', truncated:false});
+  for (const [change,restore] of [
+    ["bubble.textContent+='x'",'bubble.textContent=original'],
+    ["policy.bindings.push(policy.bindings[0])","policy.bindings.pop()"],
+    ["policy.bindings[0].responseId='other'","policy.bindings[0].responseId='answer'"],
+    ["turn.dataset.contentSearchTurnKey='other'","turn.dataset.contentSearchTurnKey='turn1'"],
+    ["turn.after(turn.cloneNode(true))","turn.nextSibling.remove()"]
+  ]) {
+    await page.eval(change);
+    assert.deepEqual(await page.eval('receipt()'), {state:'unknown'});
+    await page.eval(restore);
+  }
+  await page.eval("policy.targetRole='specialist'");
+  assert.deepEqual(await page.eval('receipt()'), {state:'denied'});
+  await page.eval("policy.targetRole='manager';policy.projectId='other'");
+  assert.deepEqual(await page.eval('receipt()'), {state:'denied'});
+  await page.eval("policy.projectId='demo'");
+  await page.eval(`window.realRequest=navigator.locks.request.bind(navigator.locks);
+    navigator.locks.request=async(...args)=>{
+      const result=await realRequest(...args);
+      policy.bindings=[];
+      return result;
+    }`);
+  assert.deepEqual(await page.eval('receipt()'), {state:'unknown'});
+  await page.eval(`navigator.locks.request=async(...args)=>{
+      const result=await realRequest(...args);
+      policy.paused=true;
+      return result;
+    };policy.bindings=[{...entry,enqueueId:'test-1',turnId:'turn1',responseId:'answer'}]`);
+  assert.deepEqual(await page.eval('receipt()'), {state:'denied'});
+  await page.eval(`policy.paused=false;
+    navigator.locks.request=async(...args)=>{
+      const result=await realRequest(...args);
+      policy.documentEpoch=crypto.randomUUID();
+      return result;
+    }`);
+  assert.deepEqual(await page.eval('receipt()'), {state:'denied'});
+  await page.eval('navigator.locks.request=realRequest;ctx.documentEpoch=policy.documentEpoch');
+  assert.deepEqual(await page.eval('receipt()'), {state:'unknown'});
+  await page.eval('turn.remove()');
+  assert.equal(await state('enqueue()'), 'unknown');
+  assert.equal(await page.eval('clicks'), 1);
+  await page.eval('window.button.onclick=()=>{window.clicks++;editor.textContent=""}');
+  assert.equal(await state("enqueue({}, 'lost', 'lost-1')"), 'unknown');
+  await page.eval(BUNDLE);
+  assert.equal(await state("enqueue({}, 'lost', 'lost-1')"), 'unknown');
+  assert.equal(await page.eval('clicks'), 2);
+  await page.eval("window.policyReader=__smartShadowCodexUseAuthority;delete window.__smartShadowCodexUseAuthority");
+  assert.deepEqual(await page.eval('__codexUse.discover(ctx)'), []);
+  assert.equal(await state("enqueue({}, 'synthetic','missing-host')"), 'denied');
+  assert.equal(await page.eval('clicks'), 2);
+  await page.eval("window.__smartShadowCodexUseAuthority=policyReader;window.__smartShadowCodexWindowRole.roleId='secretary-office'");
+  assert.equal(await state('enqueue()'), 'denied');
+});
+
+test('same window reloaded with a new host epoch rejects stale callers', async t => {
+  const page = await launch(t, FIXTURE.replace('secretary-office', 'supervisor-specialist'));
+  const old = await page.eval('structuredClone(policy)');
+  const oldJSON = JSON.stringify(old);
+  const before = await page.eval('performance.timeOrigin');
+  assert.equal(await page.eval('__codexUse.discover(policy).length'), 4);
+  await page.eval('setTimeout(()=>location.reload(),20);true');
+  await waitFor(async () => {
+    try {
+      return await page.eval('performance.timeOrigin !== '+before+' && !!globalThis.__codexUse');
+    } catch { return false; }
+  });
+  const selected = await page.eval(`(() => {
+    const old=${oldJSON};
+    const id=policy.threadIds[0];
+    const main=document.createElement('main');
+    main.dataset.appShellFocusArea='main';
+    main.innerHTML='<div data-app-action-sidebar-thread-row data-app-action-sidebar-thread-id="'+id+'">sample</div>'+
+      '<div data-codex-composer-root><div data-above-composer-conversation-id="'+id+'"></div>'+
+      '<div role="textbox" contenteditable="true" data-codex-composer></div>'+
+      '<button aria-label="Queue message">Queue</button></div>';
+    document.body.append(main);
+    window.count=0;
+    main.querySelector('button').onclick=()=>count++;
+    const editor=main.querySelector('[role=textbox]');
+    const fresh=structuredClone(policy);
+    const call=(scope,tool,args,requestId='epoch-test')=>
+      __codexUse.call(scope,{module:'codex-use',tool,arguments:args,requestId});
+    const send=(scope,key)=>call(scope,'message.enqueue',{threadId:id,message:'sample'},key);
+    Object.assign(window,{old,fresh,call,send,editor});
+    return [policy.windowBindingId===old.windowBindingId,policy.documentEpoch!==old.documentEpoch,
+      __codexUse.discover(old).length,__codexUse.discover(fresh).length];
+  })()`);
+  assert.deepEqual(selected,[true,true,0,4]);
+  for (const expr of [
+    "send(old)","call(old,'message.result',{threadId:old.threadIds[0],enqueueId:'epoch-test'})",
+    "call(old,'thread.list',{})","call(old,'thread.read',{threadId:old.threadIds[0]})",
+    "send({...fresh,documentEpoch:undefined})"
+  ]) assert.deepEqual(await page.eval(expr),{state:'denied'});
+  assert.deepEqual(await page.eval("call(fresh,'thread.list',{})"), {state:'ok',threadIds:old.threadIds});
+  await page.eval('policy.messagesEnabled=false');
+  assert.deepEqual(await page.eval("__codexUse.discover(fresh).map(item=>item.tool)"),['thread.list','thread.read']);
+  assert.deepEqual(await page.eval("send(fresh)"),{state:'denied'});
+  await page.eval('policy.messagesEnabled=true');
+  const revoked = await page.eval(`(async()=>{
+    let pending;
+    await navigator.locks.request('codex-plus.supervisor-relay.delivery.v1',async()=>{
+      pending=send(fresh,'while-locked');
+      policy.documentEpoch=crypto.randomUUID();
+    });
+    return await pending;
+  })()`);
+  assert.deepEqual(revoked,{state:'denied'});
+  for (const event of ['focus','input']) {
+    await page.eval(`fresh.documentEpoch=policy.documentEpoch;editor.blur();
+      editor.addEventListener('${event}',()=>policy.documentEpoch=crypto.randomUUID(),{once:true})`);
+    assert.deepEqual(await page.eval("send(fresh,'"+event+"')"),{state:'denied'});
+    assert.deepEqual(await page.eval('[count,editor.textContent]'),[0,'']);
+  }
+  // The host invalidates the document after a possible click. The next
+  // authorized call must reconcile the old operation, never submit it again.
+  await page.eval(`fresh.documentEpoch=policy.documentEpoch;
+    document.querySelector('[aria-label="Queue message"]').onclick=()=>{
+      count++;
+      editor.textContent='';
+      policy.documentEpoch=crypto.randomUUID();
+    }`);
+  assert.deepEqual(await page.eval("send(fresh,'after-click')"),{state:'denied'});
+  await page.eval('fresh.documentEpoch=policy.documentEpoch');
+  assert.deepEqual(await page.eval("send(fresh,'after-click')"),{state:'unknown'});
+  assert.equal(await page.eval('count'),1);
+  await page.eval("fresh.documentEpoch=policy.documentEpoch;policy.grants=['codex-use/thread.read']");
+  assert.deepEqual(await page.eval("__codexUse.discover(fresh).map(item=>item.tool)"),['thread.read']);
+  assert.deepEqual(await page.eval("call(fresh,'thread.list',{})"),{state:'denied'});
+  await page.eval("dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}))");
+  assert.deepEqual(await page.eval('__codexUse.discover(fresh)'),[]);
+});
+
+test('revocation before returning discovery or thread data suppresses the entire reply', async t => {
+  const fixture = FIXTURE.replace('secretary-office','supervisor-specialist')
+    .replace('current:()=>window.policy','current:()=>--window.readsLeft===0 ? null : window.policy');
+  const page = await launch(t,fixture);
+  assert.deepEqual(await page.eval('readsLeft=5;__codexUse.discover(policy)'),[]);
+  assert.deepEqual(await page.eval(`readsLeft=2;__codexUse.call(policy,{
+    module:'codex-use',tool:'thread.list',arguments:{},requestId:'listing'
+  })`),{state:'denied'});
+});
+
+test('bundle reports missing sidebar bootstrap without exposing identity or starting a writer',async t=>{
+  const page=await launch(t,FIXTURE.replace('localStorage.clear();',
+    'localStorage.clear();window.bridgeCalls=0;window.electronBridge={sendMessageFromView(){bridgeCalls++;}};'));
+  const probe='__codexPlusSkill.status().projectPersistence';
+  const status=await page.eval(probe);
+  assert.deepEqual(status,{phase:'waiting',reason:'sidebar-bootstrap-unavailable',exhausted:false});
+  assert.equal(await page.eval('typeof __codexPlusProjectPersistence'),'undefined');
+  await page.eval('window.timerBefore=__codexPlusProjectPersistenceRetry;'+BUNDLE);
+  assert.equal(await page.eval('timerBefore!==__codexPlusProjectPersistenceRetry'),true);
+  assert.deepEqual(await page.eval(probe),status);
+});
+
+test('managed bundle waits for local sidebar proof without Electron requests or server lookup',async t=>{
+  // Use the shipped bundle unmodified with a synthetic app URL in isolated Chrome.
+  const fixture=FIXTURE.replace('<script>'+BUNDLE+'</script>',()=>`<script>
+    window.rpcCalls=0;
+    policy.messagesEnabled=false;
+    policy.windowBindingId='test-supervisor-specialist';
+    policy.documentEpoch='epoch-a';
+    window.electronBridge={sendMessageFromView(){rpcCalls++;throw Error('unsupported');}};
+    window.__smartShadowCodexWindowRole={
+      schemaVersion:1,roleId:'supervisor-specialist',windowBindingId:'test-supervisor-specialist',
+      targetId:'test-target',windowId:'test-window',documentEpoch:'epoch-a',bundleSHA256:'a'.repeat(64)
+    };
+    const proof=new Promise(resolve=>{window.finishRead=resolve;});
+    window.__smartShadowManagedSidebar=Object.freeze({read:()=>proof});
+    const managed=new Proxy({__smartShadowCodexWindowRole:window.__smartShadowCodexWindowRole},{
+      get(_,key){
+        if(key==='location')return new URL('app://-/index.html?smart-shadow.managed-codex-role=supervisor-specialist&smart-shadow.managed-codex-nonce=test');
+        const value=window[key];
+        return typeof value==='function'&&!value.prototype?value.bind(window):value;
+      },
+      set(_,key,value){window[key]=value;return true;},
+      deleteProperty(_,key){return delete window[key];}
+    });
+    (function(globalThis){${BUNDLE}
+    })(managed);
+  </script>`);
+  const page=await launch(t,fixture);
+  const probe='__codexPlusSkill.status().projectPersistence';
+  assert.equal(await page.eval(probe+'.phase'),'initializing');
+  await page.eval(`finishRead({documentEpoch:'epoch-a',globalStateEntries:[
+    {key:'local-projects',value:{demo:{rootPaths:['/demo']}}},
+    {key:'thread-project-assignments',value:{}},
+    {key:'projectless-thread-ids',value:[]}
+  ]})`);
+  await waitFor(async()=>await page.eval(probe+'.phase')==='ready');
+  const status=await page.eval(probe);
+  assert.equal(status.baselineVerified,true);
+  assert.equal(status.unresolved,0);
+  assert.equal(status.serverMappingVerified,false);
+  assert.deepEqual(await page.eval('__codexUse.discover(policy).map(item=>item.tool)'),
+    ['thread.list','thread.read']);
+  assert.deepEqual(await page.eval(`__codexUse.call(policy,{
+    module:'codex-use',tool:'thread.list',arguments:{},requestId:'sample'
+  })`),{state:'ok',threadIds:[]});
+  assert.deepEqual(await page.eval('[rpcCalls,typeof __codexPlusAppServerAdapter,typeof __codexPlusPinProjectBoard]'),
+    [0,'undefined','undefined']);
 });

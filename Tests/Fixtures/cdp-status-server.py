@@ -19,11 +19,21 @@ class ManagedHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
+        if self.path == "/json/version":
+            body = json.dumps({"webSocketDebuggerUrl":
+                f"ws://localhost:{self.server.server_address[1]}/devtools/browser/test"}).encode()
+            self.send_response(200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/json/list":
             mode = os.environ.get("CDP_STATUS_TARGET_MODE", "valid")
 
             def page(role, nonce=NONCE):
+                target = "shared" if mode == "shared_target" else role
                 return {
+                    "id": "other" if mode == "wrong_target" else target,
                     "type": "page",
                     "url": (
                         "app://-/index.html?"
@@ -33,19 +43,22 @@ class ManagedHandler(BaseHTTPRequestHandler):
                     ),
                     "webSocketDebuggerUrl": (
                         f"ws://localhost:{self.server.server_address[1]}"
-                        f"/devtools/page/{role}"
+                        f"/devtools/page/{target}"
                     ),
                 }
 
-            managed_pages = [page("secretary-office")]
-            if mode == "duplicate":
-                managed_pages.append(page("secretary-office"))
-            elif mode == "wrong_nonce":
-                managed_pages.append(
-                    page("supervisor-specialist", "wrong-nonce")
-                )
-            elif mode != "single":
+            managed_pages = [page("supervisor-specialist")]
+            if mode == "wrong_nonce":
+                managed_pages = [page("supervisor-specialist", "wrong-nonce")]
+            if mode in ("duplicate", "unbound_pair"):
                 managed_pages.append(page("supervisor-specialist"))
+            if mode in ("unbound", "unbound_pair"):
+                for item in managed_pages:
+                    item["url"] = "app://-/index.html"
+            if mode == "secretary":
+                managed_pages = [page("secretary-office")]
+            if mode == "empty":
+                managed_pages = []
             body = json.dumps([
                 {
                     "type": "page",
@@ -111,27 +124,20 @@ class ManagedHandler(BaseHTTPRequestHandler):
                     raw = bytes(byte ^ mask[index % 4] for index, byte in enumerate(raw))
                 if opcode != 0x1 or b"Runtime.evaluate" not in raw:
                     continue
-                body = json.dumps(
-                    {
-                        "id": 1,
-                        "result": {
-                            "result": {
-                                "value": {
-                                    "installed": True,
-                                    "version": "9.8.7",
-                                    "windowRole": {
-                                        "roleId": self.path.rsplit("/", 1)[-1],
-                                        "windowBindingId": (
-                                            NONCE
-                                            + "-"
-                                            + self.path.rsplit("/", 1)[-1]
-                                        ),
-                                    },
-                                }
-                            }
-                        },
-                    }
-                ).encode()
+                mode = os.environ.get("CDP_STATUS_TARGET_MODE")
+                self.server.samples = getattr(self.server, "samples", 0) + 1
+                identity = dict(targetId="supervisor-specialist", windowId="native-1",
+                                documentEpoch="epoch-a", windowBindingId=NONCE+"-supervisor-specialist",
+                                bundleSHA256=os.environ["FIXTURE_DIGEST"])
+                if mode == "changed_document" and self.server.samples > 1:
+                    identity["documentEpoch"] = "epoch-b"
+                if mode == "changed_window":
+                    identity["windowId"] = "native-2"
+                flags = dict(loaded=True, role="supervisor-specialist", bound=mode!="missing_marker",
+                             installed=mode!="no_runtime", active=mode!="waiting", version="9.8.7", page=identity,
+                             bridge=True, bootstrap=mode!="no_bootstrap", baseline=mode!="no_baseline",
+                             ready=mode!="conflict", private_field="not-for-output")
+                body = json.dumps({"id":1,"result":{"result":{"value":flags}}}).encode()
                 header = (
                     bytes([0x81, len(body)])
                     if len(body) < 126
@@ -151,8 +157,9 @@ class Server(ThreadingHTTPServer):
 
 def main():
     server = Server(("127.0.0.1", 0), ManagedHandler)
-    with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    with open(sys.argv[1] + ".tmp", "w", encoding="utf-8") as handle:
         handle.write(f"{server.server_address[1]}:{server.server_address[1]}")
+    os.replace(sys.argv[1] + ".tmp", sys.argv[1])
     try:
         server.serve_forever()
     except KeyboardInterrupt:

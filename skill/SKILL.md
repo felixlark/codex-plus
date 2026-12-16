@@ -1,6 +1,6 @@
 ---
 name: codex-plus
-description: "Codex Plus 是 Smart Shadow 受管 Codex 的页面增强源码与可安装 Skill。完整窗口设置、消息时间、Command+T 分屏、项目新任务自动分屏和窗口角色标识都在这里维护。"
+description: "Codex Use 提供受管页面限定操作。Codex Plus 是 Smart Shadow 受管 Codex 的页面增强源码与可安装 Skill。完整窗口设置、消息时间、Command+T 分屏、项目新任务自动分屏和窗口角色标识都在这里维护。"
 ---
 
 # Codex Plus
@@ -8,6 +8,41 @@ description: "Codex Plus 是 Smart Shadow 受管 Codex 的页面增强源码与�
 Codex Plus 现在是 Smart Shadow 受管 Codex 页面增强的唯一源码入口，不是独立 App。
 
 Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载器，以及「操作 → 重载 Codex Plus」菜单项和设置页同名手动入口。页面内的窗口设置、时间格式、`Command+T`、分屏和 Codex Plus 入口都在本仓维护。
+
+## 单专员页加载与只读诊断
+
+Smart Shadow 负责一个受管宿主、一个专员主页面和一个原生窗口。秘书使用独立应用。插件不创建、选择、关闭或重排页面。保留的 `supervisor-specialist` 仅是专员页协议标记。缺少身份时不按标题或顺序补配。
+
+本候选的宿主对接约定待联合核实。App 在注入前核实进程、浏览器会话、唯一主目标、原生窗口和当前文档，并对即将加载的插件包原始字节计算 SHA-256。宿主记录 `managedPage` 与注入的 `__smartShadowCodexWindowRole` 同时提供字符串 `targetId`、`windowId`、`documentEpoch`、`bundleSHA256`。现有角色对象的版本、角色和窗口绑定保留。角色与会话参数必须唯一且和宿主一致。每次换页、重连或重新附着都要撤销旧代次。App 必须在身份冲突时拒绝注入，页面本身不能证明其他窗口不存在。
+
+在源码目录执行 `python3 scripts/codex-plus-reload-status.py --diagnose`。该命令不启动或重载应用，不发送消息。主页面数量不为一或宿主证明缺失时，先拒绝，再由宿主恢复。身份核验后分别核对安装清单、包摘要、页面实际版本、运行状态、消息桥、侧栏初始化方法、基线和持久化状态。成功诊断不替代正式重载回执。版本检查和诊断均在返回前复核会话、目标、文档和制品。
+
+侧栏数据只接受同文档宿主读取器 `await globalThis.__smartShadowManagedSidebar.read()` 返回的已验证 `documentEpoch` 和 `globalStateEntries` 数组。由宿主解码、释放原始资源并核实文档代次，插件不得自行补签。数组中 `local-projects` 是按编号索引的对象，`thread-project-assignments` 是对象，`projectless-thread-ids` 是数组，三个键必须各出现一次。受管页不回退到旧的原生桥方法。读取中途更换文档、读取器或方法时拒绝结果。刷新后须由宿主重新签发。缺失不可视为空，冲突不可按先后顺序选取。通过 `__codexPlusSkill.status().projectPersistence` 查看基线验证和映射状态。重新注入时旧快照失效，迟到的读取结果不覆盖新实例。
+
+远程关联和已找不到本地项目的历史关联单独保留，不归入无项目集合，不根据侧栏位置回填，不授予消息权限。有效本地项目可独立映射。无项目集合与已有归属冲突时拒绝整份基线。受管消息目标必须同时满足本地项目唯一映射和宿主现行授权，侧栏归属本身不能授予权限。
+
+受管页面采用 `local-read-only` 模式。等待同文档读取完成后，按线程归属和本地项目字典核对页面上的项目行。读取中为 `initializing`，读取失败为 `blocked`，可见归属冲突时为 `partial`。就绪只证明本地基线通过。服务端映射仍为 `serverMappingVerified=false`，本地编号不能代替服务端编号。此模式不轮询项目、不写回归属、不启动依赖旧接口的 Pin 轮询或 App Server 适配器。消息接口保持关闭。重新签发后由宿主重新注入。
+
+## Codex Use 页面接口
+
+模块名为 `codex-use`。旧 Skill 名、清单格式、安装目录、重载路径和 `__codexPlusSkill` 继续供原宿主使用。两组接口随同一 bundle 装载和卸载。
+
+宿主通过已绑定的主管与专员页面调用 `__codexUse.discover(context)` 和 `await __codexUse.call(context, request)`。仅从本机已认证会话生成上下文。宿主负责核验设备、主体、项目、线程归属、暂停与授权，并在每次调用前重新核验。上下文包括不含凭据的 `subject`、`projectId`、`windowBindingId`、`generation`、`documentEpoch`、`threadIds`、`paused` 和 `grants`（如 `codex-use/thread.list`）。页面仅校验范围与现场一致性。远程调用方只能提交 `module`、`tool`、`arguments`、`requestId` 四个字段。通过固定函数传递结构化参数，禁止拼接远端脚本。
+
+宿主在加载 bundle 前提供固定的 `__smartShadowCodexUseAuthority.current()`。该同步读取器须由本地宿主维护，返回当前会话的上述字段以及 `roleId`、`messagesEnabled` 和 `bindings`。只有宿主明确提供 `messagesEnabled: true` 并且对应操作已获授权时才可发现和调用消息接口。联调期间真实消息通路保持关闭，只有合成测试启用。宿主只提供当前主体、项目和窗口内的绑定。读取器缺失、更换、断线或无法证明授权新鲜度时须停用。宿主须保护读取器的安装与来源，页面全局变量本身不构成认证。调用参数不能提供读取器或回合映射。锁内、输入前、点击前和返回前均重新核验。
+
+宿主按已验证的设备、会话、主体、项目、窗口、角色及目标页面签发不可复用的文档代次 `documentEpoch`。创建、导航、重载、重新附着或恢复时先撤销旧代次，再签发新代次。授权代次 `generation` 随授权变更或重连更新。两者及项目编号使用与请求号相同的字符串格式。窗口编号、地址和时间戳均不能代替代次。离开页面后原接口失效，恢复缓存页面须由宿主重新加载接口并签发新上下文。发现与调用均需现行授权，交付前再次核对。原请求号跨文档继续防重，旧代次回执只保留对账，不返回正文。
+
+定向消息仅接受宿主核实的当前项目唯一主管。宿主须先核对原案、授权和现任归属，再在可信读取器中提供 `targetRole: "manager"` 与唯一 `managerThreadId`。宿主和调用上下文的 `threadIds` 均须只含该线程。没有唯一绑定时不提供消息工具，不因共享窗口角色或线程可读而允许消息操作。主管变更即撤销原授权并更换代次。远端不能指定绑定依据。此项不授予任何消息权限。
+
+每条可信绑定包含 `enqueueId`、`threadId`、`markerId`、`digest`、`turnId`，返回完成内容还需 `responseId`。宿主须从独立的队列和回合记录建立唯一对应，不得从页面标记猜测。摘要为 UTF-8 编码的 `JSON.stringify([threadId, message])` 的 SHA-256 小写十六进制值，保留全部空白。预览须逐字匹配标记、换行和原文。首次确认后固定回合。绑定缺失、冲突或正文变化时仅返回未知，未关联的旧回执不重发。
+
+- `thread.list` 返回授权范围内侧栏可见且唯一的本地线程 ID。
+- `thread.read` 按 `threadId` 读取当前主编辑区的线程 ID 和已挂载回合数。其他线程须由宿主先定位到唯一正确的页面。
+- `message.enqueue` 只接受 `threadId` 和 `message`，要求唯一可编辑的空输入框及明确的原生入队按钮。缺少按钮、存在草稿或附件时停止。
+- `message.result` 以 `threadId` 和原请求号 `enqueueId` 核对同一主体的回执。队列预览、用户气泡进入回合、出现回复和明确完成依次对应 `queued`、`consumed`、`executing` 和 `completed`。仅在同一回合有明确完成状态和助手标记时返回有长度上限的结果。业务是否成功由调用方核实。
+
+本地网关须在写入前持久登记主体和请求号，窗口间共享同一份登记。页面以同源锁和存储再防重，仅保存线程标识、摘要和随机关联标记。冲突拒绝，结果未知或页面数据丢失时只查证原请求，禁止换号重发。撤回时由宿主停用该模块的授权和路由，保留未决回执，旧页面入口可继续使用。
 
 ## 安装
 
@@ -55,7 +90,7 @@ Smart Shadow App 只负责启动唯一受管 Codex、提供通用 Skill 加载�
 - Projects 区默认项目组优先显示待决或未读项目；同等情况按最近更新时间排序，并保留 Pinned、Departments 和自定义分区。点击或键盘打开项目后先延后重排，待收起项目、按 Escape、Tab 移出项目或点击项目外部时再使用最新状态排序；同一次导航把焦点程序化移到正文不会提前释放。重排后会清空原生 `Next/Previous Sidebar Item` 的旧行缓存，菜单和快捷键继续按当前可见顺序导航。
 - 打开部门主管任务时，右侧自动展开该部门 GitHub Issue 列表；打开项目主管任务时，按当前任务工作区对应的项目仓库打开 Issue 列表。新标签以创建增量和主 frame 导航事件确认归属，不依赖尚不可读的 webview URL；已有同一目标 Tab 时直接切回，不重复新建。
 - 打开专员任务时，优先按当前线程的已登记标题绑定打开唯一主 Issue 详情。绑定明确缺失时，十部门项目按已核实的项目名到规范仓映射选仓库，并核对规范仓确实挂在该项目；Cabinet 这类 ChatGPT-backed 项目还要核对本地项目、provider 项目和线程顺序三项绑定。普通项目只有在原生项目组真实包含当前线程且仓库解析唯一时才打开。没有可信项目组、仓库有歧义或绑定冲突时保持失败关闭。右侧已有会话时只采用主区线程身份，不替换右栏标签或内容。
-- 受管 Codex 页脚在设置入口后显示当前窗口角色标识：秘书办公室为圆形“秘”，主管与专员为圆形“管”；标识只用于辨识，不触发设置或导航。
+- 受管专员页保留原有角色标识，仅用于辨识，不触发设置或导航。
 - 点击项目行里的“新建任务 / 新聊天”后，等 Codex 真正建立任务，再自动触发 `Command+T` 分屏。
 
 Codex 的空白新任务落地页本身不接受 `Command+T`；因此自动分屏会等首条任务建立后再执行，不会在空白页硬发无效按键。

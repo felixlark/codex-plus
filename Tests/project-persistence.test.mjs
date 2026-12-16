@@ -1,3 +1,5 @@
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import projectPersistence from '../skill/runtime/project-persistence.js';
@@ -277,5 +279,395 @@ test('a failed thread read stays unknown and never writes by default', async () 
   await guard.tick();
   assert.deepEqual(writes,[]);
   assert.equal(guard.status().unknowns[0].reason,'thread-read-failed');
+  guard.dispose();
+});
+
+function managedPage(epoch='epoch-a',authority=null){
+  const role='supervisor-specialist';
+  const timers=new Set();
+  const page={
+    document:{querySelectorAll:()=>[],documentElement:{dataset:{codexPlusWindowRole:role}}},
+    location:new URL('app://-/index.html?smart-shadow.managed-codex-role='+role+
+      '&smart-shadow.managed-codex-nonce=fixture'),
+    __smartShadowCodexWindowRole:{schemaVersion:1,roleId:role,windowBindingId:'fixture-'+role,
+      targetId:'page-1',windowId:'native-1',documentEpoch:epoch,bundleSHA256:'a'.repeat(64)},
+    MutationObserver:class {},
+    __smartShadowManagedSidebar:{},
+    electronBridge:{sendMessageFromView:()=>assert.fail('unexpected request')},
+    setInterval(fn){timers.add(fn);return fn;},
+    clearInterval(fn){timers.delete(fn);},
+  };
+  const bundle=readFileSync(new URL('../skill/runtime/codex-plus.bundle.js',import.meta.url),'utf8');
+  const first=readFileSync(new URL('../skill/runtime/managed-codex-window.js',import.meta.url),'utf8');
+  const persistence=readFileSync(new URL('../skill/runtime/project-persistence.js',import.meta.url),'utf8');
+  const preamble=bundle.slice(0,bundle.indexOf(first));
+  assert.match(preamble,/function managedPageIdentity/);
+  const events={};
+  Object.assign(page,{URL,setTimeout,clearTimeout,addEventListener:(name,fn)=>{events[name]=fn;}});
+  const relay=authority?readFileSync(new URL('../skill/runtime/supervisor-relay.js',import.meta.url),'utf8'):'';
+  Object.assign(page,{structuredClone,__smartShadowCodexUseAuthority:authority});
+  const install=()=>vm.runInNewContext(preamble+relay+';\n'+persistence+'\n})();',page);
+  install();
+  return {page,timers,events,install,api:page.__codexPlusProjectPersistenceFactory};
+}
+
+test('missing sidebar bootstrap is diagnosable, bounded and safe on late preload',async()=>{
+  const {page,timers,api:{autoInstall,diagnostics}}=managedPage();
+  let legacyReads=0;
+  page.electronBridge.getInitialSidebarBootstrap=()=>{legacyReads++;};
+  assert.equal(autoInstall(page),null);
+  assert.equal(autoInstall(page),null);
+  assert.equal(legacyReads,0);
+  assert.equal(timers.size,1);
+  assert.deepEqual({...diagnostics()},{
+    phase:'waiting',reason:'sidebar-bootstrap-unavailable',exhausted:false,
+  });
+  const [retry]=timers;
+  for(let i=0;i<60;i++)retry();
+  assert.equal(timers.size,0);
+  assert.deepEqual({...diagnostics()},{
+    phase:'blocked',reason:'sidebar-bootstrap-unavailable',exhausted:true,
+  });
+  let calls=0;
+  page.__smartShadowManagedSidebar.read=async()=>{calls++;return null;};
+  const guard=autoInstall(page);
+  assert.equal(autoInstall(page),guard);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,1);
+  assert.equal(diagnostics().reason,'initialization-failed');
+  guard.dispose();
+});
+
+test('managed bootstrap requires the exact writer and refuses a changed binding in flight',async()=>{
+  const {page,timers,api:{autoInstall,diagnostics}}=managedPage();
+  let read=0;
+  let release;
+  page.__smartShadowManagedSidebar.read=()=>new Promise(resolve=>{
+    read++;release=resolve;
+  });
+  const role=page.__smartShadowCodexWindowRole;
+  role.windowBindingId='other';
+  assert.equal(autoInstall(page),null);
+  assert.equal(diagnostics().reason,'managed-page-unverified');
+  assert.equal(read,0);
+  role.windowBindingId='fixture-'+role.roleId;
+  const [retry]=timers;
+  retry();
+  const guard=page.__codexPlusProjectPersistence;
+  assert.equal(timers.size,0);
+  assert.equal(read,1);
+  assert.equal(autoInstall(page),guard);
+  role.windowBindingId='changed';
+  release({globalStateEntries:[
+    {key:'local-projects',value:{}},{key:'thread-project-assignments',value:{}},{key:'projectless-thread-ids',value:[]}
+  ]});
+  await assert.rejects(guard.initialize(),/binding changed/);
+  assert.equal(diagnostics().reason,'page-binding-changed');
+  guard.dispose();
+});
+
+test('duplicate local roots and duplicate sidebar parents cannot pick a writer by order',()=>{
+  const duplicate={...localProjects,[THREAD_C]:{...localProjects[CABINET_LOCAL],id:THREAD_C}};
+  assert.equal(resolveServerProject({
+    localProjectId:CABINET_LOCAL,localProjects:duplicate,serverProjects
+  }).reason,'local-project-ambiguous');
+  const rows=collectSidebarAssignments(sidebar([
+    container(CABINET_LOCAL,[row(THREAD_A)]),
+    container(DEVELOPMENT_LOCAL,[row(THREAD_A)]),
+  ]));
+  assert.equal(rows[0].reason,'sidebar-project-ambiguous');
+  assert.deepEqual(planPersistence({current:rows,serverProjectByLocalId:{
+    [CABINET_LOCAL]:CABINET_SERVER,[DEVELOPMENT_LOCAL]:DEVELOPMENT_SERVER,
+  }}),[]);
+});
+
+test('mismatched thread reads and a move during read cannot bind the wrong project',async()=>{
+  for(const move of [false,true]){
+    const source=container(CABINET_LOCAL,[row(THREAD_A)]);
+    const target=container(DEVELOPMENT_LOCAL,[]);
+    const writes=[];
+    const guard=createProjectPersistenceGuard({
+      sidebarDocument:sidebar([source,target]),
+      bootstrap:async()=>({globalStateEntries:[
+        {key:'local-projects',value:localProjects},{key:'thread-project-assignments',value:{}},
+        {key:'projectless-thread-ids',value:[]},
+      ]}),
+      request:async(method,params)=>{
+        if(method==='project/list')return{data:serverProjects,nextCursor:null};
+        if(method==='thread/read'){
+          if(move){
+            target.rows.push(source.rows.pop());
+            target.rows[0].container=target;
+          }
+          return {thread:{id:move?THREAD_A:THREAD_B,projectId:null}};
+        }
+        writes.push(params);
+      },
+      setIntervalFn:()=>null,MutationObserverClass:null,
+    });
+    guard.start();
+    await guard.initialize();
+    await guard.tick();
+    assert.deepEqual(writes,[]);
+    guard.dispose();
+  }
+});
+
+
+test('managed loader rejects missing identity or a secretary before starting any module',()=>{
+  for(const key of ['windowId','targetId','documentEpoch','bundleSHA256','windowBindingId','roleId','alias']){
+    const {page,install}=managedPage();
+    delete page.__codexPlusProjectPersistenceFactory;
+    if(key==='roleId'){
+      page.location.searchParams.set('smart-shadow.managed-codex-role','secretary-office');
+      page.__smartShadowCodexWindowRole.roleId='secretary-office';
+      page.__smartShadowCodexWindowRole.windowBindingId='fixture-secretary-office';
+    }else if(key==='alias'){
+      page.__smartShadowWindowRole={...page.__smartShadowCodexWindowRole,windowId:'native-2'};
+    }else delete page.__smartShadowCodexWindowRole[key];
+    install();
+    assert.equal(page.__codexPlusProjectPersistenceFactory,undefined);
+  }
+});
+
+test('same document must supply a complete non-conflicting baseline before any request',async()=>{
+  const good=[
+    {key:'local-projects',value:localProjects},
+    {key:'thread-project-assignments',value:{[THREAD_A]:{projectKind:'local',projectId:CABINET_LOCAL}}},
+    {key:'projectless-thread-ids',value:[]},
+  ];
+  for(const entries of [[{key:'local-projects',value:Object.values(localProjects)},...good.slice(1)],
+      [...good,good[0]], [...good,good[1]],good.slice(0,2),good.slice(1),[good[0],good[2]],
+      [...good,good[2]],[...good.slice(0,2),{...good[2],value:[THREAD_A]}]]){
+    const {page,api}=managedPage();
+    let requests=0;
+    page.electronBridge.sendMessageFromView=()=>requests++;
+    page.__smartShadowManagedSidebar.read=async()=>({documentEpoch:'epoch-a',globalStateEntries:entries});
+    const guard=api.autoInstall(page);
+    await assert.rejects(guard.initialize());
+    assert.equal(requests,0);
+    assert.equal(guard.diagnostics().baselineVerified,false);
+    guard.dispose();
+  }
+});
+
+test('bootstrap from another document cannot be adopted after navigation or reattachment',async()=>{
+  for(const change of ['documentEpoch','windowId','targetId','pagehide','replaceBridge','replaceReader','replaceRead','staleData','missingEpoch']){
+    const {page,events,api}=managedPage();
+    let requests=0;
+    page.electronBridge.sendMessageFromView=()=>requests++;
+    page.__smartShadowManagedSidebar.read=async()=>{
+      if(change==='pagehide')events.pagehide();
+      else if(change==='replaceBridge')page.electronBridge={...page.electronBridge};
+      else if(change==='replaceReader')page.__smartShadowManagedSidebar={...page.__smartShadowManagedSidebar};
+      else if(change==='replaceRead')page.__smartShadowManagedSidebar.read=async()=>null;
+      else if(!['staleData','missingEpoch'].includes(change))page.__smartShadowCodexWindowRole[change]='changed';
+      return {documentEpoch:change==='missingEpoch'?undefined:change==='staleData'?'epoch-b':'epoch-a',globalStateEntries:[
+        {key:'local-projects',value:localProjects},
+        {key:'thread-project-assignments',value:{}},
+        {key:'projectless-thread-ids',value:[]},
+      ]};
+    };
+    const guard=api.autoInstall(page);
+    await assert.rejects(guard.initialize(),/binding changed|document changed/);
+    assert.equal(requests,0);
+    assert.equal(guard.diagnostics().baselineVerified,false);
+    guard.dispose();
+  }
+});
+
+test('same-document sidebar baseline with one mapping becomes ready without touching a thread',async()=>{
+  const {page,api}=managedPage();
+  const requests=[];
+  page.__smartShadowManagedSidebar.read=async()=>({
+    documentEpoch:'epoch-a',globalStateEntries:[
+      {key:'local-projects',value:localProjects},
+      {key:'thread-project-assignments',value:{[THREAD_A]:{projectKind:'local',projectId:CABINET_LOCAL}}},
+      {key:'projectless-thread-ids',value:[THREAD_B]},
+    ],
+  });
+  page.electronBridge.sendMessageFromView=({request})=>{
+    requests.push(request.method);
+    throw new Error('mcp-request is not implemented in Electron');
+  };
+  const guard=api.autoInstall(page);
+  await guard.initialize();
+  await guard.tick();
+  assert.equal(guard.diagnostics().baselineVerified,true);
+  assert.equal(guard.diagnostics().phase,'ready');
+  assert.deepEqual(requests,[]);
+  guard.dispose();
+});
+
+
+test('refresh requires a freshly signed dictionary from the new document',async()=>{
+  const entries=[
+    {key:'local-projects',value:{sample:{rootPaths:['/demo']}}},
+    {key:'thread-project-assignments',value:{[THREAD_A]:{projectKind:'local',projectId:'sample'}}},
+    {key:'projectless-thread-ids',value:[THREAD_B]},
+  ];
+  const requests=[];
+  async function start(epoch,signature){
+    const {page,events,api}=managedPage(epoch);
+    page.__smartShadowManagedSidebar=Object.freeze({
+      async read(){
+        assert.equal(this,page.__smartShadowManagedSidebar);
+        return {documentEpoch:signature,globalStateEntries:entries};
+      }
+    });
+    page.electronBridge.sendMessageFromView=({request})=>{
+      requests.push(request.method);
+      throw new Error('mcp-request is not implemented in Electron');
+    };
+    return {guard:api.autoInstall(page),events};
+  }
+  const first=await start('epoch-a','epoch-a');
+  await first.guard.initialize();
+  assert.equal(first.guard.diagnostics().phase,'ready');
+  first.events.pagehide();
+  assert.equal(first.guard.diagnostics().phase,'blocked');
+  const stale=await start('epoch-b','epoch-a');
+  await assert.rejects(stale.guard.initialize(),/sidebar document changed/);
+  assert.equal(stale.guard.diagnostics().baselineVerified,false);
+  const fresh=await start('epoch-b','epoch-b');
+  await fresh.guard.initialize();
+  assert.equal(fresh.guard.diagnostics().phase,'ready');
+  assert.equal(fresh.guard.status().baselineCount,2);
+  assert.deepEqual(requests,[]);
+  for(const item of [first,stale,fresh])item.guard.dispose();
+});
+
+test('mixed sidebar preserves remote and orphan assignments without granting message access',async()=>{
+  const none='00000000-0000-0000-0000-000000000004';
+  const entries=[
+    {key:'local-projects',value:{sample:{rootPaths:['/demo']}}},
+    {key:'thread-project-assignments',value:{
+      [THREAD_A]:{projectKind:'local',projectId:'sample'},
+      [THREAD_B]:{projectKind:'remote',projectId:'sample'},
+      [THREAD_C]:{projectKind:'local',projectId:'missing'},
+    }},
+    {key:'projectless-thread-ids',value:[none]},
+  ];
+  const snapshot=structuredClone(entries);
+  const parsed=projectPersistence.baselineFromBootstrap({globalStateEntries:entries});
+  assert.deepEqual([...parsed.excluded],[THREAD_B,THREAD_C]);
+  assert.deepEqual([...parsed.baseline],[[THREAD_A,'sample'],[none,null]]);
+  const policy={
+    subject:'sample',windowBindingId:'fixture-supervisor-specialist',paused:false,
+    generation:'1',documentEpoch:'epoch-a',projectId:'server',roleId:'supervisor-specialist',
+    targetRole:'manager',messagesEnabled:true,grants:['codex-use/message.enqueue','codex-use/message.result'],
+  };
+  const {page,api}=managedPage('epoch-a',{current:()=>policy});
+  const containerRows=container('sample',[row(THREAD_A),row(THREAD_B),row(THREAD_C)]);
+  page.document.querySelectorAll=sidebar([containerRows]).querySelectorAll;
+  page.__smartShadowManagedSidebar.read=async()=>({documentEpoch:'epoch-a',globalStateEntries:entries});
+  const requests=[];
+  page.electronBridge.sendMessageFromView=({request})=>{
+    requests.push(request.method);
+    throw new Error('mcp-request is not implemented in Electron');
+  };
+  const guard=api.autoInstall(page);
+  await guard.initialize();
+  await guard.tick();
+  assert.equal(guard.diagnostics().phase,'ready');
+  assert.equal(guard.diagnostics().excludedCount,2);
+  assert.equal(guard.status().observed,1);
+  for(const id of [THREAD_A,THREAD_B,THREAD_C,none]){
+    policy.managerThreadId=id;
+    policy.threadIds=[id];
+    const context=structuredClone(policy);
+    assert.equal(page.__codexUse.discover(context).length,0);
+    const result=await page.__codexUse.call(context,{
+      module:'codex-use',tool:'message.enqueue',arguments:{threadId:id,message:'sample'},requestId:'check',
+    });
+    assert.equal(result.state,'denied');
+  }
+  assert.equal(guard.canTarget(THREAD_A,'different'),false);
+  assert.deepEqual(requests,[]);
+  assert.deepEqual(entries,snapshot);
+  const overlapping=structuredClone(entries);
+  overlapping[2].value.push(THREAD_B);
+  assert.equal(projectPersistence.baselineFromBootstrap({globalStateEntries:overlapping}).status,'unknown');
+  guard.dispose();
+});
+
+test('an assignment that becomes remote during a thread read cannot be written',async()=>{
+  const assignments={};
+  const writes=[];
+  const guard=createProjectPersistenceGuard({
+    sidebarDocument:sidebar([container(CABINET_LOCAL,[row(THREAD_A)])]),
+    bootstrap:async()=>({globalStateEntries:[
+      {key:'local-projects',value:localProjects},
+      {key:'thread-project-assignments',value:assignments},
+      {key:'projectless-thread-ids',value:[]},
+    ]}),
+    request:async(method,params)=>{
+      if(method==='project/list')return {data:serverProjects,nextCursor:null};
+      if(method==='thread/read'){
+        assignments[THREAD_A]={projectKind:'remote',projectId:'remote-project'};
+        return {thread:{id:params.threadId,projectId:null}};
+      }
+      writes.push(method);
+    },
+    setIntervalFn:()=>null,MutationObserverClass:null,
+  });
+  guard.start();
+  await guard.initialize();
+  await guard.tick();
+  assert.equal(guard.diagnostics().excludedCount,1);
+  assert.equal(guard.canTarget(THREAD_A,CABINET_SERVER),false);
+  assert.deepEqual(writes,[]);
+  guard.dispose();
+});
+
+
+test('managed initialization shares one delayed read and never polls or infers a server ID',async()=>{
+  const {page,timers,api,install}=managedPage();
+  let resolveRead,reads=0;
+  delete page.electronBridge;
+  delete page.MutationObserver;
+  page.__smartShadowManagedSidebar.read=()=>new Promise(resolve=>{reads++;resolveRead=resolve;});
+  const data={documentEpoch:'epoch-a',globalStateEntries:[
+    {key:'local-projects',value:{sample:{rootPaths:['/demo']}}},
+    {key:'thread-project-assignments',value:{[THREAD_A]:{projectKind:'local',projectId:'sample'}}},
+    {key:'projectless-thread-ids',value:[]},
+  ]};
+  const first=api.autoInstall(page);
+  const pending=first.initialize();
+  assert.equal(first.diagnostics().phase,'initializing');
+  assert.equal(reads,1);
+  const releaseOld=resolveRead;
+  install();
+  const guard=page.__codexPlusProjectPersistence;
+  releaseOld(data);
+  await assert.rejects(pending,/disposed/);
+  assert.equal(guard.diagnostics().phase,'initializing');
+  resolveRead(data);
+  await Promise.all([guard.initialize(),guard.tick(),guard.tick()]);
+  assert.equal(guard.diagnostics().phase,'ready');
+  assert.equal(guard.diagnostics().serverMappingVerified,false);
+  assert.equal(guard.canTarget(THREAD_A,'sample'),false);
+  page.document.querySelectorAll=sidebar([container('other',[row(THREAD_A)])]).querySelectorAll;
+  assert.equal(guard.diagnostics().phase,'partial');
+  assert.equal(guard.diagnostics().unresolved,1);
+  page.document.querySelectorAll=sidebar([container('sample',[row(THREAD_A)])]).querySelectorAll;
+  assert.equal(guard.status().observed,1);
+  assert.equal(guard.diagnostics().phase,'ready');
+  assert.equal(guard.status().written,0);
+  assert.equal(reads,2);
+  assert.equal(timers.size,0);
+  guard.dispose();
+});
+
+test('rejected host snapshot stays blocked without resubmitting on inspection',async()=>{
+  const {page,timers,api}=managedPage();
+  let reads=0;
+  page.__smartShadowManagedSidebar.read=async()=>{reads++;throw new Error('unavailable');};
+  const guard=api.autoInstall(page);
+  await assert.rejects(guard.initialize(),/unavailable/);
+  await assert.rejects(guard.tick(),/unavailable/);
+  assert.equal(guard.diagnostics().phase,'blocked');
+  assert.equal(reads,1);
+  assert.equal(timers.size,0);
   guard.dispose();
 });

@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 SCHEMA = "smart-shadow.managed-codex-host/v1"
-ROLES = ("secretary-office", "supervisor-specialist")
+ROLE = "supervisor-specialist"
 HOST_RECORD = (
     Path.home()
     / "Library/Application Support/SmartShadow/codex-window/host.json"
@@ -29,12 +29,12 @@ def read_host():
     try:
         raw = HOST_RECORD.read_text(encoding="utf-8")
         record = json.loads(raw)
-    except Exception as error:
-        fail("无法读取受管宿主 host.json: " + str(error))
-    if record.get("schema") != SCHEMA:
+    except (OSError, ValueError):
+        fail("无法读取受管宿主 host.json")
+    if not isinstance(record, dict) or record.get("schema") != SCHEMA:
         fail("受管宿主 host.json schema 不符")
     port = record.get("port")
-    if not isinstance(port, int) or not 1 <= port <= 65535:
+    if type(port) is not int or not 1 <= port <= 65535:
         fail("受管宿主端口无效")
     endpoint = record.get("endpoint")
     if not isinstance(endpoint, str):
@@ -47,61 +47,73 @@ def read_host():
     nonce = record.get("nonce")
     if not isinstance(nonce, str) or not nonce.strip():
         fail("受管宿主 nonce 无效")
-    return port, nonce.strip()
-
-
-def targets(port, nonce):
+    pid = record.get("pid")
+    if type(pid) is not int or pid <= 0:
+        fail("受管宿主进程未核实")
     try:
-        with urllib.request.urlopen(
-            f"http://127.0.0.1:{port}/json/list", timeout=2
-        ) as response:
+        os.kill(pid, 0)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=2) as response:
+            browser = urlparse(json.load(response)["webSocketDebuggerUrl"])
+    except (OSError, KeyError, ValueError, TypeError):
+        fail("无法核实受管宿主会话")
+    if (browser.scheme != "ws" or browser.hostname not in {"localhost", "127.0.0.1"}
+            or browser.port != port or not parsed.path.startswith("/devtools/browser/")
+            or browser.path != parsed.path):
+        fail("受管宿主会话不匹配")
+    return record
+
+
+def target(record):
+    port = record["port"]
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2) as response:
             values = json.load(response)
-    except Exception as error:
-        fail("无法读取受管页面 target 列表: " + str(error))
-    main_pages = [
-        item
-        for item in values
-        if item.get("type") == "page"
-        and isinstance(item.get("url"), str)
-        and item["url"].startswith("app://-/index.html")
-    ]
-    if len(main_pages) != len(ROLES):
-        fail(f"受管主页面必须恰好为 {len(ROLES)} 个")
+    except (OSError, ValueError):
+        fail("无法读取受管页面 target 列表")
+    if not isinstance(values, list) or not all(isinstance(row, dict) for row in values):
+        fail("受管页面清单无效")
+    pages = [item for item in values if item.get("type") == "page" and
+             str(item.get("url")).startswith("app://-/index.html")]
+    if len(pages) != 1:
+        fail(f"受管主页面必须恰好为 1 个，实际 {len(pages)} 个")
+    page = pages[0]
+    url = urlparse(page["url"])
+    params = parse_qs(url.query, keep_blank_values=True)
+    if ((url.scheme, url.netloc, url.path) != ("app", "-", "/index.html")
+            or params.get("smart-shadow.managed-codex-role") != [ROLE]
+            or params.get("smart-shadow.managed-codex-nonce") != [record["nonce"]]):
+        fail("受管主页面角色或 nonce 参数无效")
+    identity = record.get("managedPage")
+    if not isinstance(identity, dict) or not all(
+        isinstance(identity.get(k), str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", identity[k])
+        for k in ("targetId", "windowId", "documentEpoch")
+    ):
+        fail("宿主未确认目标、窗口或文档代次")
+    socket_url = page.get("webSocketDebuggerUrl")
+    if not isinstance(socket_url, str):
+        fail("受管页面连接缺失")
+    ws = urlparse(socket_url)
+    if (page.get("id") != identity["targetId"] or ws.scheme != "ws"
+            or ws.hostname not in {"localhost", "127.0.0.1"} or ws.port != port
+            or ws.path != "/devtools/page/" + identity["targetId"]):
+        fail("受管页面目标与宿主或连接不一致")
+    return socket_url
 
-    by_role = {}
-    for item in main_pages:
-        page_url = urlparse(item["url"])
-        query = parse_qs(page_url.query)
-        role_values = query.get("smart-shadow.managed-codex-role", [])
-        nonce_values = query.get("smart-shadow.managed-codex-nonce", [])
-        if (
-            page_url.scheme != "app"
-            or page_url.netloc != "-"
-            or page_url.path != "/index.html"
-            or len(role_values) != 1
-            or role_values[0] not in ROLES
-            or nonce_values != [nonce]
-        ):
-            fail("受管主页面角色或 nonce 参数无效")
-        role = role_values[0]
-        if role in by_role:
-            fail(f"受管主页面角色重复: {role}")
 
-        websocket = item.get("webSocketDebuggerUrl")
-        if not isinstance(websocket, str):
-            fail(f"受管主页面 WebSocket 地址无效: {role}")
-        parsed = urlparse(websocket)
-        if (
-            parsed.scheme != "ws" or
-            parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or
-            parsed.port != port
-        ):
-            fail(f"受管主页面 WebSocket 地址无效: {role}")
-        by_role[role] = websocket
-
-    if set(by_role) != set(ROLES):
-        fail("受管主页面角色不完整")
-    return [(role, by_role[role]) for role in ROLES]
+def artifact():
+    root = Path(os.environ.get("CODEX_PLUS_SKILL_ROOT", Path.home()/".agents/skills/codex-plus"))
+    try:
+        manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        if (manifest.get("schema") != "smart-shadow.codex-plus-skill/v1"
+                or manifest.get("name") != "Codex Plus"
+                or manifest.get("source") != "felixlark/codex-plus skill/runtime"
+                or manifest.get("runtime") != "runtime/codex-plus.bundle.js"
+                or not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", manifest.get("version", ""))):
+            fail("插件清单来源无效")
+        digest = hashlib.sha256((root / manifest["runtime"]).read_bytes()).hexdigest()
+        return manifest["version"], digest
+    except (OSError, TypeError, ValueError, AttributeError):
+        fail("无法核实已安装插件清单和制品")
 
 
 def send_frame(socket, payload):
@@ -164,7 +176,10 @@ def evaluate(websocket, expression):
         socket.sendall(request.encode("ascii"))
         response = b""
         while b"\r\n\r\n" not in response:
-            response += socket.recv(4096)
+            chunk = socket.recv(4096)
+            if not chunk:
+                fail("CDP 握手中断")
+            response += chunk
         if b" 101 " not in response.split(b"\r\n", 1)[0]:
             fail("CDP WebSocket 握手失败")
         send_frame(
@@ -193,40 +208,70 @@ def evaluate(websocket, expression):
         socket.close()
 
 
+PROBE = """(() => {
+  const status = globalThis.__codexPlusSkill?.status?.();
+  const role = globalThis.__smartShadowCodexWindowRole ?? globalThis.__smartShadowWindowRole;
+  const page = status?.managedPage;
+  const persistence = status?.projectPersistence;
+  return {
+    loaded: document.readyState === "complete",
+    bridge: typeof globalThis.electronBridge?.sendMessageFromView === "function",
+    bootstrap: typeof globalThis.__smartShadowManagedSidebar?.read === "function",
+    installed: status?.installed === true, active: status?.phase === "ready", version: status?.version,
+    role: document.documentElement.dataset.codexPlusWindowRole,
+    bound: role?.schemaVersion === 1 && !!page && role.roleId === "supervisor-specialist" &&
+      role.roleId === status?.windowRole?.roleId &&
+      role.windowBindingId === status.windowRole.windowBindingId &&
+      ["targetId","windowId","documentEpoch","windowBindingId","bundleSHA256"]
+        .every(k => role[k] === page[k]),
+    page,
+    baseline: persistence?.baselineVerified === true,
+    ready: persistence?.phase === "ready" && persistence.unresolved === 0
+  };
+})()"""
+
+
 def main():
     if len(sys.argv) != 2:
-        fail("用法: codex-plus-reload-status.py <expected_version>")
+        fail("用法: codex-plus-reload-status.py <expected_version> | --diagnose")
     expected = sys.argv[1]
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", expected):
-        fail("安装清单版本格式无效")
-    port, nonce = read_host()
-    role_pages = targets(port, nonce)
-    versions = {}
-    for role, websocket in role_pages:
-        status = evaluate(
-            websocket,
-            "globalThis.__codexPlusSkill?.status?.() ?? null",
-        )
-        if not isinstance(status, dict):
-            fail(f"{role} 页面未返回 Codex Plus 状态")
-        if status.get("installed") is not True:
-            fail(f"{role} 页面 Codex Plus 未安装")
-        window_role = status.get("windowRole")
-        if (
-            not isinstance(window_role, dict)
-            or window_role.get("roleId") != role
-            or window_role.get("windowBindingId") != f"{nonce}-{role}"
-        ):
-            fail(f"{role} 页面角色绑定不一致")
-        versions[role] = status.get("version")
-    if any(version != expected for version in versions.values()):
-        summary = ", ".join(
-            f"{role}={versions.get(role) or 'unknown'}"
-            for role in ROLES
-        )
-        fail(f"角色页面版本与安装清单不一致: {summary}")
-    print(f"Codex Plus {expected} 已重载")
+    diagnose = expected == "--diagnose"
+    record = read_host()
+    ws = target(record)
+    version, digest = artifact()
+    if not diagnose and expected != version:
+        fail("期望版本与安装清单不一致")
+    proof = record["managedPage"]
+    identity = {k: proof[k] for k in ("targetId", "windowId", "documentEpoch")}
+    identity.update(windowBindingId=record["nonce"]+"-"+ROLE, bundleSHA256=digest)
+    if proof.get("bundleSHA256") != digest:
+        fail("宿主加载制品与安装文件不一致")
+    for sample in range(2):
+        result = evaluate(ws, PROBE)
+        if not isinstance(result, dict):
+            fail("页面未返回可核实状态")
+        fields = ("loaded", "bridge", "installed", "active", "bound", "bootstrap", "baseline", "ready")
+        flags = {key: result.get(key) is True for key in fields}
+        matched = result.get("role") == ROLE and result.get("page") == identity
+        if diagnose and (sample or not all(flags.values()) or not matched or result.get("version") != version):
+            print(json.dumps(dict(flags, identityMatched=matched, versionMatched=result.get("version")==version)))
+        if not matched or not flags["bound"]:
+            fail("受管页面、窗口或文档代次不一致")
+        if not flags["loaded"] or not flags["installed"] or not flags["active"] or result.get("version") != version:
+            fail("运行时未加载或版本与安装清单不一致")
+        if not flags["bridge"] or not flags["bootstrap"]:
+            fail("专员页面侧栏初始化能力或消息桥缺失")
+        if not flags["baseline"] or not flags["ready"]:
+            fail("侧栏授权基线或项目映射未核实")
+        latest = read_host()
+        if latest != record or target(latest) != ws or artifact() != (version, digest):
+            fail("检查期间宿主、页面或制品变化")
+    if not diagnose:
+        print(f"Codex Plus {version} 已重载")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, TypeError, OSError, OverflowError, AttributeError):
+        fail("受管页面检查失败，无法确认当前绑定")

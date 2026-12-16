@@ -178,6 +178,9 @@
   function normalizeWindowRole(value) {
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
     const {schemaVersion, roleId, windowBindingId} = value;
+    if (typeof managedIdentity !== "undefined" && managedIdentity &&
+        (!managedIdentityCurrent() || roleId !== "supervisor-specialist" ||
+         windowBindingId !== managedIdentity.windowBindingId)) return null;
     if (schemaVersion !== WINDOW_ROLE_SCHEMA) return null;
     if (!Object.hasOwn(WINDOW_ROLE_IDS, roleId)) return null;
     if (typeof windowBindingId !== "string" || !windowBindingId.trim()) {
@@ -1287,7 +1290,9 @@
 
   async function sidebarBootstrap() {
     return Promise.resolve()
-      .then(() => globalThis.electronBridge?.getInitialSidebarBootstrap?.())
+      .then(() => typeof managedIdentity !== "undefined" && managedIdentity
+        ? readManagedSidebar()
+        : globalThis.electronBridge?.getInitialSidebarBootstrap?.())
       .catch(() => null);
   }
 
@@ -1575,6 +1580,7 @@
   }
 
   function appServerRequest(method, params) {
+    if (globalThis.location?.protocol === "app:") return Promise.reject(new Error("managed page is read-only"));
     const bridge = globalThis.electronBridge;
     if (typeof bridge?.sendMessageFromView !== "function") {
       return Promise.reject(new Error("Codex 页面接口不可用"));
@@ -3281,6 +3287,9 @@
           ),
         projectOrder:
           globalThis.__codexPlusProjectOrder?.status?.() ?? null,
+        managedPage: typeof managedIdentity !== "undefined" && managedIdentity &&
+          managedIdentityCurrent() ? managedIdentity : null,
+        projectPersistence: globalThis.__codexPlusProjectPersistenceFactory?.diagnostics?.() ?? null,
         supervisorRelay:
           globalThis.__codexPlusSupervisorRelay?.status?.() ?? null,
         pinProjectBoard:

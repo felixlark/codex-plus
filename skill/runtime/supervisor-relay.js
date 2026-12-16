@@ -224,6 +224,7 @@
   }
 
   function appServerRequest(method, params) {
+    if (globalThis.location?.protocol === "app:") return Promise.reject(new Error("managed page is read-only"));
     if (disposed) {
       return Promise.reject(new Error("runtime_disposed"));
     }
@@ -1022,15 +1023,16 @@
     return true;
   }
 
-  function injectText(editor, text) {
+  function injectText(editor, text, canWrite) {
     const bridge = composerBridge(editor);
     if (typeof bridge?.controller?.setText === "function") {
       bridge.controller.setInputActive?.(true);
+      if (canWrite && !canWrite()) return false;
       bridge.controller.setText(text);
       return true;
     }
     editor.focus({preventScroll: true});
-    if (!moveCaretToEnd(editor)) return false;
+    if (!moveCaretToEnd(editor) || (canWrite && !canWrite())) return false;
     document.execCommand("insertText", false, text);
     return true;
   }
@@ -1120,6 +1122,11 @@
     });
   }
 
+  function sidebarAllowsTarget(id, projectId) {
+    if (globalThis.location?.protocol !== "app:") return true;
+    return globalThis.__codexPlusProjectPersistence?.canTarget?.(id, projectId) === true;
+  }
+
   async function deliverLocked(payload, digest, payloadHash) {
     let ledgerWritten = false;
     let messageDelivered = false;
@@ -1156,6 +1163,8 @@
       });
     }
 
+    const stillLocal = () => sidebarAllowsTarget(payload.targetThreadID, identity.project?.id);
+    if (!stillLocal()) return makeResult("blocked", payload, digest, {error: "sidebar_target_unverified"});
     const ui = await captureUIState();
     if (ui.error) {
       return makeResult("blocked", payload, digest, {error: ui.error});
@@ -1248,7 +1257,7 @@
       }
 
       const text = taskText(payload, marker);
-      if (!injectText(editor, text)) {
+      if (!stillLocal() || !injectText(editor, text, stillLocal)) {
         return makeResult("unknown", payload, digest, {
           error: "composer_injection_unconfirmed",
           receipt: {
@@ -1317,7 +1326,7 @@
         });
       }
       if (
-        !composerIsCurrent(payload.targetThreadID, root, editor) ||
+        !stillLocal() || !composerIsCurrent(payload.targetThreadID, root, editor) ||
         !sameEditorText(editorText(editor), text)
       ) {
         const replaced = !composerIsCurrent(
@@ -1510,6 +1519,314 @@
     }
   }
 
+  // Only the local host supplies this context. Never derive grants from wire arguments.
+  const MODULE = "codex-use";
+  const token = {type: "string", pattern: "^[A-Za-z0-9._:-]{1,128}$"};
+  const threadId = {type: "string", pattern: "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$"};
+  const message = {type: "string", minLength: 1, maxLength: 8000};
+  const inputs = new Map([
+    ["thread.list", {}],
+    ["thread.read", {threadId}],
+    ["message.enqueue", {threadId, message}],
+    ["message.result", {threadId, enqueueId: token}],
+  ]);
+
+  function exactFields(value, fields) {
+    return value && typeof value === "object" && !Array.isArray(value) &&
+      Object.keys(value).length === fields.length &&
+      fields.every(field => Object.hasOwn(value, field));
+  }
+
+  function validString(value, schema) {
+    return typeof value === "string" && value.trim().length > 0 &&
+      (!schema.pattern || new RegExp(schema.pattern, "u").test(value)) &&
+      (!schema.maxLength || value.length <= schema.maxLength);
+  }
+
+  // The local host installs this fixed, synchronous reader before loading the bundle.
+  // Never accept a policy reader or turn binding from the incoming request.
+  const authority = globalThis.__smartShadowCodexUseAuthority;
+  const attachedDocument = globalThis.document;
+  let detached = false;
+  function detachGateway() { detached = true; }
+  globalThis.addEventListener?.("pagehide", detachGateway, {once: true});
+
+  function currentPolicy() {
+    if (disposed || detached || globalThis.document !== attachedDocument) return null;
+    if (typeof managedIdentity !== "undefined" && managedIdentity && !managedIdentityCurrent()) return null;
+    try {
+      if (authority && authority === globalThis.__smartShadowCodexUseAuthority) {
+        return authority.current();
+      }
+    } catch {
+      // Missing or disconnected host.
+    }
+    return null;
+  }
+
+  function allowed(context, tool, policy = currentPolicy()) {
+    if (!policy || !context || !validString(policy.documentEpoch, token) ||
+        (typeof managedIdentity !== "undefined" && managedIdentity &&
+          policy.documentEpoch !== managedIdentity.documentEpoch) ||
+        context.documentEpoch !== policy.documentEpoch || context.generation !== policy.generation ||
+        context.projectId !== policy.projectId ||
+        policy.paused !== false || policy.roleId !== "supervisor-specialist" ||
+        !validString(policy.projectId, token) || !validString(policy.generation, token) ||
+        context?.subject !== policy.subject || context.windowBindingId !== policy.windowBindingId ||
+        !Array.isArray(policy.grants) || !policy.grants.includes(MODULE + "/" + tool) ||
+        !Array.isArray(policy.threadIds) || !Array.isArray(context.threadIds) ||
+        !context.threadIds.every(id => policy.threadIds.includes(id))) return false;
+    if (disposed || context?.paused !== false || !validString(context.subject, token) ||
+        !validString(context.windowBindingId, token) ||
+        !Array.isArray(context.grants) || !context.grants.includes(MODULE + "/" + tool) ||
+        !Array.isArray(context.threadIds) || !context.threadIds.length ||
+        !context.threadIds.every(id => validString(id, threadId))) return false;
+    // The page role is shared by managers and specialists. Only the host can
+    // attest to the current manager for this project. Never infer it from a row.
+    if (tool.startsWith("message.") && (
+        policy.messagesEnabled !== true || policy.targetRole !== "manager" ||
+        !validString(policy.managerThreadId, threadId) ||
+        policy.threadIds.length !== 1 || policy.threadIds[0] !== policy.managerThreadId ||
+        context.threadIds.length !== 1 || context.threadIds[0] !== policy.managerThreadId ||
+        !sidebarAllowsTarget(policy.managerThreadId, policy.projectId)
+    )) return false;
+    const role = globalThis.__smartShadowCodexWindowRole;
+    return role?.schemaVersion === 1 && role.roleId === "supervisor-specialist" &&
+      role.windowBindingId === context.windowBindingId &&
+      document.documentElement.dataset.codexPlusWindowRole === role.roleId;
+  }
+
+  function discover(context) {
+    const result = [];
+    for (const [tool, properties] of inputs) {
+      if (!allowed(context, tool)) continue;
+      result.push({
+        module: MODULE, tool, write: tool === "message.enqueue",
+        inputSchema: {type: "object", properties, required: Object.keys(properties),
+          additionalProperties: false},
+        outputSchema: {type: "object", required: ["state"], additionalProperties: false,
+          properties: {state: {type: "string"}, threadId,
+            threadIds: {type: "array", items: threadId}, turnCount: {type: "integer"},
+            result: {type: "string"}, truncated: {type: "boolean"}}},
+      });
+    }
+    const live = currentPolicy();
+    return live && result.every(item => allowed(context, item.tool, live))
+      ? structuredClone(result) : [];
+  }
+
+  function targetArea(id) {
+    const current = currentConversationID();
+    if (current.error || current.threadID !== id) return null;
+    const {area} = mainFocusArea();
+    const {root, marker} = composerRoot(id);
+    const raw = marker?.getAttribute("data-above-composer-conversation-id");
+    if (raw !== id && raw !== "local:" + id) return null;
+    return area && root && area.contains(root) ? area : null;
+  }
+
+  function receiptNode(area, marker) {
+    const nodes = [...area.querySelectorAll(
+      '[role="group"][aria-label^="Preview queued message"],[data-user-message-bubble]'
+    )].filter(node => node.textContent.includes(marker));
+    return nodes.length === 1 ? nodes[0] : null;
+  }
+
+  async function receiptState(area, record, enqueueId, includeResult, current, key, raw) {
+    const unknown = {state: "unknown"};
+    const marker = "[[cu:" + record.markerId + "]]";
+    const node = receiptNode(area, marker);
+    const text = node?.textContent;
+    if (!text?.startsWith(marker + "\n")) return unknown;
+    const body = text.slice(marker.length + 1);
+    const digest = await sha256(JSON.stringify([record.threadId, body]));
+    // Re-evaluate the same evidence after releasing the Web Lock. Never carry
+    // assistant text across an async boundary.
+    function inspect(expectedRaw, disclose = false) {
+      const policy = current();
+      if (!policy || targetArea(record.threadId) !== area || localStorage.getItem(key) !== expectedRaw ||
+          digest !== record.digest || receiptNode(area, marker) !== node || node.textContent !== text) {
+        return unknown;
+      }
+      if (!node.matches("[data-user-message-bubble]")) {
+        return record.turnId ? unknown : {state: "queued"};
+      }
+      const turn = node.closest("[data-content-search-turn-key]");
+      const turnId = turn?.getAttribute("data-content-search-turn-key");
+      if (!validString(turnId, token) || !area.contains(turn) ||
+          [...area.querySelectorAll("[data-content-search-turn-key]")]
+            .filter(item => item.getAttribute("data-content-search-turn-key") === turnId).length !== 1 ||
+          turn.querySelectorAll("[data-user-message-bubble]").length !== 1 ||
+          (record.turnId && turnId !== record.turnId) || !Array.isArray(policy.bindings)) return unknown;
+      // A marker alone can be copied. Require a one-to-one mapping in the host ledger.
+      const bindings = policy.bindings.filter(item => item.enqueueId === enqueueId ||
+        item.markerId === record.markerId || item.turnId === turnId);
+      const binding = bindings[0];
+      if (bindings.length !== 1 || binding.enqueueId !== enqueueId ||
+          binding.markerId !== record.markerId || binding.digest !== digest ||
+          binding.threadId !== record.threadId || binding.turnId !== turnId) return unknown;
+      if (!record.turnId) {
+        record.turnId = turnId;
+        localStorage.setItem(key, JSON.stringify(record));
+      }
+      const status = turn.getAttribute("data-turn-status");
+      if (status === "failed" || status === "interrupted") return {state: status};
+      const output = turn.querySelectorAll("[data-response-update-item]");
+      if (status !== "completed") return {state: output.length ? "executing" : "consumed"};
+      if (!includeResult) return {state: "completed"};
+      const answers = [...output].filter(item => item.matches('[data-conversation-role="assistant"]'));
+      const answer = answers[0];
+      if (answers.length !== 1 || answer.closest("[data-content-search-turn-key]") !== turn ||
+          answer.closest("[data-user-message-bubble]") || !answer.innerText.trim() ||
+          !validString(binding.responseId, token) ||
+          answer.getAttribute("data-response-update-item") !== binding.responseId) return unknown;
+      if (!disclose) return {state: "completed"};
+      const result = answer.innerText;
+      return {state: "completed", result: result.slice(0, 8000), truncated: result.length > 8000};
+    }
+    const first = inspect(raw);
+    if (!includeResult || first.state === "unknown") return first;
+    const expectedRaw = JSON.stringify(record);
+    const initialState = first.state;
+    return () => {
+      const final = inspect(expectedRaw, true);
+      return final.state === initialState ? final : unknown;
+    };
+  }
+
+  function queueButton(root, requireEnabled = true) {
+    const buttons = [...root.querySelectorAll(
+      'button[aria-label="Queue message"],button[aria-label="加入队列"]'
+    )].filter(button => visible(button) && (!requireEnabled || (!button.disabled &&
+      button.getAttribute("aria-disabled") !== "true")));
+    return buttons.length === 1 ? buttons[0] : null;
+  }
+
+  async function gatewayMessage(context, tool, args, requestId, current) {
+    const policy = current();
+    if (!policy) return {state: "denied"};
+    const id = args.threadId;
+    const writing = tool === "message.enqueue";
+    const operation = await sha256(JSON.stringify([
+      MODULE, context.subject, writing ? requestId : args.enqueueId,
+    ]));
+    // Keep the key stable across navigation so a new document cannot resend.
+    const key = "codex-use.receipt.v1." + operation;
+    const scopeDigest = await sha256(JSON.stringify([
+      policy.projectId, policy.windowBindingId, policy.generation, policy.documentEpoch,
+    ]));
+
+    const digest = writing ? await sha256(JSON.stringify([id, args.message])) : null;
+    if (!current()) return {state: "denied"};
+    const area = targetArea(id);
+    if (!area) return {state: "target_mismatch"};
+    const raw = localStorage.getItem(key);
+    if (raw !== null) {
+      const record = JSON.parse(raw);
+      if (record.threadId !== id || (writing && record.digest !== digest)) {
+        return {state: "conflict"};
+      }
+      if (!/^[a-f0-9]{64}$/u.test(record.markerId) ||
+          record.projectId !== policy.projectId || record.scopeDigest !== scopeDigest) return {state: "unknown"};
+      return receiptState(area, record, writing ? requestId : args.enqueueId, !writing, current, key, raw);
+    }
+    if (!writing) return {state: "unknown"};
+    const {editor, root} = editorFor(id);
+    if (!editor?.isContentEditable || !queueButton(root, false)) return {state: "queue_unavailable"};
+    if (hasDraft(editor, root).draft || normalizedEditorText(editorText(editor))) {
+      return {state: "draft"};
+    }
+    const markerId = crypto.randomUUID().replaceAll("-", "") +
+      crypto.randomUUID().replaceAll("-", "");
+    const marker = "[[cu:" + markerId + "]]";
+    const text = marker + "\n" + args.message;
+    const entry = {threadId: id, digest, markerId, scopeDigest, projectId: policy.projectId};
+    const record = JSON.stringify(entry);
+    // Persist before touching the composer. An interrupted attempt is reconciled only.
+    localStorage.setItem(key, record);
+    if (localStorage.getItem(key) !== record) return {state: "unknown"};
+    let submitted = false;
+    try {
+      if (!current() || targetArea(id) !== area || !composerIsCurrent(id, root, editor) ||
+          hasDraft(editor, root).draft) return {state: "denied"};
+      const canWrite = () => current() && targetArea(id) === area &&
+        composerIsCurrent(id, root, editor) && !hasDraft(editor, root).draft;
+      if (!injectText(editor, text, canWrite)) return {state: "unknown"};
+      const button = await waitFor(() => queueButton(root), 1000);
+      if (!button || localStorage.getItem(key) !== record ||
+          targetArea(id) !== area || queueButton(root) !== button ||
+          !composerIsCurrent(id, root, editor) || root.querySelector(ATTACHMENT_SELECTOR) ||
+          editorText(editor) !== text) return {state: "unknown"};
+      if (!current()) return {state: "denied"};
+      submitted = true;
+      button.click();
+      const receipt = await waitFor(() => {
+        if (!current() || targetArea(id) !== area) return {state: "unknown"};
+        if (!receiptNode(area, marker)) return null;
+        return receiptState(area, entry, requestId, false, current, key, record);
+      }, 1000);
+      return receipt ?? {state: "unknown"};
+    } finally {
+      if (!submitted && composerIsCurrent(id, root, editor) && editorText(editor) === text && !root.querySelector(ATTACHMENT_SELECTOR)) {
+        clearInjectedText(editor, text);
+      }
+    }
+  }
+
+  async function gatewayCall(context, request) {
+    if (!exactFields(request, ["module", "tool", "arguments", "requestId"]) ||
+        request.module !== MODULE || !inputs.has(request.tool) ||
+        !validString(request.requestId, token)) return {state: "invalid"};
+    const {tool, arguments: args, requestId} = request;
+    const fields = inputs.get(tool);
+    if (!exactFields(args, Object.keys(fields)) ||
+        !Object.entries(fields).every(([field, schema]) => validString(args[field], schema))) {
+      return {state: "invalid"};
+    }
+    const policy = currentPolicy();
+    if (!allowed(context, tool, policy)) return {state: "denied"};
+    const {generation, documentEpoch, projectId, subject, windowBindingId} = policy;
+    const target = args.threadId;
+    const current = () => {
+      const live = currentPolicy();
+      return allowed(context, tool, live) && (!target || context.threadIds.includes(target)) &&
+        live.generation === generation && live.documentEpoch === documentEpoch &&
+        live.projectId === projectId && live.subject === subject &&
+        live.windowBindingId === windowBindingId ? live : null;
+    };
+    if (tool === "thread.list") {
+      const threadIds = [...new Set(context.threadIds)].filter(id => {
+        const rows = threadRows(id);
+        if (rows.length !== 1 || !visible(rows[0])) return false;
+        const raw = rows[0].getAttribute("data-app-action-sidebar-thread-id");
+        return raw === id || raw === "local:" + id;
+      });
+      const live = current();
+      return live && threadIds.every(id => live.threadIds.includes(id) && context.threadIds.includes(id))
+        ? {state: "ok", threadIds} : {state: "denied"};
+    }
+    if (!context.threadIds.includes(args.threadId)) return {state: "denied"};
+    if (tool === "thread.read") {
+      const area = targetArea(args.threadId);
+      if (!area) return {state: "target_mismatch"};
+      const turnCount = area.querySelectorAll("[data-content-search-turn-key]").length;
+      return current() && targetArea(target) === area
+        ? {state: "ok", threadId: target, turnCount} : {state: "denied"};
+    }
+    if (!globalThis.navigator?.locks?.request) return {state: "lock_unavailable"};
+    try {
+      const snapshot = structuredClone(args);
+      const result = await navigator.locks.request(LOCK_NAME, {mode: "exclusive"},
+        () => gatewayMessage(context, tool, snapshot, requestId, current));
+      if (!current()) return {state: "denied"};
+      return typeof result === "function" ? result() : result;
+    } catch {
+      return {state: "unknown"};
+    }
+  }
+
+  const codexUse = Object.freeze({discover, call: gatewayCall});
+
   function status() {
     return {
       installed: true,
@@ -1524,6 +1841,8 @@
   function dispose() {
     if (disposed) return;
     disposed = true;
+    globalThis.removeEventListener?.("pagehide", detachGateway);
+    if (globalThis.__codexUse === codexUse) delete globalThis.__codexUse;
     if (appServerMessageListener) {
       window.removeEventListener("message", appServerMessageListener);
       appServerMessageListener = null;
@@ -1547,5 +1866,6 @@
     dispose,
   };
   globalThis.__codexPlusSupervisorRelay = api;
+  globalThis.__codexUse = codexUse;
   return api.status();
 })()
