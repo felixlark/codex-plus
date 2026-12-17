@@ -136,7 +136,7 @@ class ManagedHandler(BaseHTTPRequestHandler):
                 flags = dict(loaded=True, role="supervisor-specialist", bound=mode!="missing_marker",
                              installed=mode!="no_runtime", active=mode!="waiting", version="9.8.7", page=identity,
                              bridge=True, bootstrap=mode!="no_bootstrap", baseline=mode!="no_baseline",
-                             ready=mode!="conflict", private_field="not-for-output")
+                             ready=mode!="conflict", partial=mode=="partial", private_field="not-for-output")
                 body = json.dumps({"id":1,"result":{"result":{"value":flags}}}).encode()
                 header = (
                     bytes([0x81, len(body)])

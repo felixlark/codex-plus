@@ -213,6 +213,12 @@ PROBE = """(() => {
   const role = globalThis.__smartShadowCodexWindowRole ?? globalThis.__smartShadowWindowRole;
   const page = status?.managedPage;
   const persistence = status?.projectPersistence;
+  // A page-load receipt never authorizes a thread. The live guard still
+  // checks that target independently before each operation.
+  const partial = persistence?.phase === "partial" &&
+    persistence.mode === "local-read-only" && persistence.baselineVerified === true &&
+    persistence.reason === "mapping-unresolved" &&
+    Number.isSafeInteger(persistence.unresolved) && persistence.unresolved > 0;
   return {
     loaded: document.readyState === "complete",
     bridge: typeof globalThis.electronBridge?.sendMessageFromView === "function",
@@ -226,7 +232,8 @@ PROBE = """(() => {
         .every(k => role[k] === page[k]),
     page,
     baseline: persistence?.baselineVerified === true,
-    ready: persistence?.phase === "ready" && persistence.unresolved === 0
+    partial,
+    ready: partial || (persistence?.phase === "ready" && persistence.unresolved === 0)
   };
 })()"""
 
@@ -254,7 +261,7 @@ def main():
         flags = {key: result.get(key) is True for key in fields}
         matched = result.get("role") == ROLE and result.get("page") == identity
         if diagnose and (sample or not all(flags.values()) or not matched or result.get("version") != version):
-            print(json.dumps(dict(flags, identityMatched=matched, versionMatched=result.get("version")==version)))
+            print(json.dumps(dict(flags, partial=result.get("partial") is True, identityMatched=matched, versionMatched=result.get("version")==version)))
         if not matched or not flags["bound"]:
             fail("受管页面、窗口或文档代次不一致")
         if not flags["loaded"] or not flags["installed"] or not flags["active"] or result.get("version") != version:
