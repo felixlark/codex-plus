@@ -74,6 +74,18 @@ def target(record):
         fail("受管页面清单无效")
     pages = [item for item in values if item.get("type") == "page" and
              str(item.get("url")).startswith("app://-/index.html")]
+    # Other plain windows are outside the host binding. Never connect to them.
+    identity = record.get("managedPage")
+    if len(pages) > 1 and isinstance(identity, dict) and identity.get("targetId"):
+        bound = [p for p in pages if p.get("id") == identity["targetId"]]
+        if len(bound) == 1 and all(
+            p is bound[0] or (
+                p.get("url") == "app://-/index.html"
+                and isinstance(p.get("id"), str) and p["id"].strip()
+                and p.get("webSocketDebuggerUrl") != bound[0].get("webSocketDebuggerUrl")
+            ) for p in pages
+        ):
+            pages = bound
     if len(pages) != 1:
         fail(f"受管主页面必须恰好为 1 个，实际 {len(pages)} 个")
     page = pages[0]
@@ -83,7 +95,6 @@ def target(record):
             or params.get("smart-shadow.managed-codex-role") != [ROLE]
             or params.get("smart-shadow.managed-codex-nonce") != [record["nonce"]]):
         fail("受管主页面角色或 nonce 参数无效")
-    identity = record.get("managedPage")
     if not isinstance(identity, dict) or not all(
         isinstance(identity.get(k), str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", identity[k])
         for k in ("targetId", "windowId", "documentEpoch")
