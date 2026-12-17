@@ -82,7 +82,8 @@ def target(record):
             p is bound[0] or (
                 p.get("url") == "app://-/index.html"
                 and isinstance(p.get("id"), str) and p["id"].strip()
-                and p.get("webSocketDebuggerUrl") != bound[0].get("webSocketDebuggerUrl")
+                and isinstance(p.get("webSocketDebuggerUrl"), str)
+                and urlparse(p["webSocketDebuggerUrl"]).path == "/devtools/page/" + p["id"]
             ) for p in pages
         ):
             pages = bound

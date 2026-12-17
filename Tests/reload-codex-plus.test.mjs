@@ -228,6 +228,7 @@ test('managed CDP status helper fails closed for incomplete or conflicting role 
     ['empty', /必须恰好为 1 个/u],
     ['unbound_pair', /必须恰好为 1 个/u],
     ['same_id', /必须恰好为 1 个/u],
+    ['alias_socket', /必须恰好为 1 个/u],
     ['same_socket', /必须恰好为 1 个/u],
     ['other_claim', /必须恰好为 1 个/u],
     ['duplicate', /必须恰好为 1 个/u],
