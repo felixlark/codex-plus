@@ -237,6 +237,7 @@ async function installIssueNavigationFixture(cdp, {
   binding = null,
   bindings = null,
   threadResponses = null,
+  windowRoleAdapter = false,
 }) {
   const resolvedCwd = catalogCwd || project?.path || '';
   await cdp.evaluate(`(() => {
@@ -245,6 +246,8 @@ async function installIssueNavigationFixture(cdp, {
     const mainThreadId = ${JSON.stringify(mainThreadId)};
     const bindings = ${JSON.stringify(bindings)};
     const threadResponses = ${JSON.stringify(threadResponses)};
+    const windowRoleAdapter = ${JSON.stringify(windowRoleAdapter)};
+    const roleBinding = ${JSON.stringify(binding)};
     document.body.innerHTML = ${JSON.stringify(FIXTURE)} + \`
       <div data-app-shell-focus-area="main" style="display:none">
         <div data-pip-anchor-host="codex-main-thread">
@@ -366,6 +369,37 @@ async function installIssueNavigationFixture(cdp, {
         document.querySelector('#browser-tabs [role="tab"]')
       );
     };
+    if (windowRoleAdapter) {
+      globalThis.__codexPlusAppServerAdapter = {
+        status: () => ({installed: true, connected: true}),
+        async request(method, params = {}) {
+          if (method === 'config/read') {
+            return {
+              layers: [{
+                name: {type: 'user', file: '/Users/test/.codex/config.toml'},
+              }],
+            };
+          }
+          if (method === 'fs/readFile') {
+            const requestedId =
+              /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json$/iu
+                .exec(params.path ?? '')?.[1]?.toLowerCase() ?? '';
+            const entry = roleBinding;
+            if (!entry) {
+              throw Object.assign(
+                new Error('missing binding'),
+                {code: -32603, message: 'No such file or directory (os error 2)'},
+              );
+            }
+            return {
+              dataBase64: btoa(unescape(encodeURIComponent(JSON.stringify(entry)))),
+            };
+          }
+          throw new Error('unsupported');
+        },
+        dispose() {},
+      };
+    }
     globalThis.electronBridge = {
       async getInitialSidebarBootstrap() {
         return {
@@ -1143,7 +1177,7 @@ test('current sidebar leaves entries unmounted without a unique usage control', 
   );
 });
 
-test('project new task waits until a thread exists, then opens split', async t => {
+test('project new task split cancels on real sidebar navigation, then re-arms cleanly', async t => {
   const {cdp} = await launchRuntime(t);
   await cdp.evaluate(`(() => {
     document.body.innerHTML = ${JSON.stringify(FIXTURE)} + \`
@@ -1204,6 +1238,18 @@ test('project new task waits until a thread exists, then opens split', async t =
     document.title = 'New task';
     document.querySelector('#thread-composer')
       .setAttribute('aria-label', 'Do anything');
+    const host = document.createElement('div');
+    host.dataset.fixtureMainThread = '';
+    host.dataset.pipAnchorHost = 'codex-main-thread';
+    host.style.cssText = 'position:fixed;inset:0;pointer-events:none;';
+    const marker = document.createElement('div');
+    marker.dataset.aboveComposerConversationId =
+      '00000000-0000-4000-8000-000000000220';
+    host.append(marker);
+    const area = document.createElement('div');
+    area.dataset.appShellFocusArea = 'main';
+    area.append(host);
+    document.body.append(area);
     return true;
   })()`);
   await wait(350);
@@ -1234,7 +1280,9 @@ test('project new task waits until a thread exists, then opens split', async t =
   const afterNavigationClick = JSON.parse(await cdp.evaluate(`JSON.stringify(
     globalThis.__codexPlusSkill.status().newTaskSplit
   )`));
-  assert.equal(afterNavigationClick.pending, true);
+  assert.equal(afterNavigationClick.pending, false);
+  assert.equal(afterNavigationClick.lastResult, 'navigation-changed');
+  assert.equal(afterNavigationClick.last.attempts, 0);
 
   await cdp.evaluate(`(() => {
     globalThis.__threadReady = true;
@@ -1242,18 +1290,17 @@ test('project new task waits until a thread exists, then opens split', async t =
       .setAttribute('aria-label', 'Work with Codex');
     return true;
   })()`);
-  await wait(1_600);
-  const afterThread = JSON.parse(await cdp.evaluate(`JSON.stringify({
+  await wait(1_200);
+  const afterNavigation = JSON.parse(await cdp.evaluate(`JSON.stringify({
     events: globalThis.__autoSplitEvents,
     tabs: document.querySelectorAll(
       '[role="tab"][aria-label^="Side chat"]'
     ).length,
     split: globalThis.__codexPlusSkill.status().newTaskSplit,
   })`));
-  assert.deepEqual(afterThread.events, [{ready: true}]);
-  assert.equal(afterThread.tabs, 1);
-  assert.equal(afterThread.split.pending, false);
-  assert.equal(afterThread.split.lastResult, 'opened');
+  assert.deepEqual(afterNavigation.events, []);
+  assert.equal(afterNavigation.tabs, 0);
+  assert.equal(afterNavigation.split.pending, false);
 
   await cdp.evaluate(
     `document.querySelector('#start-project-chat').click()`,
@@ -1263,6 +1310,16 @@ test('project new task waits until a thread exists, then opens split', async t =
     document.title = 'Second task';
     document.querySelector('#thread-composer')
       .setAttribute('aria-label', 'Do anything');
+    const marker = document.querySelector(
+      '[data-fixture-main-thread] [data-above-composer-conversation-id]'
+    ) ?? document.querySelector(
+      '[data-pip-anchor-host="codex-main-thread"] ' +
+      '[data-above-composer-conversation-id]'
+    );
+    marker?.setAttribute(
+      'data-above-composer-conversation-id',
+      '00000000-0000-4000-8000-000000000221',
+    );
     return true;
   })()`);
   await wait(350);
@@ -1281,11 +1338,251 @@ test('project new task waits until a thread exists, then opens split', async t =
     )].map(tab => tab.getAttribute('aria-label')),
     split: globalThis.__codexPlusSkill.status().newTaskSplit,
   })`));
-  assert.deepEqual(withExistingChat.events, [{ready: true}, {ready: true}]);
-  assert.deepEqual(withExistingChat.tabs, ['Side chat 1', 'Side chat 2']);
+  assert.deepEqual(withExistingChat.events, [{ready: true}]);
+  assert.deepEqual(withExistingChat.tabs, ['Side chat 1']);
   assert.equal(withExistingChat.split.pending, false);
   assert.equal(withExistingChat.split.lastResult, 'opened');
   assert.equal(withExistingChat.split.last.attempts, 1);
+});
+
+test('project new task split never dispatches without a unique bound thread', async t => {
+  const {cdp} = await launchRuntime(t);
+  await cdp.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(FIXTURE)} + \`
+      <button id="start-project-chat" type="button"
+        aria-label="Start new chat in Test"><span>New task</span></button>
+      <div id="thread-composer" contenteditable="true" role="textbox"
+        aria-label="Do anything"
+        style="display:block;width:600px;height:40px"></div>
+    \`;
+    globalThis.__autoSplitEvents = [];
+    window.addEventListener('keydown', event => {
+      if (!event.metaKey || String(event.key).toLowerCase() !== 't') return;
+      globalThis.__autoSplitEvents.push({});
+      event.preventDefault();
+    }, true);
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+
+  await cdp.evaluate(
+    `document.querySelector('#start-project-chat').click()`,
+  );
+  await wait(400);
+  const armed = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    events: globalThis.__autoSplitEvents,
+    split: globalThis.__codexPlusSkill.status().newTaskSplit,
+  })`));
+  assert.deepEqual(armed.events, []);
+  assert.equal(armed.split.pending, true);
+
+  await cdp.evaluate(`(() => {
+    document.title = 'New task';
+    const host = document.createElement('div');
+    host.dataset.pipAnchorHost = 'codex-main-thread';
+    host.style.cssText = 'position:fixed;inset:0;pointer-events:none;';
+    const marker = document.createElement('div');
+    marker.dataset.aboveComposerConversationId =
+      '00000000-0000-4000-8000-000000000240';
+    host.append(marker);
+    const area = document.createElement('div');
+    area.dataset.appShellFocusArea = 'main';
+    area.append(host);
+    document.body.append(area);
+    return true;
+  })()`);
+  await wait(400);
+  const bound = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    events: globalThis.__autoSplitEvents,
+    split: globalThis.__codexPlusSkill.status().newTaskSplit,
+  })`));
+  assert.deepEqual(bound.events, []);
+  assert.equal(bound.split.pending, true);
+
+  await cdp.evaluate(`(() => {
+    document.querySelector(
+      '[data-pip-anchor-host="codex-main-thread"] ' +
+      '[data-above-composer-conversation-id]'
+    ).remove();
+    return true;
+  })()`);
+  await wait(1_400);
+  const vanished = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    events: globalThis.__autoSplitEvents,
+    split: globalThis.__codexPlusSkill.status().newTaskSplit,
+  })`));
+  assert.deepEqual(vanished.events, []);
+  assert.equal(vanished.split.pending, false);
+  assert.equal(vanished.split.lastResult, 'thread-changed');
+});
+
+test('project new task split refuses a thread that changed after arming', async t => {
+  const {cdp} = await launchRuntime(t);
+  const armedThreadId = '00000000-0000-4000-8000-000000000210';
+  const switchedThreadId = '00000000-0000-4000-8000-000000000211';
+  await cdp.evaluate(`(() => {
+    document.body.innerHTML = ${JSON.stringify(FIXTURE)} + \`
+      <button id="start-project-chat" type="button"
+        aria-label="Start new chat in Test"><span>New task</span></button>
+      <div id="thread-composer" contenteditable="true" role="textbox"
+        aria-label="Do anything"
+        style="display:block;width:600px;height:40px"></div>
+    \`;
+    globalThis.__autoSplitEvents = [];
+    globalThis.__threadReady = false;
+    window.addEventListener('keydown', event => {
+      if (!event.metaKey || String(event.key).toLowerCase() !== 't') return;
+      globalThis.__autoSplitEvents.push({
+        ready: globalThis.__threadReady,
+      });
+      event.preventDefault();
+      if (!globalThis.__threadReady) return;
+      const tab = document.createElement('button');
+      tab.type = 'button';
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute(
+        'aria-controls',
+        'side-chat-panel-' + (document.querySelectorAll(
+          '[role="tab"][aria-label^="Side chat"]'
+        ).length + 1),
+      );
+      tab.setAttribute(
+        'aria-label',
+        'Side chat ' + (document.querySelectorAll(
+          '[role="tab"][aria-label^="Side chat"]'
+        ).length + 1),
+      );
+      tab.textContent = tab.getAttribute('aria-label');
+      tab.style.cssText = 'display:block;width:160px;height:30px';
+      document.body.append(tab);
+    }, true);
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+
+  await cdp.evaluate(
+    `document.querySelector('#start-project-chat').click()`,
+  );
+  await wait(400);
+  const armed = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    events: globalThis.__autoSplitEvents,
+    split: globalThis.__codexPlusSkill.status().newTaskSplit,
+  })`));
+  assert.deepEqual(armed.events, []);
+  assert.equal(armed.split.pending, true);
+
+  await cdp.evaluate(`(() => {
+    document.title = 'New task';
+    const host = document.createElement('div');
+    host.dataset.fixtureMainThread = '';
+    host.dataset.pipAnchorHost = 'codex-main-thread';
+    host.style.cssText = 'position:fixed;inset:0;pointer-events:none;';
+    const marker = document.createElement('div');
+    marker.dataset.aboveComposerConversationId = ${JSON.stringify(armedThreadId)};
+    host.append(marker);
+    const area = document.createElement('div');
+    area.dataset.appShellFocusArea = 'main';
+    area.append(host);
+    document.body.append(area);
+    return true;
+  })()`);
+  await wait(400);
+  const captured = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    events: globalThis.__autoSplitEvents,
+    split: globalThis.__codexPlusSkill.status().newTaskSplit,
+  })`));
+  assert.deepEqual(captured.events, []);
+  assert.equal(captured.split.pending, true);
+
+  await cdp.evaluate(`(() => {
+    document.querySelector(
+      '[data-fixture-main-thread] [data-above-composer-conversation-id]'
+    ).setAttribute(
+      'data-above-composer-conversation-id',
+      ${JSON.stringify(switchedThreadId)},
+    );
+    return true;
+  })()`);
+  await wait(1_400);
+  const switched = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    events: globalThis.__autoSplitEvents,
+    tabs: document.querySelectorAll(
+      '[role="tab"][aria-label^="Side chat"]'
+    ).length,
+    split: globalThis.__codexPlusSkill.status().newTaskSplit,
+  })`));
+  assert.deepEqual(switched.events, []);
+  assert.equal(switched.tabs, 0);
+  assert.equal(switched.split.pending, false);
+  assert.equal(switched.split.lastResult, 'thread-changed');
+});
+
+test('supervisor layout opens only the Issue browser tab and never synthesizes Command+T', async t => {
+  const {cdp} = await launchRuntime(t);
+  const threadId = '00000000-0000-4000-8000-000000000230';
+  await installIssueNavigationFixture(cdp, {
+    title: '主管｜Codex Plus',
+    threadId,
+    catalogCwd: '/work/codex-plus',
+    windowRoleAdapter: true,
+    binding: {
+      thread_id: threadId,
+      title: '主管｜Codex Plus',
+      issue: 'https://github.com/felixlark/codex-plus/issues/67',
+    },
+  });
+  await cdp.evaluate(`(() => {
+    document.querySelector('#side-chat-tab')?.remove();
+    globalThis.__autoSidePaneEvents = [];
+    window.addEventListener('keydown', event => {
+      if (!event.metaKey || String(event.key).toLowerCase() !== 't') return;
+      globalThis.__autoSidePaneEvents.push(true);
+      event.preventDefault();
+      const tab = document.createElement('button');
+      tab.type = 'button';
+      tab.id = 'auto-side-chat-tab';
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-label', 'Side chat 1');
+      tab.setAttribute('aria-controls', 'side-chat-panel-1');
+      tab.style.cssText = 'display:block;width:160px;height:30px';
+      document.body.append(tab);
+    }, true);
+    globalThis.__smartShadowCodexWindowRole = {
+      schemaVersion: 1,
+      roleId: 'supervisor-specialist',
+      windowBindingId: 'supervisor-layout-test-window',
+    };
+    return true;
+  })()`);
+  await cdp.evaluate(RUNTIME);
+
+  await waitFor(async () => {
+    const initialization = JSON.parse(await cdp.evaluate(
+      'JSON.stringify(globalThis.__codexPlusSkill.status().windowRole?.initialization ?? null)',
+    ));
+    return initialization?.status === 'initialized';
+  });
+  await wait(600);
+
+  const evidence = JSON.parse(await cdp.evaluate(`JSON.stringify({
+    opens: globalThis.__issueNavigationOpens.map(item => item.url),
+    sidePaneEvents: globalThis.__autoSidePaneEvents,
+    sideChatTabs: document.querySelectorAll(
+      '[role="tab"][aria-label^="Side chat"]'
+    ).length,
+    initialization: globalThis.__codexPlusSkill.status()
+      .windowRole?.initialization ?? null,
+    layout: JSON.parse(
+      globalThis.localStorage.getItem('codex-plus.window-role.v1') ?? '{}'
+    ).roles?.['supervisor-specialist']?.layout ?? null,
+  })`));
+  assert.deepEqual(evidence.opens, [
+    'https://github.com/felixlark/codex-plus/issues/67',
+  ]);
+  assert.deepEqual(evidence.sidePaneEvents, []);
+  assert.equal(evidence.sideChatTabs, 0);
+  assert.equal(evidence.initialization?.status, 'initialized');
+  assert.equal(evidence.layout?.sidePane, 'issue-tab-only');
 });
 
 test('department managers keep one reusable Issue list tab', async t => {

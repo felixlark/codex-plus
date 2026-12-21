@@ -873,35 +873,6 @@
     return sideChatTabs().length;
   }
 
-  function triggerSidePane() {
-    window.dispatchEvent(new KeyboardEvent("keydown", {
-      key: "t",
-      code: "KeyT",
-      metaKey: true,
-      bubbles: true,
-      cancelable: true,
-    }));
-  }
-
-  function triggerSidePaneForThread(threadId) {
-    if (!threadId) return false;
-    const marker = document.querySelector(
-      '[data-above-composer-conversation-id]'
-    );
-    const bound = threadID(
-      marker?.getAttribute("data-above-composer-conversation-id") ?? ""
-    );
-    if (bound && bound !== threadId) return false;
-    window.dispatchEvent(new KeyboardEvent("keydown", {
-      key: "t",
-      code: "KeyT",
-      metaKey: true,
-      bubbles: true,
-      cancelable: true,
-    }));
-    return true;
-  }
-
   function currentTaskIdentityForRole() {
     const title = document.title.trim();
     const ids = visibleMainThreadIDs();
@@ -1048,13 +1019,13 @@
     }
     rememberRoleLayout({
       initialized: true,
-      sidePane: 1,
+      sidePane: "issue-tab-only",
       issueURL: resolution.target.targetURL,
       windowBindingId: windowRole.windowBindingId,
     });
     windowRoleInitialization = {
       status: "initialized",
-      sidePane: 1,
+      sidePane: "issue-tab-only",
       issue: resolution.target.targetURL,
     };
     return;
@@ -1072,18 +1043,9 @@
     issueNavigationTask = task;
     issueNavigationState = task;
     await ensureIssueTab(task);
-    if (disposed || issueNavigationTask !== task || task.phase !== "opened") {
-      return false;
-    }
-    const matches = issueTabCandidateState(task).matches;
-    if (matches.length !== 1) return false;
-    if (sideChatCount() === 1) return true;
-    if (!triggerSidePaneForThread(identity.threadId)) return false;
-    const openedPane = await waitForCondition(
-      () => (sideChatCount() === 1 ? true : null),
-      3_000,
-    );
-    return Boolean(openedPane);
+    if (disposed || issueNavigationTask !== task) return false;
+    return task.phase === "opened" || task.phase === "switched" ||
+      task.phase === "selected";
   }
 
   function retryPendingSupervisorLayout() {
@@ -2842,6 +2804,10 @@
     );
   }
 
+  function currentMainThreadSet() {
+    return new Set(visibleMainThreadIDs());
+  }
+
   function newTaskPageChanged(split) {
     return document.title !== split.initialTitle || blankNewTaskReady();
   }
@@ -2890,11 +2856,38 @@
       stopNewTaskSplit("thread-ambiguous");
       return;
     }
-    if (!threadComposerReady()) {
+    if (settledIDs.length === 0) {
+      if (newTaskSplit.boundThreadId) {
+        stopNewTaskSplit("thread-changed");
+      } else {
+        scheduleNewTaskSplitCheck(250);
+      }
+      return;
+    }
+    if (settledIDs.length === 1) {
+      if (newTaskSplit.boundThreadId) {
+        if (settledIDs[0] !== newTaskSplit.boundThreadId) {
+          stopNewTaskSplit("thread-changed");
+          return;
+        }
+      } else {
+        newTaskSplit.boundThreadId = settledIDs[0];
+      }
+    }
+    const visibleNow = currentMainThreadSet();
+    if (newTaskSplit.boundThreadId && !visibleNow.has(newTaskSplit.boundThreadId)) {
+      stopNewTaskSplit("thread-changed");
+      return;
+    }
+    if (newTaskSplit.dispatched) {
+      stopNewTaskSplit("no-effect");
+      return;
+    }
+    if (!newTaskSplit.boundThreadId || !threadComposerReady()) {
       scheduleNewTaskSplitCheck(250);
       return;
     }
-
+    newTaskSplit.dispatched = true;
     const event = new KeyboardEvent("keydown", {
       key: "t",
       code: "KeyT",
@@ -2909,14 +2902,41 @@
       : "unhandled";
     setTimeout(() => {
       if (!newTaskSplit) return;
+      const settled = settledMainThreadIDs(newTaskSplit);
+      if (settled.length > 1) {
+        stopNewTaskSplit("thread-ambiguous");
+        return;
+      }
+      if (settled.length === 0) {
+        stopNewTaskSplit("thread-changed");
+        return;
+      }
+      if (settled[0] !== newTaskSplit.boundThreadId) {
+        stopNewTaskSplit("thread-changed");
+        return;
+      }
       if (hasNewSideChat(newTaskSplit)) {
         stopNewTaskSplit("opened");
-      } else if (newTaskSplit.attempts >= 8) {
-        stopNewTaskSplit("no-effect");
       } else {
-        scheduleNewTaskSplitCheck(600);
+        stopNewTaskSplit("no-effect");
       }
     }, 650);
+  }
+
+  function trustedSidebarThreadClick(event) {
+    const row = event.target?.closest?.(
+      "[data-app-action-sidebar-thread-row]"
+    );
+    const summary = event.target?.closest?.(
+      '[data-slot="thread-summary-panel-item-button"]'
+    );
+    const source = row ?? summary;
+    if (!source) return "";
+    return threadID(
+      source.getAttribute("data-app-action-sidebar-thread-id") ??
+      source.getAttribute("aria-controls") ??
+      ""
+    );
   }
 
   function armNewTaskSplit() {
@@ -2930,7 +2950,8 @@
       lastResult: null,
       initialTitle: document.title,
       pageChanged: blankNewTaskReady(),
-      mainThreadId: "",
+      boundThreadId: "",
+      dispatched: false,
       initialSideChatIds: new Set(
         sideChatTabs().map(sideChatIdentity)
       ),
@@ -2942,6 +2963,24 @@
   function handleNewTaskClick(event) {
     if (disposed) return;
     schedule();
+    if (newTaskSplit) {
+      const clickedThreadID = trustedSidebarThreadClick(event);
+      if (clickedThreadID && clickedThreadID !== newTaskSplit.boundThreadId) {
+        stopNewTaskSplit("navigation-changed");
+        return;
+      }
+      if (event.isTrusted &&
+          event.target?.closest?.('nav[aria-label="Home"]')) {
+        stopNewTaskSplit("navigation-changed");
+        return;
+      }
+      if (event.isTrusted && !newTaskSplit.pageChanged &&
+          !newTaskPageChanged(newTaskSplit)) {
+        stopNewTaskSplit("navigation-changed");
+        return;
+      }
+      return;
+    }
     const button = event.target?.closest?.("button[aria-label]");
     if (!button || button.disabled ||
         button.getAttribute("aria-disabled") === "true") {
@@ -2950,14 +2989,6 @@
     const label = button.getAttribute("aria-label") ?? "";
     if (projectNewTaskLabel(label)) {
       armNewTaskSplit();
-    } else if (
-      newTaskSplit &&
-      !newTaskSplit.pageChanged &&
-      !newTaskPageChanged(newTaskSplit) &&
-      event.isTrusted &&
-      button.closest('nav[aria-label="Home"]')
-    ) {
-      stopNewTaskSplit("navigation-changed");
     }
   }
 
