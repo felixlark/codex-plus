@@ -883,6 +883,25 @@
     }));
   }
 
+  function triggerSidePaneForThread(threadId) {
+    if (!threadId) return false;
+    const marker = document.querySelector(
+      '[data-above-composer-conversation-id]'
+    );
+    const bound = threadID(
+      marker?.getAttribute("data-above-composer-conversation-id") ?? ""
+    );
+    if (bound && bound !== threadId) return false;
+    window.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "t",
+      code: "KeyT",
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    }));
+    return true;
+  }
+
   function currentTaskIdentityForRole() {
     const title = document.title.trim();
     const ids = visibleMainThreadIDs();
@@ -1009,6 +1028,15 @@
       };
       return;
     }
+    const currentIDs = visibleMainThreadIDs();
+    if (currentIDs.length !== 1 ||
+        currentIDs[0] !== identity.threadId) {
+      windowRoleInitialization = {
+        status: "waiting",
+        reason: "thread-binding-ambiguous",
+      };
+      return;
+    }
     const opened = await ensureIssueTabForRole(resolution.target, identity);
     if (!opened) {
       windowRoleInitialization = {
@@ -1033,7 +1061,6 @@
   }
 
   async function ensureIssueTabForRole(target, identity) {
-    triggerSidePane();
     const task = {
       ...target,
       taskTitle: identity.title,
@@ -1049,7 +1076,14 @@
       return false;
     }
     const matches = issueTabCandidateState(task).matches;
-    return matches.length === 1 && sideChatCount() === 1;
+    if (matches.length !== 1) return false;
+    if (sideChatCount() === 1) return true;
+    if (!triggerSidePaneForThread(identity.threadId)) return false;
+    const openedPane = await waitForCondition(
+      () => (sideChatCount() === 1 ? true : null),
+      3_000,
+    );
+    return Boolean(openedPane);
   }
 
   function retryPendingSupervisorLayout() {
@@ -2802,6 +2836,12 @@
     );
   }
 
+  function settledMainThreadIDs(split) {
+    return visibleMainThreadIDs().filter(id =>
+      !split.initialMainIds.has(id)
+    );
+  }
+
   function newTaskPageChanged(split) {
     return document.title !== split.initialTitle || blankNewTaskReady();
   }
@@ -2845,6 +2885,11 @@
       stopNewTaskSplit("opened");
       return;
     }
+    const settledIDs = settledMainThreadIDs(newTaskSplit);
+    if (settledIDs.length > 1) {
+      stopNewTaskSplit("thread-ambiguous");
+      return;
+    }
     if (!threadComposerReady()) {
       scheduleNewTaskSplitCheck(250);
       return;
@@ -2885,9 +2930,11 @@
       lastResult: null,
       initialTitle: document.title,
       pageChanged: blankNewTaskReady(),
+      mainThreadId: "",
       initialSideChatIds: new Set(
         sideChatTabs().map(sideChatIdentity)
       ),
+      initialMainIds: new Set(visibleMainThreadIDs()),
     };
     scheduleNewTaskSplitCheck(250);
   }
