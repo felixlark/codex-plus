@@ -2147,6 +2147,24 @@ const managedIdentityCurrent = managedCapture?.current;
       );
   }
 
+  function nativeSectionContentWrapper(section, list) {
+    if (!section?.querySelectorAll || !list?.parentElement) return null;
+    let node = list.parentElement;
+    let wrapper = null;
+    let inner = null;
+    while (node && node !== section) {
+      if (node.getAttribute?.("aria-hidden") === "true" &&
+          node.classList?.contains?.("contents")) {
+        wrapper = node;
+      }
+      if (node.style?.display === "none") {
+        inner = node;
+      }
+      node = node.parentElement;
+    }
+    return wrapper || inner ? {wrapper, inner} : null;
+  }
+
   function sectionSnapshot() {
     const sections = [...document.querySelectorAll?.(
       "[data-app-action-sidebar-section]"
@@ -2174,9 +2192,15 @@ const managedIdentityCurrent = managedCapture?.current;
       const expanded = toggle?.getAttribute?.("aria-expanded");
       const lists = ownedSectionLists(section);
       const mounted = lists.length > 0;
+      const nativeTrees = lists.map(list =>
+        nativeSectionContentWrapper(section, list)
+      );
       const layoutHidden = ancestorHidden(section, null) ||
         section.style?.display === "none" ||
-        section.getAttribute("aria-hidden") === "true";
+        section.getAttribute("aria-hidden") === "true" ||
+        nativeTrees.some(tree =>
+          tree?.wrapper?.getAttribute?.("aria-hidden") === "true"
+        );
       const visible = layoutHidden
         ? false
         : lists.some(list => visibleHeight(list) > 0);
@@ -2426,6 +2450,17 @@ const managedIdentityCurrent = managedCapture?.current;
       toggle?.setAttribute?.("aria-expanded", desiredExpanded);
     }
     for (const list of ownedSectionLists(section)) {
+      const nativeTree = nativeSectionContentWrapper(section, list);
+      const wrapper = nativeTree?.wrapper;
+      const inner = nativeTree?.inner;
+      if (wrapper && wrapper.getAttribute("aria-hidden") !== String(collapsed)) {
+        wrapper.setAttribute("aria-hidden", String(collapsed));
+      }
+      if (collapsed && inner && inner.style.display !== "none") {
+        inner?.style?.setProperty?.("display", "none", "important");
+      } else if (!collapsed && inner && inner.style.display === "none") {
+        inner?.style?.removeProperty?.("display");
+      }
       if (!list?.dataset || !list?.style?.setProperty) continue;
       if (list.dataset.codexPlusRoleCollapsed !== String(collapsed)) {
         list.dataset.codexPlusRoleCollapsed = String(collapsed);

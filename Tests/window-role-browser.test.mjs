@@ -709,3 +709,55 @@ test('a failed DOM update releases the restoration guard for the next mutation',
   await page.eval('child.append(document.createTextNode("changed"))');
   await waitFor(()=>page.eval('child.offsetHeight>0'));
 });
+
+test('Departments cannot be expanded while Codex Plus role isolation leaves the native list hidden', async t => {
+  const fixture = FIXTURE.replace('data-app-action-sidebar-section-heading="Projects"', 'data-app-action-sidebar-section-heading="Departments"')
+    .replace('>Projects</button>', '>Departments</button>')
+    .replace(`<div role="list">
+    <div data-sidebar-project-container-id="project:demo">`, `<div aria-hidden="true" class="contents"><div class="min-h-0 min-w-0" style="display:none"><div class="overflow-hidden grid">
+  <div role="list">
+    <div data-sidebar-project-container-id="project:demo">`)
+    .replace(`  </div>
+</section>`, `  </div>
+  </div></div></div></section>`)
+    .replace(`window.__sample = () => window.__samples.push([`, `window.nativeWrapper = document.querySelector('[class="contents"][aria-hidden]');
+window.nativeInner = window.nativeWrapper.querySelector('[class="min-h-0 min-w-0"]');
+window.__sample = () => window.__samples.push([`);
+  const page = await launch(t, fixture);
+  await page.eval(`(() => {
+    window.deptSection = document.querySelector('[data-app-action-sidebar-section]');
+    window.deptToggle = document.querySelector('[data-app-action-sidebar-section-toggle]');
+  })()`);
+  const before = await page.eval(`JSON.stringify({
+    collapsed: deptSection.getAttribute('data-app-action-sidebar-section-collapsed'),
+    expanded: deptToggle.getAttribute('aria-expanded'),
+    hidden: nativeWrapper.getAttribute('aria-hidden'),
+    innerDisplay: nativeInner.style.display,
+  })`);
+  assert.equal(before, JSON.stringify({
+    collapsed: 'true', expanded: 'false', hidden: 'true', innerDisplay: 'none',
+  }));
+  const clickResult = await page.eval(`(() => {
+    const events = [];
+    document.addEventListener('click', event => events.push(['before', event.eventPhase, deptSection.getAttribute('data-app-action-sidebar-section-collapsed')]), true);
+    document.addEventListener('click', event => events.push(['after', event.eventPhase, deptSection.getAttribute('data-app-action-sidebar-section-collapsed')]));
+    deptToggle.click();
+    return JSON.stringify({events, collapsed: deptSection.getAttribute('data-app-action-sidebar-section-collapsed'), hidden: nativeWrapper.getAttribute('aria-hidden'), innerDisplay: nativeInner.style.display});
+  })()`);
+  console.log('CLICK_RESULT', clickResult);
+  await waitFor(() => page.eval(`deptSection.getAttribute('data-app-action-sidebar-section-collapsed') === 'false'`));
+  const after = await page.eval(`JSON.stringify({
+    collapsed: deptSection.getAttribute('data-app-action-sidebar-section-collapsed'),
+    expanded: deptToggle.getAttribute('aria-expanded'),
+    hidden: nativeWrapper.getAttribute('aria-hidden'),
+    innerDisplay: nativeInner.style.display,
+    listHeight: child.offsetHeight,
+  })`);
+  assert.deepEqual(JSON.parse(after), {
+    collapsed: 'false',
+    expanded: 'true',
+    hidden: 'false',
+    innerDisplay: '',
+    listHeight: 18,
+  });
+});
