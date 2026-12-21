@@ -1844,7 +1844,7 @@ const managedIdentityCurrent = managedCapture?.current;
 })()
 ;
 (() => {
-  const VERSION = "1.9.2";
+  const VERSION = "1.9.4";
   const WINDOW_ROLE_SCHEMA = 1;
   const WINDOW_ROLE_IDS = Object.freeze({
     "secretary-office": {label: "秘书办公室", glyph: "秘"},
@@ -2718,16 +2718,6 @@ const managedIdentityCurrent = managedCapture?.current;
     return sideChatTabs().length;
   }
 
-  function triggerSidePane() {
-    window.dispatchEvent(new KeyboardEvent("keydown", {
-      key: "t",
-      code: "KeyT",
-      metaKey: true,
-      bubbles: true,
-      cancelable: true,
-    }));
-  }
-
   function currentTaskIdentityForRole() {
     const title = document.title.trim();
     const ids = visibleMainThreadIDs();
@@ -2854,6 +2844,15 @@ const managedIdentityCurrent = managedCapture?.current;
       };
       return;
     }
+    const currentIDs = visibleMainThreadIDs();
+    if (currentIDs.length !== 1 ||
+        currentIDs[0] !== identity.threadId) {
+      windowRoleInitialization = {
+        status: "waiting",
+        reason: "thread-binding-ambiguous",
+      };
+      return;
+    }
     const opened = await ensureIssueTabForRole(resolution.target, identity);
     if (!opened) {
       windowRoleInitialization = {
@@ -2865,20 +2864,19 @@ const managedIdentityCurrent = managedCapture?.current;
     }
     rememberRoleLayout({
       initialized: true,
-      sidePane: 1,
+      sidePane: "issue-tab-only",
       issueURL: resolution.target.targetURL,
       windowBindingId: windowRole.windowBindingId,
     });
     windowRoleInitialization = {
       status: "initialized",
-      sidePane: 1,
+      sidePane: "issue-tab-only",
       issue: resolution.target.targetURL,
     };
     return;
   }
 
   async function ensureIssueTabForRole(target, identity) {
-    triggerSidePane();
     const task = {
       ...target,
       taskTitle: identity.title,
@@ -2890,11 +2888,9 @@ const managedIdentityCurrent = managedCapture?.current;
     issueNavigationTask = task;
     issueNavigationState = task;
     await ensureIssueTab(task);
-    if (disposed || issueNavigationTask !== task || task.phase !== "opened") {
-      return false;
-    }
-    const matches = issueTabCandidateState(task).matches;
-    return matches.length === 1 && sideChatCount() === 1;
+    if (disposed || issueNavigationTask !== task) return false;
+    return task.phase === "opened" || task.phase === "switched" ||
+      task.phase === "selected";
   }
 
   function retryPendingSupervisorLayout() {
@@ -4647,6 +4643,16 @@ const managedIdentityCurrent = managedCapture?.current;
     );
   }
 
+  function settledMainThreadIDs(split) {
+    return visibleMainThreadIDs().filter(id =>
+      !split.initialMainIds.has(id)
+    );
+  }
+
+  function currentMainThreadSet() {
+    return new Set(visibleMainThreadIDs());
+  }
+
   function newTaskPageChanged(split) {
     return document.title !== split.initialTitle || blankNewTaskReady();
   }
@@ -4690,11 +4696,43 @@ const managedIdentityCurrent = managedCapture?.current;
       stopNewTaskSplit("opened");
       return;
     }
-    if (!threadComposerReady()) {
+    const settledIDs = settledMainThreadIDs(newTaskSplit);
+    if (settledIDs.length > 1) {
+      stopNewTaskSplit("thread-ambiguous");
+      return;
+    }
+    if (settledIDs.length === 0) {
+      if (newTaskSplit.boundThreadId) {
+        stopNewTaskSplit("thread-changed");
+      } else {
+        scheduleNewTaskSplitCheck(250);
+      }
+      return;
+    }
+    if (settledIDs.length === 1) {
+      if (newTaskSplit.boundThreadId) {
+        if (settledIDs[0] !== newTaskSplit.boundThreadId) {
+          stopNewTaskSplit("thread-changed");
+          return;
+        }
+      } else {
+        newTaskSplit.boundThreadId = settledIDs[0];
+      }
+    }
+    const visibleNow = currentMainThreadSet();
+    if (newTaskSplit.boundThreadId && !visibleNow.has(newTaskSplit.boundThreadId)) {
+      stopNewTaskSplit("thread-changed");
+      return;
+    }
+    if (newTaskSplit.dispatched) {
+      stopNewTaskSplit("no-effect");
+      return;
+    }
+    if (!newTaskSplit.boundThreadId || !threadComposerReady()) {
       scheduleNewTaskSplitCheck(250);
       return;
     }
-
+    newTaskSplit.dispatched = true;
     const event = new KeyboardEvent("keydown", {
       key: "t",
       code: "KeyT",
@@ -4709,14 +4747,41 @@ const managedIdentityCurrent = managedCapture?.current;
       : "unhandled";
     setTimeout(() => {
       if (!newTaskSplit) return;
+      const settled = settledMainThreadIDs(newTaskSplit);
+      if (settled.length > 1) {
+        stopNewTaskSplit("thread-ambiguous");
+        return;
+      }
+      if (settled.length === 0) {
+        stopNewTaskSplit("thread-changed");
+        return;
+      }
+      if (settled[0] !== newTaskSplit.boundThreadId) {
+        stopNewTaskSplit("thread-changed");
+        return;
+      }
       if (hasNewSideChat(newTaskSplit)) {
         stopNewTaskSplit("opened");
-      } else if (newTaskSplit.attempts >= 8) {
-        stopNewTaskSplit("no-effect");
       } else {
-        scheduleNewTaskSplitCheck(600);
+        stopNewTaskSplit("no-effect");
       }
     }, 650);
+  }
+
+  function trustedSidebarThreadClick(event) {
+    const row = event.target?.closest?.(
+      "[data-app-action-sidebar-thread-row]"
+    );
+    const summary = event.target?.closest?.(
+      '[data-slot="thread-summary-panel-item-button"]'
+    );
+    const source = row ?? summary;
+    if (!source) return "";
+    return threadID(
+      source.getAttribute("data-app-action-sidebar-thread-id") ??
+      source.getAttribute("aria-controls") ??
+      ""
+    );
   }
 
   function armNewTaskSplit() {
@@ -4730,9 +4795,12 @@ const managedIdentityCurrent = managedCapture?.current;
       lastResult: null,
       initialTitle: document.title,
       pageChanged: blankNewTaskReady(),
+      boundThreadId: "",
+      dispatched: false,
       initialSideChatIds: new Set(
         sideChatTabs().map(sideChatIdentity)
       ),
+      initialMainIds: new Set(visibleMainThreadIDs()),
     };
     scheduleNewTaskSplitCheck(250);
   }
@@ -4740,6 +4808,24 @@ const managedIdentityCurrent = managedCapture?.current;
   function handleNewTaskClick(event) {
     if (disposed) return;
     schedule();
+    if (newTaskSplit) {
+      const clickedThreadID = trustedSidebarThreadClick(event);
+      if (clickedThreadID && clickedThreadID !== newTaskSplit.boundThreadId) {
+        stopNewTaskSplit("navigation-changed");
+        return;
+      }
+      if (event.isTrusted &&
+          event.target?.closest?.('nav[aria-label="Home"]')) {
+        stopNewTaskSplit("navigation-changed");
+        return;
+      }
+      if (event.isTrusted && !newTaskSplit.pageChanged &&
+          !newTaskPageChanged(newTaskSplit)) {
+        stopNewTaskSplit("navigation-changed");
+        return;
+      }
+      return;
+    }
     const button = event.target?.closest?.("button[aria-label]");
     if (!button || button.disabled ||
         button.getAttribute("aria-disabled") === "true") {
@@ -4748,14 +4834,6 @@ const managedIdentityCurrent = managedCapture?.current;
     const label = button.getAttribute("aria-label") ?? "";
     if (projectNewTaskLabel(label)) {
       armNewTaskSplit();
-    } else if (
-      newTaskSplit &&
-      !newTaskSplit.pageChanged &&
-      !newTaskPageChanged(newTaskSplit) &&
-      event.isTrusted &&
-      button.closest('nav[aria-label="Home"]')
-    ) {
-      stopNewTaskSplit("navigation-changed");
     }
   }
 
