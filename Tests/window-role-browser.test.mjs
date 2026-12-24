@@ -99,11 +99,17 @@ async function launch(t, fixture = FIXTURE) {
     url,
   ], {stdio: ['ignore', 'ignore', 'ignore']});
   t.after(async () => {
-    chrome.kill('SIGKILL');
-    await new Promise(resolve => {
-      if (chrome.exitCode !== null) resolve();
-      else chrome.once('exit', resolve);
-    });
+    // Let Chrome flush its profile and stop child processes before removing it.
+    if (chrome.pid && chrome.exitCode === null && chrome.signalCode === null) {
+      await new Promise(resolve => {
+        const timeout = setTimeout(() => chrome.kill('SIGKILL'), 3000);
+        chrome.once('exit', () => {
+          clearTimeout(timeout);
+          resolve();
+        });
+        chrome.kill('SIGTERM');
+      });
+    }
     server.closeAllConnections?.();
     await new Promise(resolve => server.close(resolve));
     rmSync(profile, {recursive: true, force: true, maxRetries: 4, retryDelay: 100});

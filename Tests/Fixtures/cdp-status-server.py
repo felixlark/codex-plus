@@ -55,6 +55,17 @@ class ManagedHandler(BaseHTTPRequestHandler):
             if mode in ("unbound", "unbound_pair"):
                 for item in managed_pages:
                     item["url"] = "app://-/index.html"
+            if mode in ("plain_first", "plain_last", "same_id", "same_socket", "alias_socket", "other_claim"):
+                extra = page("other")
+                if mode != "other_claim":
+                    extra["url"] = "app://-/index.html"
+                if mode == "same_id":
+                    extra["id"] = managed_pages[0]["id"]
+                if mode == "same_socket":
+                    extra["webSocketDebuggerUrl"] = managed_pages[0]["webSocketDebuggerUrl"]
+                if mode == "alias_socket":
+                    extra["webSocketDebuggerUrl"] = managed_pages[0]["webSocketDebuggerUrl"].replace("localhost", "127.0.0.1")
+                managed_pages.insert(int(mode == "plain_last"), extra)
             if mode == "secretary":
                 managed_pages = [page("secretary-office")]
             if mode == "empty":

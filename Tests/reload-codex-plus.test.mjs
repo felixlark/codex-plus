@@ -188,6 +188,11 @@ test('managed CDP status helper verifies one specialist page and the installed a
   const ok=runStatusFixture(t,'valid');
   assert.equal(ok.status,0,ok.stderr);
   assert.match(ok.stdout,/^Codex Plus 9.8.7 已重载$/m);
+  for (const mode of ['plain_first', 'plain_last']) {
+    const result = runStatusFixture(t, mode);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /^Codex Plus 9.8.7 已重载$/m);
+  }
   const mismatch=runStatusFixture(t,'valid','1.2.3');
   assert.equal(mismatch.status,1);
   assert.match(mismatch.stderr,/版本与安装清单不一致/);
@@ -222,6 +227,10 @@ test('managed CDP status helper fails closed for incomplete or conflicting role 
   const cases = [
     ['empty', /必须恰好为 1 个/u],
     ['unbound_pair', /必须恰好为 1 个/u],
+    ['same_id', /必须恰好为 1 个/u],
+    ['alias_socket', /必须恰好为 1 个/u],
+    ['same_socket', /必须恰好为 1 个/u],
+    ['other_claim', /必须恰好为 1 个/u],
     ['duplicate', /必须恰好为 1 个/u],
     ['secretary', /角色或 nonce/u],
     ['unbound', /角色或 nonce/u],
