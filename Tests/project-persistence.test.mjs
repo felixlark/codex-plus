@@ -304,7 +304,8 @@ function managedPage(epoch='epoch-a',authority=null){
   assert.match(preamble,/function managedPageIdentity/);
   const events={};
   Object.assign(page,{URL,setTimeout,clearTimeout,addEventListener:(name,fn)=>{events[name]=fn;}});
-  const relay=authority?readFileSync(new URL('../skill/runtime/supervisor-relay.js',import.meta.url),'utf8'):'';
+  const relay=authority?['receipt-store.js','supervisor-relay.js']
+    .map(file=>readFileSync(new URL('../skill/runtime/' + file,import.meta.url),'utf8')).join('\n'):'';
   Object.assign(page,{structuredClone,__smartShadowCodexUseAuthority:authority});
   const install=()=>vm.runInNewContext(preamble+relay+';\n'+persistence+'\n})();',page);
   install();
