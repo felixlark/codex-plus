@@ -81,8 +81,9 @@ test('reconnect does not depend on any ordering adapter',()=>{
   const bg={protocol:5,registered:2},sidebar={protocol:1,bound:true};
   assert.equal(needsSidebarReconnect(bg,sidebar),false);
   assert.equal(needsSidebarReconnect(null,sidebar),true);
+  assert.equal(needsSidebarReconnect(bg,sidebar,true,true),true);
   const controller=readControllerFile(new URL('../Sources/CodexPlus/Resources/controller.mjs', import.meta.url),'utf8');
-  assert.doesNotMatch(controller,/__codexPlusProjectOrder|\badaptSidebar\b/);
+  assert.doesNotMatch(controller,/__codexPlusProjectOrder\s*\?*\.sort\(|\badaptSidebar\b/);
 });
 test('actual reviewed host composes background and collapse adapters without changing order, parses, and removes only shared collapse writers',async t=>{
   let a;try{a=await openAsar('/Applications/ChatGPT.app');}catch(e){if(e.code==='ENOENT'){t.skip();return;}throw e;}

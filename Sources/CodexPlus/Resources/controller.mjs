@@ -143,7 +143,7 @@ async function reconnectEnhancements(){
   };
   try{
     if(!allIds.length)throw Error('unavailable');
-    for(const id of allIds){const state=await evaluate(id,'({background:globalThis.__codexPlusBackgroundSuggestions?.inspect(),sidebar:globalThis.__codexPlusSidebarLayout?.snapshot()})');if(needsSidebarReconnect(state.background,state.sidebar,sidebarSupported))ids.push(id);}
+    for(const id of allIds){const state=await evaluate(id,'({background:globalThis.__codexPlusBackgroundSuggestions?.inspect(),sidebar:globalThis.__codexPlusSidebarLayout?.snapshot(),legacyOrder:typeof globalThis.__codexPlusProjectOrder?.sort==="function"})');if(needsSidebarReconnect(state.background,state.sidebar,sidebarSupported,state.legacyOrder))ids.push(id);}
     for(const id of allIds)await evaluate(id,`(()=>{globalThis.__codexPlusReconnectGuard?.dispose();globalThis.__codexPlusReconnectGuard=(${createReconnectGuard.toString()})(${JSON.stringify(operation)},${inspectReconnectSafety.toString()},${canReconnectPage.toString()});return true;})()`);
     for(const id of ids){
       if(before!==windowSet()||stopping||suggestions.enabled)throw Error('state-changed');
@@ -159,7 +159,7 @@ async function reconnectEnhancements(){
     while(Date.now()<deadline){
       if(before!==windowSet()||stopping||suggestions.enabled)throw Error('state-changed');
       let ready=true;
-      for(const id of allIds){try{const state=await evaluate(id,'({background:globalThis.__codexPlusBackgroundSuggestions?.inspect(),sidebar:globalThis.__codexPlusSidebarLayout?.snapshot()})');if(needsSidebarReconnect(state.background,state.sidebar,sidebarSupported))ready=false;}catch{ready=false;}}
+      for(const id of allIds){try{const state=await evaluate(id,'({background:globalThis.__codexPlusBackgroundSuggestions?.inspect(),sidebar:globalThis.__codexPlusSidebarLayout?.snapshot(),legacyOrder:typeof globalThis.__codexPlusProjectOrder?.sort==="function"})');if(needsSidebarReconnect(state.background,state.sidebar,sidebarSupported,state.legacyOrder))ready=false;}catch{ready=false;}}
       if(ready){ok=true;reason='reconnected';break;}
       await new Promise(resolve=>setTimeout(resolve,100));
     }

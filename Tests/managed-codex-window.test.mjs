@@ -436,9 +436,14 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
       'smart-shadow.managed-codex-window.v1',
       JSON.stringify({alwaysVisible: false, use24Hour: false, roleSort: true}),
     );
+    document.body.setAttribute("data-sidebar-navigation-root", "");
+    window.oldRef = {current: {rows: ["manager", "specialist"], visited: true}};
+    document.body.__reactFiber$test = {memoizedProps:{sidebarRef:{}},memoizedState:{memoizedState:window.oldRef}};
+    window.__codexPlusProjectOrder = {dispose(){delete window.__codexPlusProjectOrder;}};
     return true;
   })()`);
   await install(cdp);
+  assert.equal(await cdp.evaluate('!window.__codexPlusProjectOrder && window.oldRef.current === null'), true);
   assert.deepEqual(await cdp.evaluate(`['specialist','manager','plain'].map(id => document.querySelector('#role-' + id).style.order)`), ['0','1','2']);
   status = await cdp.evaluate('globalThis.__smartShadowManagedWindow.status()');
   assert.deepEqual(status.settings, {

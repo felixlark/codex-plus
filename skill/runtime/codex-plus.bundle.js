@@ -76,6 +76,40 @@ const managedIdentityCurrent = managedCapture?.current;
     use24Hour: true,
     commandTSplit: true,
   });
+  // Only an upgrade from the old DOM sorter can leave a stale keyboard cursor.
+  const legacyOrder = globalThis.__codexPlusProjectOrder;
+  if (typeof legacyOrder?.dispose === "function") {
+    legacyOrder.dispose();
+    invalidateLegacyNavigation();
+  }
+
+  function invalidateLegacyNavigation() {
+    const root = document.querySelector("[data-sidebar-navigation-root]");
+    if (!root) return;
+    const key = Object.keys(root).find(name => name.startsWith("__reactFiber$"));
+    if (!key) return;
+    let fiber = root[key];
+    while (fiber?.return) fiber = fiber.return;
+    const pending = [fiber];
+    const seen = new Set();
+    while (pending.length && seen.size < 50_000) {
+      const node = pending.pop();
+      if (!node || seen.has(node)) continue;
+      seen.add(node);
+      pending.push(node.sibling, node.child);
+      if (!node.memoizedProps?.sidebarRef) continue;
+      let hook = node.memoizedState;
+      for (let i = 0; hook && i < 20; i++, hook = hook.next) {
+        const ref = hook.memoizedState;
+        const cache = ref?.current;
+        if (Array.isArray(cache?.rows) && "visited" in cache) {
+          ref.current = null;
+          return;
+        }
+      }
+    }
+  }
+
   const old = globalThis.__smartShadowManagedWindow;
   old?.dispose?.();
 
@@ -5271,8 +5305,6 @@ const managedIdentityCurrent = managedCapture?.current;
   mount();
   return api.status();
 })()
-;
-globalThis.__codexPlusProjectOrder?.dispose?.();
 ;
 ;(() => {
   const VERSION = 2;
