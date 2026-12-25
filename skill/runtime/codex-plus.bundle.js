@@ -1838,7 +1838,7 @@ const managedIdentityCurrent = managedCapture?.current;
 })()
 ;
 (() => {
-  const VERSION = "1.9.6";
+  const VERSION = "1.9.7";
   const WINDOW_ROLE_SCHEMA = 1;
   const WINDOW_ROLE_IDS = Object.freeze({
     "secretary-office": {label: "秘书办公室", glyph: "秘"},
@@ -5495,176 +5495,6 @@ const managedIdentityCurrent = managedCapture?.current;
   return api;
 })();
 ;
-// Also usable for in-place maintenance without loading the UI or message bridge.
-// Call inside the relay Web Lock. All data values are the original JSON strings.
-function createReceiptStore() {
-  const name = "codex-use-receipts";
-  const prefix = "codex-use.receipt.v1.";
-  const archive = "smart-shadow.archive.codex-use-receipts.v1";
-  // A single constant-size witness detects loss/replacement of IndexedDB.
-  const witness = "codex-use.db-id";
-  const hex = /^[a-f0-9]{64}$/u;
-  const check = ok => { if (!ok) throw Error("receipt storage conflict"); };
-
-  function validate(key, raw) {
-    check(typeof key === "string" && key.startsWith(prefix) && hex.test(key.slice(prefix.length)));
-    check(typeof raw === "string");
-    const row = JSON.parse(raw);
-    check([row.markerId, row.digest, row.scopeDigest].every(x => typeof x === "string" && hex.test(x)));
-    check(["threadId", "projectId", ...("turnId" in row ? ["turnId"] : [])]
-      .every(field => typeof row[field] === "string" && row[field].length));
-  }
-
-  function open(audit) {
-    return new Promise((resolve, reject) => {
-      const request = indexedDB.open(name, 1);
-      let blocked = false;
-      request.onblocked = () => { blocked = true; reject(Error("receipt database blocked")); };
-      request.onerror = () => reject(request.error);
-      request.onupgradeneeded = () => {
-        if (audit || blocked || localStorage.getItem(witness) !== null) {
-          request.transaction.abort();
-          return;
-        }
-        request.result.createObjectStore("receipts");
-        request.result.createObjectStore("meta").add({id: crypto.randomUUID(), count: 0}, "ledger");
-      };
-      request.onsuccess = () => {
-        const db = request.result;
-        db.onversionchange = () => db.close();
-        if (blocked) db.close();
-        else resolve(db);
-      };
-    });
-  }
-
-  const read = request => new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-
-  async function transaction(mode, work, audit = false) {
-    const db = await open(audit);
-    try {
-      const tx = db.transaction(["receipts", "meta"], mode, {durability: "strict"});
-      const done = new Promise((resolve, reject) => {
-        tx.oncomplete = resolve;
-        tx.onabort = () => reject(tx.error ?? Error("receipt transaction aborted"));
-      });
-      const store = tx.objectStore("receipts");
-      const meta = tx.objectStore("meta");
-      try {
-        const ledger = await read(meta.get("ledger"));
-        check(ledger?.id && ledger.count === await read(store.count()));
-        const id = localStorage.getItem(witness);
-        check(id === null || id === ledger.id);
-        if (!audit && id === null && (mode === "readwrite" || ledger.count > 0)) {
-          localStorage.setItem(witness, ledger.id);
-        }
-        const before = ledger.count;
-        const result = await work(store, ledger);
-        if (before !== ledger.count) meta.put(ledger, "ledger");
-        await done;
-        return result;
-      } catch (error) {
-        try { tx.abort(); } catch {} // already aborted
-        await done.catch(() => {});
-        throw error;
-      }
-    } finally {
-      db.close();
-    }
-  }
-
-  async function migrate() {
-    const sources = new Map();
-    const rows = new Map();
-    function collect(pair) {
-      check(Array.isArray(pair) && pair.length === 2);
-      const [key, raw] = pair;
-      validate(key, raw);
-      check(!rows.has(key) || rows.get(key) === raw);
-      rows.set(key, raw);
-    }
-    const packed = localStorage.getItem(archive);
-    if (packed !== null) {
-      const pairs = JSON.parse(packed);
-      check(Array.isArray(pairs));
-      pairs.forEach(collect);
-      sources.set(archive, packed);
-    }
-    for (const key of Object.keys(localStorage)) {
-      if (!key.startsWith(prefix)) continue;
-      const raw = localStorage.getItem(key);
-      collect([key, raw]);
-      sources.set(key, raw);
-    }
-    if (!sources.size) return 0;
-
-    // No source cleanup until a second transaction verifies the committed bytes.
-    await transaction("readwrite", async (store, ledger) => {
-      for (const [key, raw] of rows) {
-        const prior = await read(store.get(key));
-        if (prior === undefined) {
-          store.add(raw, key);
-          ledger.count++;
-        } else check(prior === raw);
-      }
-    });
-    await transaction("readonly", async store => {
-      for (const [key, raw] of rows) check(await read(store.get(key)) === raw);
-    });
-    for (const [key, raw] of sources) check(localStorage.getItem(key) === raw);
-    for (const [key, raw] of sources) {
-      check(localStorage.getItem(key) === raw);
-      localStorage.removeItem(key);
-      check(localStorage.getItem(key) === null);
-    }
-    return rows.size;
-  }
-
-  async function get(key) {
-    await migrate();
-    const raw = await transaction("readonly", store => read(store.get(key)));
-    check(localStorage.getItem(archive) === null && localStorage.getItem(key) === null);
-    if (raw === undefined) return null;
-    validate(key, raw);
-    return raw;
-  }
-
-  async function save(key, raw, expected = null) {
-    validate(key, raw);
-    await migrate();
-    await transaction("readwrite", async (store, ledger) => {
-      if (expected === null) {
-        store.add(raw, key);
-        ledger.count++;
-      } else {
-        check(await read(store.get(key)) === expected);
-        store.put(raw, key);
-      }
-    });
-    check(await get(key) === raw);
-  }
-  // Historical evidence only. Never create a DB, migrate, claim or return a reply.
-  async function lookup(reference) {
-    let key = reference;
-    if (typeof key !== "string") {
-      const {subject, requestId} = reference;
-      check(typeof subject === "string" && typeof requestId === "string" && requestId.length);
-      const bytes = new TextEncoder().encode(JSON.stringify(["codex-use", subject, requestId]));
-      const hash = await crypto.subtle.digest("SHA-256", bytes);
-      key = prefix + Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, "0")).join("");
-    }
-    check(key.startsWith(prefix) && hex.test(key.slice(prefix.length)));
-    const raw = await transaction("readonly", store => read(store.get(key)), true);
-    check(localStorage.getItem(archive) === null && localStorage.getItem(key) === null);
-    if (raw === undefined) return {state: "unknown"};
-    validate(key, raw);
-    return {state: "recorded", raw};
-  }
-  return {get, save, migrate, lookup};
-}
 ;(() => {
   const VERSION = 1;
   const PROTOCOL = 1;
@@ -7188,7 +7018,6 @@ function createReceiptStore() {
 
   // Only the local host supplies this context. Never derive grants from wire arguments.
   const MODULE = "codex-use";
-  const receipts = createReceiptStore();
   const token = {type: "string", pattern: "^[A-Za-z0-9._:-]{1,128}$"};
   const threadId = {type: "string", pattern: "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$"};
   const message = {type: "string", minLength: 1, maxLength: 8000};
@@ -7196,7 +7025,6 @@ function createReceiptStore() {
     ["thread.list", {}],
     ["thread.read", {threadId}],
     ["message.enqueue", {threadId, message}],
-    ["message.result", {threadId, enqueueId: token}],
   ]);
 
   function exactFields(value, fields) {
@@ -7280,8 +7108,7 @@ function createReceiptStore() {
           additionalProperties: false},
         outputSchema: {type: "object", required: ["state"], additionalProperties: false,
           properties: {state: {type: "string"}, threadId,
-            threadIds: {type: "array", items: threadId}, turnCount: {type: "integer"},
-            result: {type: "string"}, truncated: {type: "boolean"}}},
+            threadIds: {type: "array", items: threadId}, turnCount: {type: "integer"}}},
       });
     }
     const live = currentPolicy();
@@ -7299,89 +7126,25 @@ function createReceiptStore() {
     return area && root && area.contains(root) ? area : null;
   }
 
-  function receiptNode(area, marker) {
-    const nodes = [...area.querySelectorAll(
-      '[role="group"][aria-label^="Preview queued message"],[data-user-message-bubble]'
-    )].filter(node => node.textContent.includes(marker));
-    return nodes.length === 1 ? nodes[0] : null;
-  }
-
-  async function receiptState(area, record, enqueueId, includeResult, current, key, raw) {
-    const unknown = {state: "unknown"};
-    const marker = "[[cu:" + record.markerId + "]]";
-    const node = receiptNode(area, marker);
-    const text = node?.textContent;
-    if (!text?.startsWith(marker + "\n")) return unknown;
-    const body = text.slice(marker.length + 1);
-    const digest = await sha256(JSON.stringify([record.threadId, body]));
-    // Re-evaluate the same evidence after releasing the Web Lock. Never carry
-    // assistant text across an async boundary.
-    async function inspect(expectedRaw, disclose = false) {
-      if (await receipts.get(key) !== expectedRaw) return unknown;
-      const policy = current();
-      if (!policy || targetArea(record.threadId) !== area ||
-          digest !== record.digest || receiptNode(area, marker) !== node || node.textContent !== text) {
-        return unknown;
+  // Only observe the preview produced by this click. Never inspect past turns.
+  function queuePreview(area, marker, text, policy, entry, requestId) {
+    const nodes = [...area.querySelectorAll('[role="group"][aria-label^="Preview queued message"]')]
+      .filter(node => node.textContent.includes(marker));
+    if (!nodes.length) return null;
+    if (nodes.length !== 1 || nodes[0].textContent !== text) return {state: "unknown"};
+    if (managedGateway) {
+      const matches = policy.bindings.filter(item => item.enqueueId === requestId ||
+        item.markerId === entry.markerId);
+      const queued = matches[0];
+      if (matches.length !== 1 || queued.state !== "queued" || queued.turnId ||
+          queued.enqueueId !== requestId || queued.markerId !== entry.markerId ||
+          queued.threadId !== entry.threadId || queued.digest !== entry.digest ||
+          !validString(queued.queueId, token) ||
+          policy.bindings.some(item => item !== queued && item.queueId === queued.queueId)) {
+        return {state: "unknown"};
       }
-      if (!node.matches("[data-user-message-bubble]")) {
-        if (managedGateway) {
-          const matches = policy.bindings.filter(item => item.enqueueId === enqueueId ||
-            item.markerId === record.markerId);
-          const queued = matches[0];
-          if (matches.length !== 1 || queued.state !== "queued" || queued.turnId ||
-              queued.enqueueId !== enqueueId || queued.markerId !== record.markerId ||
-              queued.threadId !== record.threadId || queued.digest !== digest ||
-              !validString(queued.queueId, token) ||
-              policy.bindings.some(item => item !== queued && item.queueId === queued.queueId)) return unknown;
-        }
-        return record.turnId ? unknown : {state: "queued"};
-      }
-      const turn = node.closest("[data-content-search-turn-key]");
-      const turnId = turn?.getAttribute("data-content-search-turn-key");
-      if (!validString(turnId, token) || !area.contains(turn) ||
-          [...area.querySelectorAll("[data-content-search-turn-key]")]
-            .filter(item => item.getAttribute("data-content-search-turn-key") === turnId).length !== 1 ||
-          turn.querySelectorAll("[data-user-message-bubble]").length !== 1 ||
-          (record.turnId && turnId !== record.turnId) || !Array.isArray(policy.bindings)) return unknown;
-      // A marker alone can be copied. Require a one-to-one mapping in the host ledger.
-      const bindings = policy.bindings.filter(item => item.enqueueId === enqueueId ||
-        item.markerId === record.markerId || item.turnId === turnId);
-      const binding = bindings[0];
-      if (bindings.length !== 1 || binding.enqueueId !== enqueueId ||
-          binding.markerId !== record.markerId || binding.digest !== digest ||
-          binding.threadId !== record.threadId || binding.turnId !== turnId) return unknown;
-      if (!record.turnId) {
-        record.turnId = turnId;
-        const updated = JSON.stringify(record);
-        await receipts.save(key, updated, expectedRaw);
-        return inspect(updated, disclose);
-      }
-      const status = managedGateway ? binding.state : turn.getAttribute("data-turn-status");
-      if (managedGateway && !["consumed","executing","completed","failed","interrupted"].includes(status)) {
-        return unknown;
-      }
-      if (status === "failed" || status === "interrupted") return {state: status};
-      const output = turn.querySelectorAll("[data-response-update-item]");
-      if (status !== "completed") return {state: managedGateway ? status : (output.length ? "executing" : "consumed")};
-      if (!includeResult) return {state: "completed"};
-      const answers = [...output].filter(item => item.matches('[data-conversation-role="assistant"]'));
-      const answer = answers[0];
-      if (answers.length !== 1 || answer.closest("[data-content-search-turn-key]") !== turn ||
-          answer.closest("[data-user-message-bubble]") || !answer.innerText.trim() ||
-          !validString(binding.responseId, token) ||
-          answer.getAttribute("data-response-update-item") !== binding.responseId) return unknown;
-      if (!disclose) return {state: "completed"};
-      const result = answer.innerText;
-      return {state: "completed", result: result.slice(0, 8000), truncated: result.length > 8000};
     }
-    const first = await inspect(raw);
-    if (!includeResult || first.state === "unknown") return first;
-    const expectedRaw = JSON.parse(raw).turnId ? raw : JSON.stringify(record);
-    const initialState = first.state;
-    return async () => {
-      const final = await inspect(expectedRaw, true);
-      return final.state === initialState ? final : unknown;
-    };
+    return {state: "queued"};
   }
 
   function queueControls(root) {
@@ -7411,36 +7174,19 @@ function createReceiptStore() {
       button.getAttribute("aria-disabled") !== "true" ? button : null;
   }
 
-  async function gatewayMessage(context, tool, args, requestId, current) {
+  async function gatewayMessage(args, requestId, current) {
     const policy = current();
     if (!policy) return {state: "denied"};
     const id = args.threadId;
-    const writing = tool === "message.enqueue";
-    const operation = await sha256(JSON.stringify([
-      MODULE, context.subject, writing ? requestId : args.enqueueId,
-    ]));
-    // Keep the key stable across navigation so a new document cannot resend.
-    const key = "codex-use.receipt.v1." + operation;
     const scopeDigest = await sha256(JSON.stringify([
       policy.projectId, policy.windowBindingId, policy.generation, policy.documentEpoch,
       ...(managedGateway ? [policy.targetProof.senderThreadId] : []),
     ]));
 
-    const digest = writing ? await sha256(JSON.stringify([id, args.message])) : null;
+    const digest = await sha256(JSON.stringify([id, args.message]));
     if (!current()) return {state: "denied"};
     const area = targetArea(id);
     if (!area) return {state: "target_mismatch"};
-    const raw = await receipts.get(key);
-    if (raw !== null) {
-      const record = JSON.parse(raw);
-      if (record.threadId !== id || (writing && record.digest !== digest)) {
-        return {state: "conflict"};
-      }
-      if (!/^[a-f0-9]{64}$/u.test(record.markerId) ||
-          record.projectId !== policy.projectId || record.scopeDigest !== scopeDigest) return {state: "unknown"};
-      return receiptState(area, record, writing ? requestId : args.enqueueId, !writing, current, key, raw);
-    }
-    if (!writing) return {state: "unknown"};
     const {editor, root} = editorFor(id);
     if (!editor?.isContentEditable || !canStageQueue(root)) return {state: "queue_unavailable"};
     if (hasDraft(editor, root).draft || normalizedEditorText(editorText(editor))) {
@@ -7452,10 +7198,9 @@ function createReceiptStore() {
     const text = marker + "\n" + args.message;
     const entry = {threadId: id, digest, markerId, scopeDigest, projectId: policy.projectId};
     if (managedGateway) {
-      // The host atomically consumes a single-use permit, even if page storage
-      // was cleared. Ambiguous claims must never open a second submission.
+      // Only the host can authorize this action.
       const live = current();
-      if (!live || live.bindings.some(item => item.enqueueId === requestId)) return {state: "unknown"};
+      if (!live) return {state: "denied"};
       const claim = await claimEnqueue.call(authority, Object.freeze({
         ...entry, enqueueId: requestId, senderThreadId: live.targetProof.senderThreadId,
         subject: live.subject, generation: live.generation, documentEpoch: live.documentEpoch,
@@ -7463,13 +7208,8 @@ function createReceiptStore() {
       }));
       const refreshed = current();
       if (!refreshed || claim?.state !== "claimed" || claim.markerId !== markerId ||
-          claim.enqueueId !== requestId || claim.digest !== digest ||
-          refreshed.bindings.some(item => item.enqueueId === requestId) ||
-          await receipts.get(key) !== null) return {state: "unknown"};
+          claim.enqueueId !== requestId || claim.digest !== digest) return {state: "unknown"};
     }
-    const record = JSON.stringify(entry);
-    // Persist before touching the composer. An interrupted attempt is reconciled only.
-    await receipts.save(key, record);
     let submitted = false;
     try {
       if (!current() || targetArea(id) !== area || !composerIsCurrent(id, root, editor) ||
@@ -7484,21 +7224,17 @@ function createReceiptStore() {
         return queueButton(root);
       }, 1000);
       if (!current()) return {state: "denied"};
-      if (!button || await receipts.get(key) !== record ||
-          targetArea(id) !== area || queueButton(root) !== button ||
-          !composerIsCurrent(id, root, editor) || root.querySelector(ATTACHMENT_SELECTOR) ||
-          editorText(editor) !== text) return {state: "unknown"};
-      if (!current()) return {state: "denied"};
-      if (queueButton(root) !== button || !composerIsCurrent(id, root, editor) || root.querySelector(ATTACHMENT_SELECTOR) ||
-          editorText(editor) !== text) return {state: "unknown"};
+      if (!button || button === "abort" || targetArea(id) !== area ||
+          queueButton(root) !== button || !composerIsCurrent(id, root, editor) ||
+          root.querySelector(ATTACHMENT_SELECTOR) || editorText(editor) !== text) return {state: "unknown"};
       submitted = true;
       button.click();
-      const receipt = await waitFor(() => {
-        if (!current() || targetArea(id) !== area) return {state: "unknown"};
-        if (!receiptNode(area, marker)) return null;
-        return receiptState(area, entry, requestId, false, current, key, record);
+      const preview = await waitFor(() => {
+        const live = current();
+        if (!live || targetArea(id) !== area) return {state: "unknown"};
+        return queuePreview(area, marker, text, live, entry, requestId);
       }, 1000);
-      return receipt ?? {state: "unknown"};
+      return preview ?? {state: "unknown"};
     } finally {
       if (!submitted && composerIsCurrent(id, root, editor) && editorText(editor) === text && !root.querySelector(ATTACHMENT_SELECTOR)) {
         clearInjectedText(editor, text);
@@ -7551,9 +7287,9 @@ function createReceiptStore() {
     try {
       const snapshot = structuredClone(args);
       const result = await navigator.locks.request(LOCK_NAME, {mode: "exclusive"},
-        () => gatewayMessage(context, tool, snapshot, requestId, current));
+        () => gatewayMessage(snapshot, requestId, current));
       if (!current()) return {state: "denied"};
-      return typeof result === "function" ? await result() : result;
+      return result;
     } catch {
       return {state: "unknown"};
     }
