@@ -9,7 +9,6 @@ final class CodexLauncher: ObservableObject {
     @Published private(set) var suggestionSummary = "已关闭"
     @Published private(set) var reconnectResult: String?
     @Published private(set) var sidebarSummary = "等待页面接入"
-    @Published private(set) var orderSummary = "等待连接"
     var onOpenSettings: (() -> Void)?
     var onOwnership: (([String: Any]?) -> Void)?
     private var controllerOutput: Pipe?
@@ -224,7 +223,6 @@ final class CodexLauncher: ObservableObject {
             snapshot = value
         }
         let entries = snapshot["pageEntries"] as? [String: Any]
-        let order = snapshot["projectOrder"] as? [String: Any]
         let connected = controller?.isRunning == true
         let sidebar = snapshot["sidebarLayout"] as? [String: Any]
         if !connected { sidebarSummary = "等待连接" }
@@ -249,7 +247,6 @@ final class CodexLauncher: ObservableObject {
         pageSummary = connected && entries?["phase"] as? String == "active"
             ? "已接入 · 左下角 Plus 设置与上方贪吃蛇"
             : (entries?["supported"] as? Bool == false ? "当前 Codex 版本待适配；菜单栏设置可用" : "等待页面连接；普通启动后需正常退出，再按 F6")
-        orderSummary = connected && order?["phase"] as? String == "active" ? "已启用 · 需处理、未读与进行中优先" : "尚未接入"
         if controller?.isRunning == true {
             switch snapshot["phase"] as? String {
             case "active":
@@ -259,11 +256,11 @@ final class CodexLauncher: ObservableObject {
             default: summary = "正在连接 Codex…"
             }
         } else if ownedHost() != nil {
-            summary = "Codex 正在运行；正在恢复自动排序连接"
+            summary = "Codex 正在运行；正在恢复页面增强连接"
         } else if profile == nil && !NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex").isEmpty {
-            summary = "打开 Codex · 人工窗口增强；正常退出后从 F6 启动可启用自动排序"
+            summary = "打开 Codex · 人工窗口增强"
         } else if snapshot["phase"] as? String == "failed" {
-            summary = "自动排序暂不可用：\(snapshot["error"] as? String ?? "连接失败")"
+            summary = "页面增强暂不可用：\(snapshot["error"] as? String ?? "连接失败")"
         } else { summary = "打开 Codex · 人工窗口增强 · Codex Plus 在菜单栏运行" }
     }
 
@@ -383,7 +380,7 @@ final class CodexLauncher: ObservableObject {
         }
         NSWorkspace.shared.openApplication(at: appURL, configuration: config) { [weak self] app, _ in
             DispatchQueue.main.async {
-                self?.summary = "已打开官方 Codex；当前版本的自动排序尚未适配"
+                self?.summary = "已打开官方 Codex"
                 if let app { self?.place(app) }
             }
         }

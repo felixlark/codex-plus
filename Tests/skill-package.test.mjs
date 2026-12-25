@@ -15,10 +15,6 @@ const featureSource = readFileSync(
   path.join(root, 'skill/runtime/codex-plus.js'),
   'utf8',
 ).replaceAll('"__CODEX_PLUS_VERSION__"', JSON.stringify(manifest.version));
-const projectOrderSource = readFileSync(
-  path.join(root, 'skill/runtime/project-order.js'),
-  'utf8',
-);
 const appServerAdapterSource = readFileSync(
   path.join(root, 'skill/runtime/app-server-adapter.js'),
   'utf8',
@@ -60,7 +56,7 @@ test('Skill bundle contains the full managed window and Codex Plus runtime', () 
       bundle.indexOf('__codexPlusSkill'),
   );
   assert.ok(
-    bundle.indexOf(projectOrderSource.trimStart()) <
+    bundle.indexOf(featureSource.trimStart()) <
       bundle.indexOf(appServerAdapterSource.trimStart()),
   );
   assert.ok(
@@ -76,7 +72,7 @@ test('Skill bundle contains the full managed window and Codex Plus runtime', () 
       bundle.indexOf(projectPersistenceSource.trimStart()),
   );
   assert.equal(bundle.includes(pinSource.trimStart()), true);
-  assert.equal(bundle.includes(projectOrderSource.trimStart()), true);
+
   assert.equal(bundle.includes(appServerAdapterSource.trimStart()), true);
   assert.equal(bundle.includes(relaySource.trimStart()), true);
   assert.equal(bundle.includes(projectPersistenceSource.trimStart()), true);

@@ -9,7 +9,7 @@ Codex Plus 是 Smart Shadow 受管 Codex 的页面增强源码与可安装 Skill
 - 测试：`./scripts/test`
 - 安装位置：`~/.agents/skills/codex-plus`
 
-Smart Shadow App 只负责唯一受管 Codex 宿主、CDP 注入，以及「操作 → 重载 Codex Plus」菜单项和设置页同名手动入口。日期时间、`Command+T` 分屏、设置面板、主管/专员 GitHub Issue 导航、Projects 区待决/未读优先排序、通用主管 CDP 投递、项目新任务自动分屏和窗口角色标识等页面功能在本仓迭代，更新 Skill 后不需要重装 App。
+Smart Shadow App 只负责唯一受管 Codex 宿主、CDP 注入，以及「操作 → 重载 Codex Plus」菜单项和设置页同名手动入口。日期时间、`Command+T` 分屏、设置面板、主管/专员 GitHub Issue 导航、通用主管 CDP 投递、项目新任务自动分屏和窗口角色标识等页面功能在本仓迭代，更新 Skill 后不需要重装 App。
 
 1.7.1 已移除两套自动 heartbeat 生命周期：Pinned/Unpinned 只保留 Codex 原生侧栏的视觉分区，不再投递项目组任务；新项目也不会被自动建立主管任务或 heartbeat。既有 Project、线程、heartbeat、Issue、评论和浏览器内历史数据都不删除；通用投递入口继续只服务显式的手动 A2A 调用。
 

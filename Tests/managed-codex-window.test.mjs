@@ -371,7 +371,6 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
     showDate: true,
     use24Hour: true,
     commandTSplit: true,
-    roleSort: true,
   });
   assert.equal(initial.entryVisible, true);
   assert.equal(initial.persistence, '已保存');
@@ -412,9 +411,8 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
     '日期+时间',
     '24 小时制',
     'Command+T 分屏',
-    '主管优先排序',
   ]);
-  assert.deepEqual(rendered.rows.map(row => row.checked), ['true', 'true', 'true', 'true', 'true']);
+  assert.deepEqual(rendered.rows.map(row => row.checked), ['true', 'true', 'true', 'true']);
   assert.deepEqual(rendered.hook, {
     label: '收尾检查',
     checked: 'false',
@@ -427,42 +425,27 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
       specialist: document.querySelector('#role-specialist').style.order,
       plain: document.querySelector('#role-plain').style.order,
     }))()`),
-    {manager: '0', specialist: '1', plain: '2'},
-  );
-  let toggled = await clickSetting(cdp, 'roleSort');
-  assert.equal(toggled.found, true);
-  assert.equal(toggled.panelOpen, true);
-  status = await cdp.evaluate('globalThis.__smartShadowManagedWindow.status()');
-  assert.equal(status.settings.roleSort, false);
-  assert.deepEqual(
-    await cdp.evaluate(`(() => ({
-      manager: document.querySelector('#role-manager').style.order,
-      specialist: document.querySelector('#role-specialist').style.order,
-      plain: document.querySelector('#role-plain').style.order,
-    }))()`),
     {manager: '1', specialist: '0', plain: '2'},
   );
-  toggled = await clickSetting(cdp, 'roleSort');
-  assert.equal(toggled.panelOpen, true);
-  status = await cdp.evaluate('globalThis.__smartShadowManagedWindow.status()');
-  assert.equal(status.settings.roleSort, true);
+  assert.equal((await clickSetting(cdp, 'roleSort')).found, false);
+  let toggled;
 
   await preparePage(cdp);
   await cdp.evaluate(`(() => {
     localStorage.setItem(
       'smart-shadow.managed-codex-window.v1',
-      JSON.stringify({alwaysVisible: false, use24Hour: false}),
+      JSON.stringify({alwaysVisible: false, use24Hour: false, roleSort: true}),
     );
     return true;
   })()`);
   await install(cdp);
+  assert.deepEqual(await cdp.evaluate(`['specialist','manager','plain'].map(id => document.querySelector('#role-' + id).style.order)`), ['0','1','2']);
   status = await cdp.evaluate('globalThis.__smartShadowManagedWindow.status()');
   assert.deepEqual(status.settings, {
     alwaysVisible: false,
     showDate: true,
     use24Hour: false,
     commandTSplit: true,
-    roleSort: true,
   });
   assert.equal(
     await cdp.evaluate(`getComputedStyle(document.querySelector('#assistant-parent')).opacity`),
@@ -491,7 +474,6 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
       showDate: false,
       use24Hour: true,
       commandTSplit: true,
-      roleSort: true,
     },
   );
 
@@ -514,7 +496,6 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
     showDate: true,
     use24Hour: false,
     commandTSplit: true,
-    roleSort: true,
   });
   assert.match(
     await cdp.evaluate(`document.querySelector('#user-time').textContent`),
@@ -537,7 +518,6 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
   status = await cdp.evaluate('globalThis.__smartShadowManagedWindow.status()');
   assert.equal(status.settings.showDate, false);
   assert.equal(status.settings.use24Hour, false);
-  assert.equal(status.settings.roleSort, true);
   assert.match(
     await cdp.evaluate(`document.querySelector('#user-time').textContent`),
     /^0?4:04\s*PM$/,
@@ -549,7 +529,6 @@ test('managed Codex window runtime', {timeout: 60_000}, async t => {
   status = await cdp.evaluate('globalThis.__smartShadowManagedWindow.status()');
   assert.equal(status.settings.showDate, true);
   assert.equal(status.settings.use24Hour, true);
-  assert.equal(status.settings.roleSort, true);
 
   const noSplit = await dispatchCommandT(cdp);
   assert.equal(noSplit.defaultPrevented, false);

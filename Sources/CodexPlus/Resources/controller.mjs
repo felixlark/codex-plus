@@ -21,7 +21,7 @@ import {loadAttemptLedger} from './attempt-ledger.mjs';
 
 let adapterURL=new URL('./inspect-sidebar-model.mjs',import.meta.url);
 try{await fs.access(adapterURL);}catch{adapterURL=new URL('../../../scripts/inspect-sidebar-model.mjs',import.meta.url);}
-const {openAsar,adaptSidebar,adaptReloadRoute,reviewedHostResource,reviewedRouteResource}=await import(adapterURL.href);
+const {openAsar,adaptReloadRoute,reviewedHostResource,reviewedRouteResource}=await import(adapterURL.href);
 const {values}=parseArgs({options:{app:{type:'string',default:'/Applications/ChatGPT.app'},profile:{type:'string'},state:{type:'string'},attach:{type:'boolean',default:false},'auto-send-suggestions':{type:'boolean',default:false},'suggestion-acceptance-thread':{type:'string'}}});
 const acceptanceThread=normalizeAcceptanceThread(values['suggestion-acceptance-thread']);
 const stateFile=values.state??path.join(os.homedir(),'Library/Application Support/codex-plus/enhancements/launcher/state.json');
@@ -143,7 +143,7 @@ async function reconnectEnhancements(){
   };
   try{
     if(!allIds.length)throw Error('unavailable');
-    for(const id of allIds){const state=await evaluate(id,'({background:globalThis.__codexPlusBackgroundSuggestions?.inspect(),sidebar:globalThis.__codexPlusSidebarLayout?.snapshot(),order:globalThis.__codexPlusProjectOrder?.protocol})');if(needsSidebarReconnect(state.background,state.sidebar,sidebarSupported,state.order))ids.push(id);}
+    for(const id of allIds){const state=await evaluate(id,'({background:globalThis.__codexPlusBackgroundSuggestions?.inspect(),sidebar:globalThis.__codexPlusSidebarLayout?.snapshot()})');if(needsSidebarReconnect(state.background,state.sidebar,sidebarSupported))ids.push(id);}
     for(const id of allIds)await evaluate(id,`(()=>{globalThis.__codexPlusReconnectGuard?.dispose();globalThis.__codexPlusReconnectGuard=(${createReconnectGuard.toString()})(${JSON.stringify(operation)},${inspectReconnectSafety.toString()},${canReconnectPage.toString()});return true;})()`);
     for(const id of ids){
       if(before!==windowSet()||stopping||suggestions.enabled)throw Error('state-changed');
@@ -159,7 +159,7 @@ async function reconnectEnhancements(){
     while(Date.now()<deadline){
       if(before!==windowSet()||stopping||suggestions.enabled)throw Error('state-changed');
       let ready=true;
-      for(const id of allIds){try{const state=await evaluate(id,'({background:globalThis.__codexPlusBackgroundSuggestions?.inspect(),sidebar:globalThis.__codexPlusSidebarLayout?.snapshot(),order:globalThis.__codexPlusProjectOrder?.protocol})');if(needsSidebarReconnect(state.background,state.sidebar,sidebarSupported,state.order))ready=false;}catch{ready=false;}}
+      for(const id of allIds){try{const state=await evaluate(id,'({background:globalThis.__codexPlusBackgroundSuggestions?.inspect(),sidebar:globalThis.__codexPlusSidebarLayout?.snapshot()})');if(needsSidebarReconnect(state.background,state.sidebar,sidebarSupported))ready=false;}catch{ready=false;}}
       if(ready){ok=true;reason='reconnected';break;}
       await new Promise(resolve=>setTimeout(resolve,100));
     }
@@ -221,7 +221,10 @@ async function nativeAction(message){
   process.stdout.write(JSON.stringify({type:'ui-action',version:1,action:'open-settings',requestId})+'\n');
 }
 
-const resources=[reviewedHostResource,reviewedRouteResource].map((resource,index)=>({...resource,kind:'project-order',adapt:index===0?source=>adaptSidebar(source,{host:true,resourcePath:resource.path}):adaptReloadRoute,url:'app://-/'+resource.path.replace(/^webview\//,'')}));
+const resources=[reviewedHostResource,reviewedRouteResource].map((resource,index)=>({...resource,adapt:index===0?source=>({
+  supported:createHash('sha256').update(source).digest('hex')===resource.sha256,
+  source:source.toString(), reason:'unreviewed-host-source'
+}):adaptReloadRoute,url:'app://-/'+resource.path.replace(/^webview\//,'')}));
 async function samplingSupported(archive){
   const entry=archive.entries.find(e=>e.path===reviewedSamplingResource.path);
   if(!entry||createHash('sha256').update(await archive.read(entry)).digest('hex')!==reviewedSamplingResource.sha256)return false;
@@ -290,7 +293,7 @@ async function main(){
     const footer=archive.entries.find(e=>e.path===reviewedFeatureResource.path);
     featureSupported=!!footer&&createHash('sha256').update(await archive.read(footer)).digest('hex')===reviewedFeatureResource.sha256;
     state.pageEntries={supported:featureSupported,phase:featureSupported?'waiting':'unsupported-host'};
-    state.projectOrder={supported:true,phase:'waiting'};
+    state.projectOrder={supported:false,phase:'native'};
     for(const resource of resources){
       try{
         const entry=archive.entries.find(e=>e.path===resource.path);if(!entry)throw new Error('Unsupported resource');
@@ -303,9 +306,9 @@ async function main(){
         if(!adaptation.supported)throw new Error('Unsupported adapter: '+adaptation.reason);
         if(resource.path===reviewedHostResource.path){const sidebar=adaptSidebarLayout(source,adaptation.source);sidebarSupported=sidebar.supported;if(sidebar.supported)adaptation=sidebar;else state.sidebarLayout={supported:false,phase:'unsupported-host',reason:sidebar.reason};}
         resource.replacement=Buffer.from(adaptation.source).toString('base64');
-      }catch(error){state.projectOrder={supported:false,phase:'unsupported-host',reason:error.message};}
+      }catch(error){state.sidebarLayout={supported:false,phase:'unsupported-host',reason:error.message};break;}
     }
-    if(!state.projectOrder.supported){resources.length=0;suggestionSupported=false;sidebarSupported=false;state.sidebarLayout={supported:false,phase:'unsupported-host'};}
+    if(resources.some(resource=>!resource.replacement)){resources.length=0;suggestionSupported=false;sidebarSupported=false;state.sidebarLayout={supported:false,phase:'unsupported-host'};}
     state.suggestionAutoSend={...suggestions.status(),supported:suggestionSupported,storageReady:attemptStoreReady};
   }finally{await archive.close();}
 
@@ -319,12 +322,6 @@ async function main(){
       await synchronizeOwnership();
       if(!cdp?.open||!ownership.scope)return;
       await trackLifecycle(settleHumanCreations());
-      if(state.projectOrder.supported){
-        const pages=[];
-        for(const [id,s]of sessions)if(s.main){const r=await command(id,'Runtime.evaluate',{expression:'globalThis.__codexPlusProjectOrder?.protocol',returnByValue:true});pages.push({protocol:r.result.value??null});}
-        const status={supported:true,protocol:10,phase:pages.length&&pages.every(p=>p.protocol===10)?'active':pages.some(p=>p.protocol!==null)?'page-reload-required':'waiting',pages};
-        if(JSON.stringify(status)!==JSON.stringify(state.projectOrder)){state.projectOrder=status;await publish();}
-      }
       if(sidebarSupported){
         for(const [id,s]of sessions)if(s.main)await queueSidebar(id);
         const pages=[...sessions.values()].filter(s=>s.main).map(s=>s.sidebarStatus??{phase:'waiting'});
@@ -411,8 +408,6 @@ async function attach({sessionId,targetInfo}){
     session.main=true;
     if(featureSupported)await command(sessionId,'Runtime.evaluate',{expression:featureSource});
     if(suggestionSupported)await updateSuggestionPolicy();
-    const runtime=await command(sessionId,'Runtime.evaluate',{expression:'globalThis.__codexPlusProjectOrder?.protocol',returnByValue:true});
-    state.projectOrder.phase=runtime.result.value===10?'active':'page-reload-required';
   }catch{await disposeSession(sessionId,session);}
 }
   async function response(sessionId,event){
@@ -427,7 +422,7 @@ async function attach({sessionId,targetInfo}){
       if(stopping||quiesced){await original();return;}
       const bytes=body.base64Encoded?Buffer.from(body.body,'base64'):Buffer.from(body.body);
       if(createHash('sha256').update(bytes).digest('hex')!==resource.sha256){state.errors.push('Unreviewed response');await original();return;}
-      await command(sessionId,'Fetch.fulfillRequest',{requestId:event.requestId,responseCode:200,responseHeaders:headers(event),body:resource.replacement});finished=true;state.adapted++;state.phase='active';if(resource.kind==='project-order')state.projectOrder.phase='active';
+      await command(sessionId,'Fetch.fulfillRequest',{requestId:event.requestId,responseCode:200,responseHeaders:headers(event),body:resource.replacement});finished=true;state.adapted++;state.phase='active';
     }catch(error){state.errors.push('Response adaptation failed');try{await original();}catch{await cdp.call('Target.detachFromTarget',{sessionId}).catch(()=>{});}}
     finally{await publish();}
   }
