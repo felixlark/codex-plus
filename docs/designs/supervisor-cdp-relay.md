@@ -24,7 +24,7 @@ globalThis.__codexPlusSupervisorRelay.deliver({
 
 页面只使用 Smart Shadow 已注入的现有受管 Codex 页面、DOM 和 `electronBridge`。不启动 F Server、helper daemon、代理、监督进程、第二 app-server 或第二 CDP owner。
 
-正式投递不调用 `thread/queue/add`、`thread/resume` 或 `turn/start`。`project/list` 只用于读取项目组登记；`project/update` 不参与投递、Pin、Unpin 或 heartbeat 执行。
+正式投递不调用 `thread/queue/add`、`thread/resume` 或 `turn/start`。`project/list` 只用于读取项目组登记；`project/update` 不参与投递。
 
 ## 身份与登记
 
@@ -65,17 +65,9 @@ marker：
 
 提交后无法确认、标记重复或现场恢复失败均返回 `unknown`，中继不会自动重试。目标身份、草稿和授权检查仍在提交前执行。
 
-## Pin / Unpin
+## 目标不在侧栏时的查找
 
-`pin-project-board.js` 继续负责 Pinned 多窗口并集、事实版本、`manual_hold`、Unpin 只暂停 heartbeat 和 Project 零写边界。它不再自己维护 Queue/turn 发送分支，只把结构化 Pin/Unpin 任务交给本入口。
-
-当目标主管行已不在侧栏可见（真实 Unpin 会移出 Pinned 并从当前侧栏列表消失）时，本入口才回退到 Codex 原生 UI Search：点击可见的 `Search` 按钮，读取唯一 `[role="dialog"].unified-search-dialog` 与 `input[aria-label="Search"]`，按目标 thread ID 匹配唯一的 `[data-search-result-key]`；无结果、多结果或打开后 `data-above-composer-conversation-id` 不是目标 thread ID 都失败关闭。只在侧栏行缺失时进入该回退，不改变正常行导航；注入、marker 和原现场恢复仍走同一路径。
-
-Pin 仅按既有置顶业务状态判断同一代操作是否需要执行，不复制中继回执。已投递的 `sent` 保持已投。发送中、结果未知、旧失败和旧传输未确认的状态即使强制刷新也不会再次投递。仅明确未提交的草稿、阻塞与忙碌等待状态可以继续。置顶动作或事实版本变化时进入新一代。
-
-没有 `codex_plus_project_issue` 时，`codex_plus_registry_source` 必须是同一 repository 下的 GitHub Issue URL；否则在项目登记阶段 fail closed，不进入 relay。已有合法 project Issue 时，registry source 只作来源记录。
-
-页面不写 automation。目标主管收到任务后，使用自己的正式 automation 入口处理 heartbeat。`project/update` 最多保存项目组 metadata，不执行投递或 heartbeat。
+当目标主管行已不在侧栏可见时，本入口才回退到 Codex 原生 UI Search：点击可见的 `Search` 按钮，读取唯一 `[role="dialog"].unified-search-dialog` 与 `input[aria-label="Search"]`，按目标 thread ID 匹配唯一的 `[data-search-result-key]`；无结果、多结果或打开后 `data-above-composer-conversation-id` 不是目标 thread ID 都失败关闭。只在侧栏行缺失时进入该回退，不改变正常行导航；注入、marker 和原现场恢复仍走同一路径。
 
 ## 验收
 
@@ -87,7 +79,6 @@ Pin 仅按既有置顶业务状态判断同一代操作是否需要执行，不�
 - 主区与右栏隔离，缺失或歧义主区失败关闭；
 - composer 重挂载竞态不会向旧 editor 提交；
 - 相同请求号使用独立标记，发送后重复标记保持 `unknown`；
-- Pin 无回执迁移、异常、写入失败和强制刷新均不重发不确定任务；
 - bridge 不可用、发送后读回失败、原现场恢复失败；
 - 源码不含新进程、worker 或三类退役传输调用。
 

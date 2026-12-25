@@ -195,7 +195,7 @@ async function launchPage(t) {
   return cdp;
 }
 
-test('rollback removes only the project bootstrap lifecycle', () => {
+test('bundle excludes bootstrap and Pin task lifecycles', () => {
   assert.match(manifest.version, /^1\.\d+\.\d+$/u);
   for (const removed of [
     'skill/runtime/supervisor-bootstrap.js',
@@ -209,6 +209,10 @@ test('rollback removes only the project bootstrap lifecycle', () => {
     'smart-shadow.project-supervisor-bootstrap',
     'codex-plus.supervisor-bootstrap',
     'automation_update',
+    'codex-plus.project-pin-board',
+    'codex-plus.pin-board.v2.state.',
+    'codex-plus.pin-board.v1.dispatch.',
+    'codex-plus.pin-board.v3',
   ]) {
     assert.equal(bundle.includes(marker), false, marker);
   }

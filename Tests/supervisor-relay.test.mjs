@@ -1127,10 +1127,10 @@ test('rendered markdown code fences do not strand the injected task', async t =>
     stripCodeFencesAfterSetText: true,
   });
   const message = [
-    '[Codex Plus｜项目组 Unpin 暂停任务]',
-    '只暂停唯一 heartbeat，不改 Project。',
+    '[格式核对]',
+    '请检查以下示例。',
     '```json',
-    JSON.stringify({action: 'unpin', preserve: {projectWrites: 'NONE'}}, null, 2),
+    JSON.stringify({format: 'markdown', options: {preview: true}}, null, 2),
     '```',
     '回复时请使用说人话技能，重新格式化。',
   ].join('\n');
@@ -1144,7 +1144,8 @@ test('rendered markdown code fences do not strand the injected task', async t =>
   assert.equal(state.currentThreadID, ORIGINAL_ID);
   assert.equal(state.targetDraft, '');
   assert.equal(state.bubbles.length, 1);
-  assert.match(state.bubbles[0], /"projectWrites": "NONE"/u);
+  assert.match(state.bubbles[0], /"format": "markdown"/u);
+  assert.match(state.bubbles[0], /"preview": true/u);
 });
 
 test('target draft blocks injection and preserves both drafts', async t => {
