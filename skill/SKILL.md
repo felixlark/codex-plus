@@ -73,9 +73,8 @@ Smart Shadow 负责一个受管宿主、一个专员主页面和一个原生窗�
 
 ## 结构
 
-- `runtime/managed-codex-window.js`：Smart Shadow 设置、收尾检查开关、消息日期时间、`Command+T` 分屏和主管/专员排序。
+- `runtime/managed-codex-window.js`：Smart Shadow 设置、收尾检查开关、消息日期时间、`Command+T` 分屏。
 - `runtime/codex-plus.js`：设置入口复用、项目新任务自动分屏和窗口角色标识。
-- `runtime/project-order.js`：Projects 区项目组按待决、进行中、仅有未读、其余排序，同级按最近更新时间；同时覆盖旧侧栏和新版 Projects 表格。
 - `runtime/app-server-adapter.js`：对当前受管页面真实的 `script[type=module][src]` 做受控 `await import()`，只接受模块导出的函数型 `__webpack_require__`，再以 `GaA7.appServices.appServerManagers` 和 `ready` 事件里的真实 generation、`manager.sendRequest` 供 `project/list`、`thread/read` 与 relay 身份核验共享；不依赖 DOM 自定义属性或预置全局，不执行脚本文本，不启动第二 app-server，`mcp-request` 不再承担正式 Pin/Unpin 路径。
 - `runtime/supervisor-relay.js`：提供 `globalThis.__codexPlusSupervisorRelay.deliver(payload)`，在现有受管页面内完成精确身份核对、原生侧栏导航、composer 注入、原生发送、marker 读回和现场恢复。
 - `runtime/pin-project-board.js`：观察项目组主管进入或离开 Pinned 区，按项目组 metadata 的精确主管 thread ID 生成结构化任务，并调用上述统一投递入口；不持有 GitHub token，不直接改 automation 文件。
@@ -94,11 +93,11 @@ Smart Shadow 负责一个受管宿主、一个专员主页面和一个原生窗�
 ## 当前功能
 
 - 复用受管 Codex 左下角已有的 `Smart Shadow 设置` 按钮，不再额外显示第二个增强按钮。
-- 在现有设置面板中提供收尾检查、消息时间常显、日期、24 小时制和 `Command+T` 分屏，以及主管优先排序。消息时间优先读取官方逐条起止时间；没有逐条数据时，用当前可见回合的真实宿主时间作标记，不补造消息时间。
+- 在现有设置面板中提供收尾检查、消息时间常显、日期、24 小时制和 `Command+T` 分屏。消息时间优先读取官方逐条起止时间；没有逐条数据时，用当前可见回合的真实宿主时间作标记，不补造消息时间。
 - 项目新任务或移动到项目后，页面用官方 `thread/metadata/update` 把项目 ID 写回线程库。启动时已有的项目成员作为基线，不自动批量补历史欠账；无法唯一映射的项目保留 `unknown`。
 - 项目组主管进入 Pinned 区后，按项目组登记 metadata 的 `codex_plus_supervisor_thread_id` 找到唯一主管任务，生成 `codex-plus.project-pin-board/v1` 结构化任务并通过统一 CDP/UI 入口投递；支持 Pin / Unpin、多窗口并集、重复 Pin/重载幂等和 `manual_hold` fail closed。页面只记录注入与 marker 读回 receipt，不把投递写成 Project、Issue、heartbeat 或列已创建。
 - 打开 GitHub Issue 前按标签 ID、webview URL 和已核目标记录查重；唯一目标复用并置前，多个同目标只记录、不自动删除。
-- Projects 区默认项目组优先显示待决或未读项目；同等情况按最近更新时间排序，并保留 Pinned、Departments 和自定义分区。点击或键盘打开项目后先延后重排，待收起项目、按 Escape、Tab 移出项目或点击项目外部时再使用最新状态排序；同一次导航把焦点程序化移到正文不会提前释放。重排后会清空原生 `Next/Previous Sidebar Item` 的旧行缓存，菜单和快捷键继续按当前可见顺序导航。
+- 侧栏任务和项目组按 Codex 原生顺序显示，增强不按角色、未读、待决或运行状态重排。
 - 打开部门主管任务时，右侧自动展开该部门 GitHub Issue 列表；打开项目主管任务时，按当前任务工作区对应的项目仓库打开 Issue 列表。新标签以创建增量和主 frame 导航事件确认归属，不依赖尚不可读的 webview URL；已有同一目标 Tab 时直接切回，不重复新建。
 - 打开专员任务时，优先按当前线程的已登记标题绑定打开唯一主 Issue 详情。绑定明确缺失时，十部门项目按已核实的项目名到规范仓映射选仓库，并核对规范仓确实挂在该项目；Cabinet 这类 ChatGPT-backed 项目还要核对本地项目、provider 项目和线程顺序三项绑定。普通项目只有在原生项目组真实包含当前线程且仓库解析唯一时才打开。没有可信项目组、仓库有歧义或绑定冲突时保持失败关闭。右侧已有会话时只采用主区线程身份，不替换右栏标签或内容。
 - 受管专员页保留原有角色标识，仅用于辨识，不触发设置或导航。

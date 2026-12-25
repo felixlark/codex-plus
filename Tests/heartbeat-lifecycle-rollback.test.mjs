@@ -403,7 +403,7 @@ test('restored Pin runtime never revives the project bootstrap', async t => {
   assert.equal(initial.pinRuntime, 'object');
   assert.equal(initial.bootstrapRuntime, 'undefined');
   assert.equal(initial.relay, true);
-  assert.equal(initial.projectOrder, true);
+  assert.equal(initial.projectOrder, false);
   assert.equal(initial.projectPersistence, true);
   assert.equal(initial.version, manifest.version);
   assert.equal(initial.hasPinField, true);

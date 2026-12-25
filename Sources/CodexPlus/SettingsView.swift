@@ -17,7 +17,6 @@ struct SettingsView: View {
             Divider()
             Text("页面增强").font(.headline)
             Text(launcher.pageSummary).font(.callout).foregroundColor(.secondary)
-            Text("项目排序：\(launcher.orderSummary)").font(.callout).foregroundColor(.secondary)
             Text("侧栏布局：\(launcher.sidebarSummary)").font(.callout).foregroundColor(.secondary)
             Text("展开与折叠只影响当前窗口。移动到其他屏幕或新开窗口时，恢复该屏幕上次的布局；同屏已有窗口保持各自状态。布局仅保存在本机。")
                 .font(.caption).foregroundColor(.secondary)

@@ -1,7 +1,8 @@
+import {readFileSync as readControllerFile} from 'node:fs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createSidebarLayout,sanitizeSidebarValues,resolveSidebarDisplay,adaptSidebarLayout,SidebarProfiles,needsSidebarReconnect} from '../Sources/CodexPlus/Resources/sidebar-layout.mjs';
-import {openAsar,reviewedHostResource,adaptSidebar,parser,walk} from '../scripts/inspect-sidebar-model.mjs';
+import {openAsar,reviewedHostResource,parser,walk} from '../scripts/inspect-sidebar-model.mjs';
 import {adaptBackgroundSuggestions} from '../Sources/CodexPlus/Resources/suggestion-auto-send.mjs';
 
 const screenA='11111111-1111-1111-1111-111111111111',screenB='22222222-2222-2222-2222-222222222222';
@@ -74,25 +75,25 @@ test('only expansion values are admitted, not arbitrary data, commands or unknow
   assert.deepEqual(sanitizeSidebarValues({builtin:{threads:true},list:false,[custom]:true}),{builtin:{threads:true},list:false,[custom]:true});
 });
 test('protocol5 without sidebar bridge must reload; readiness requires both bridges',()=>{
-  const bg={protocol:5,registered:2};assert.equal(needsSidebarReconnect(bg,{protocol:1,bound:true},true,9),true);assert.equal(needsSidebarReconnect(bg,null,true,10),true);assert.equal(needsSidebarReconnect(bg,{protocol:1,bound:false},true,10),true);assert.equal(needsSidebarReconnect(bg,{protocol:1,bound:true},true,10),false);assert.equal(needsSidebarReconnect(bg,null,false,10),false);
+  const bg={protocol:5,registered:2};assert.equal(needsSidebarReconnect(bg,null,true),true);assert.equal(needsSidebarReconnect(bg,{protocol:1,bound:false},true),true);assert.equal(needsSidebarReconnect(bg,{protocol:1,bound:true},true),false);assert.equal(needsSidebarReconnect(bg,null,false),false);
 });
-test('reconnect upgrades old project ordering even when the other page bridges are ready',()=>{
+test('reconnect does not depend on any ordering adapter',()=>{
   const bg={protocol:5,registered:2},sidebar={protocol:1,bound:true};
-  assert.equal(needsSidebarReconnect(bg,sidebar,true,6),true);
-  assert.equal(needsSidebarReconnect(bg,sidebar,true,undefined),true);
-  assert.equal(needsSidebarReconnect(bg,sidebar,true,null),true);
-  assert.equal(needsSidebarReconnect(bg,sidebar,true,7),true);
-  assert.equal(needsSidebarReconnect(bg,sidebar,true,8),true);
-  assert.equal(needsSidebarReconnect(bg,sidebar,true,9),true);
-  assert.equal(needsSidebarReconnect(bg,sidebar,true,10),false);
+  assert.equal(needsSidebarReconnect(bg,sidebar),false);
+  assert.equal(needsSidebarReconnect(null,sidebar),true);
+  assert.equal(needsSidebarReconnect(bg,sidebar,true,true),true);
+  const controller=readControllerFile(new URL('../Sources/CodexPlus/Resources/controller.mjs', import.meta.url),'utf8');
+  assert.doesNotMatch(controller,/__codexPlusProjectOrder\s*\?*\.sort\(|\badaptSidebar\b/);
 });
-test('actual reviewed host composes all three adapters, parses, and removes only shared collapse writers',async t=>{
+test('actual reviewed host composes background and collapse adapters without changing order, parses, and removes only shared collapse writers',async t=>{
   let a;try{a=await openAsar('/Applications/ChatGPT.app');}catch(e){if(e.code==='ENOENT'){t.skip();return;}throw e;}
   try{
-    const original=await a.read(a.entries.find(e=>e.path===reviewedHostResource.path));
-    const project=await adaptSidebar(original,{host:true,resourcePath:reviewedHostResource.path});assert.equal(project.supported,true);
-    const background=adaptBackgroundSuggestions(original,project.source);assert.equal(background.supported,true);
+    const entry=a.entries.find(e=>e.path===reviewedHostResource.path);
+    if(!entry)return t.skip('Installed app lacks the reviewed legacy host resource');
+    const original=await a.read(entry);
+    const background=adaptBackgroundSuggestions(original);assert.equal(background.supported,true);
     const result=adaptSidebarLayout(original,background.source);assert.equal(result.supported,true,result.reason);
+    assert.doesNotMatch(result.source,/__codexPlusProjectOrder/);
     const ast=(await parser()).parse(result.source,{ecmaVersion:'latest',sourceType:'module'});const modules={};
     walk(ast,p=>{if(p.type==='Property'&&['RFDv','jFzS'].includes(p.key?.name))modules[p.key.name]=result.source.slice(p.start,p.end);});
     assert.ok(modules.RFDv.includes('T=__cpSidebar.family'));assert.ok(modules.RFDv.includes('C=__cpSidebar.atom'));assert.ok(modules.RFDv.includes('A=__cpSidebar.atom'));

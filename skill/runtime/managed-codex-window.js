@@ -6,8 +6,41 @@
     showDate: true,
     use24Hour: true,
     commandTSplit: true,
-    roleSort: true,
   });
+  // Only an upgrade from the old DOM sorter can leave a stale keyboard cursor.
+  const legacyOrder = globalThis.__codexPlusProjectOrder;
+  if (typeof legacyOrder?.dispose === "function") {
+    legacyOrder.dispose();
+    invalidateLegacyNavigation();
+  }
+
+  function invalidateLegacyNavigation() {
+    const root = document.querySelector("[data-sidebar-navigation-root]");
+    if (!root) return;
+    const key = Object.keys(root).find(name => name.startsWith("__reactFiber$"));
+    if (!key) return;
+    let fiber = root[key];
+    while (fiber?.return) fiber = fiber.return;
+    const pending = [fiber];
+    const seen = new Set();
+    while (pending.length && seen.size < 50_000) {
+      const node = pending.pop();
+      if (!node || seen.has(node)) continue;
+      seen.add(node);
+      pending.push(node.sibling, node.child);
+      if (!node.memoizedProps?.sidebarRef) continue;
+      let hook = node.memoizedState;
+      for (let i = 0; hook && i < 20; i++, hook = hook.next) {
+        const ref = hook.memoizedState;
+        const cache = ref?.current;
+        if (Array.isArray(cache?.rows) && "visited" in cache) {
+          ref.current = null;
+          return;
+        }
+      }
+    }
+  }
+
   const old = globalThis.__smartShadowManagedWindow;
   old?.dispose?.();
 
@@ -25,9 +58,6 @@
       commandTSplit: typeof value?.commandTSplit === "boolean"
         ? value.commandTSplit
         : DEFAULTS.commandTSplit,
-      roleSort: typeof value?.roleSort === "boolean"
-        ? value.roleSort
-        : DEFAULTS.roleSort,
     };
   }
 
@@ -1298,7 +1328,6 @@
     installFormatter();
     refreshTimeLabels();
     scheduleTimeline();
-    applyRoleSort();
   }
 
   function schedule() {
@@ -1316,18 +1345,6 @@
       .replaceAll("'", "&#39;");
   }
 
-  const ROLE_SORT_BOUNDARY = "(?:$|[\\s｜|：:·/（(【\\[—-])";
-  const MANAGER_ROLE = new RegExp(`^\\s*主管${ROLE_SORT_BOUNDARY}`, "u");
-  const LEADER_ROLE = new RegExp(`^\\s*(?:总监|主任|经理)${ROLE_SORT_BOUNDARY}`, "u");
-  const SPECIALIST_ROLE = new RegExp(`^\\s*(?:专员|干事)${ROLE_SORT_BOUNDARY}`, "u");
-
-  function roleRank(title) {
-    if (MANAGER_ROLE.test(title)) return 0;
-    if (LEADER_ROLE.test(title)) return 1;
-    if (SPECIALIST_ROLE.test(title)) return 2;
-    return 3;
-  }
-
   function restoreRoleOrder(row) {
     if (row.dataset.smartShadowOriginalOrder === undefined) return;
     row.style.order = row.dataset.smartShadowOriginalOrder;
@@ -1335,30 +1352,8 @@
     delete row.dataset.smartShadowRole;
   }
 
-  function applyRoleSort() {
-    const lists = document.querySelectorAll('div[role="list"][aria-label^="Chats in "]');
-    for (const list of lists) {
-      const rows = [...list.children].map((row, index) => {
-        const button = row.querySelector?.('button[aria-label]');
-        const title = button?.getAttribute("aria-label")?.trim() ?? "";
-        return { row, index, title, rank: roleRank(title) };
-      });
-      if (!settings.roleSort) {
-        for (const { row } of rows) restoreRoleOrder(row);
-        continue;
-      }
-      const ordered = [...rows].sort((left, right) =>
-        left.rank - right.rank || left.index - right.index
-      );
-      for (const [position, { row, rank }] of ordered.entries()) {
-        if (row.dataset.smartShadowOriginalOrder === undefined) {
-          row.dataset.smartShadowOriginalOrder = row.style.order;
-        }
-        row.dataset.smartShadowRole = String(rank);
-        row.style.order = String(position);
-      }
-    }
-  }
+  // Only undo inline orders written by an older version.
+  document.querySelectorAll("[data-smart-shadow-original-order]").forEach(restoreRoleOrder);
 
   function sideChatTabs() {
     return [...document.querySelectorAll('[role="tab"][aria-label^="Side chat"]')]
@@ -1506,7 +1501,6 @@
         ${row("showDate", "日期+时间", "消息时间同时显示本机日期和具体时间")}
         ${row("use24Hour", "24 小时制", "统一显示为 24 小时格式")}
         ${row("commandTSplit", "Command+T 分屏", "已有 Side chat 时聚焦原分屏，不重复叠加")}
-        ${row("roleSort", "主管优先排序", "同一项目中主管任务排在专员任务前")}
         <div class="hook">
           <div class="row">
             <div class="copy">
