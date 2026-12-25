@@ -25,6 +25,12 @@ Smart Shadow 负责一个受管宿主、一个专员主页面和一个原生窗�
 
 受管页面采用 `local-read-only` 模式。等待同文档读取完成后，按线程归属和本地项目字典核对页面上的项目行。读取中为 `initializing`，读取失败为 `blocked`，可见归属冲突时为 `partial`。就绪只证明本地基线通过。服务端映射仍为 `serverMappingVerified=false`，本地编号不能代替服务端编号。此模式不轮询项目、不写回归属、不启动依赖旧接口的 Pin 轮询或 App Server 适配器。消息接口保持关闭。重新签发后由宿主重新注入。
 
+## 历史操作查账
+
+在已核实的原受管文档内，仅加载本安装目录的 `runtime/receipt-store.js` 到临时闭包，无需启动侧栏或派发组件。在闭包内调用 `await createReceiptStore().lookup({subject, requestId})`，或传入完整旧键。此入口只读同源 IndexedDB 的 `codex-use-receipts/receipts`，不创建数据库、不迁移、不领取发送授权。返回的 `recorded` 只证明已登记，`raw` 供本机逐值核对，切勿外发。是否已发送或完成须另查宿主绑定与原回合。遇到未知、异常或冲突，保留原引用查账，禁止重投。
+
+维护时在 `codex-plus.supervisor-relay.delivery.v1` 独占 Web Lock 内调用 `await createReceiptStore().migrate()`。启动消息操作时也会检查归档和散键。中断后按原来源继续，冲突先核对，不覆盖。页面只保留定长库标识 `codex-use.db-id`，不得删除。另一个中继账本不在迁移范围。
+
 ## Codex Use 页面接口
 
 模块名为 `codex-use`。旧 Skill 名、清单格式、安装目录、重载路径和 `__codexPlusSkill` 继续供原宿主使用。两组接口随同一 bundle 装载和卸载。
