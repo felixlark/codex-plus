@@ -72,7 +72,7 @@ Smart Shadow 负责一个受管宿主、一个专员主页面和一个原生窗�
 - `runtime/codex-plus.js`：设置入口复用、项目新任务自动分屏和窗口角色标识。
 - `runtime/app-server-adapter.js`：对当前受管页面真实的 `script[type=module][src]` 做受控 `await import()`，只接受模块导出的函数型 `__webpack_require__`，再以 `GaA7.appServices.appServerManagers` 和 `ready` 事件里的真实 generation、`manager.sendRequest` 供 `project/list`、`thread/read` 与 relay 身份核验共享；不依赖 DOM 自定义属性或预置全局，不执行脚本文本，不启动第二 app-server。
 - `runtime/supervisor-relay.js`：提供 `globalThis.__codexPlusSupervisorRelay.deliver(payload)`，在现有受管页面内完成精确身份核对、原生侧栏导航、composer 注入、原生发送、marker 读回和现场恢复。
-- `runtime/pin-project-board.js`：在启用观察的页面按已核对的线程身份读取原生置顶状态，汇总各窗口观察。置顶变化不发送消息、不修改心跳、不保存任务历史。
+- `runtime/pin-project-board.js`：在启用观察的页面按已核对的线程身份读取原生置顶状态，仅观察当前窗口。置顶变化不发送消息、不修改心跳、不保存任务历史。
 - `runtime/codex-plus.bundle.js`：由脚本生成，是 Smart Shadow 实际读取的 runtime。
 
 ## 更新流程

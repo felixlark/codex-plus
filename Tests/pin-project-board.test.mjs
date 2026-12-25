@@ -275,7 +275,6 @@ async function installFixture(cdp, {
   failProjectList = false,
   failThreadRead = false,
   threadReadDelayMs = 0,
-  windowId = 'current-window',
   preloadWindows = null,
   resetStorage = true,
   failOfficialProjectList = false,
@@ -292,10 +291,6 @@ async function installFixture(cdp, {
     globalThis.__pinTestCleanupOfficial = () => controller.abort();
     if (${JSON.stringify(resetStorage)}) localStorage.clear();
     sessionStorage.clear();
-    sessionStorage.setItem(
-      'codex-plus.pin-board.window-id.v1',
-      ${JSON.stringify(windowId)}
-    );
     document.body.innerHTML = ${JSON.stringify(pinnedDOM(pinned, collapsed))};
     globalThis.__pinTest = {
       requests: [],
@@ -323,6 +318,13 @@ async function installFixture(cdp, {
         }
         if (method === 'thread/read') {
           if (config.failThreadRead) return Promise.reject(new Error('thread read failed'));
+          if (config.holdRead) {
+            config.holdRead = false;
+            const thread = structuredClone(config.thread);
+            return new Promise(resolve => {
+              globalThis.__releasePinRead = () => resolve({thread});
+            });
+          }
           return Promise.resolve({thread: config.thread});
         }
         return Promise.resolve({});
@@ -410,10 +412,7 @@ async function installFixture(cdp, {
       const original = Storage.prototype[method];
       Storage.prototype[method] = function(...args) {
         const key = args[0];
-        if (!(this === sessionStorage && key === 'codex-plus.pin-board.window-id.v1') &&
-            !(this === localStorage && key?.startsWith('codex-plus.pin-board.v1.window.'))) {
-          globalThis.__pinTest.unexpectedStorage.push([method, key]);
-        }
+        globalThis.__pinTest.unexpectedStorage.push([method, key]);
         return original.apply(this, args);
       };
     }
@@ -488,154 +487,70 @@ for (const previous of [false, true]) {
       assert.ok(['project/list', 'thread/read'].includes(method), method);
     }
     const stored = await cdp.evaluate('({...localStorage})');
-    for (const key of Object.keys(stored)) {
-      if (key.startsWith('codex-plus.pin-board.v1.window.')) delete stored[key];
-    }
     assert.deepEqual(stored, initialStorage);
   });
 }
 
-test('a fresh peer snapshot overrides stale observations', async t => {
-  const cdp = await launchRuntime(t);
-  const other = await openRuntimePage(t, cdp);
-  await installFixture(other, {
-    pinned: true,
-    windowId: 'window-b',
-  });
-  await waitFor(async () =>
-    (await other.evaluate(
-      'globalThis.__codexPlusPinProjectBoard.status()',
-    )).projects?.[0]?.phase === 'observed',
-  );
-
-  await installFixture(cdp, {
-    pinned: false,
-    threadData: thread({section: null}),
-    windowId: 'window-a',
-    resetStorage: false,
-  });
-  await waitFor(async () => (await state(cdp)).projects?.length === 1);
-  await cdp.evaluate('globalThis.__pinTest.requests.length = 0');
-
-  const peerRecordKey =
-    `codex-plus.pin-board.v1.window.${PROJECT_ID}:window-b`;
-  await cdp.evaluate(`(() => {
-    const key = ${JSON.stringify(peerRecordKey)};
-    const value = JSON.parse(localStorage.getItem(key));
-    value.pinned = false;
-    value.evidence = 'canonical-unpinned';
-    value.observedAt = Date.now();
-    localStorage.setItem(key, JSON.stringify(value));
-  })()`);
-  await cdp.evaluate(
-    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
-  );
-  assert.equal((await state(cdp)).projects[0].coverage.anyPinned, true);
-
-  await other.evaluate(`(() => {
-    document.body.innerHTML = ${JSON.stringify(pinnedDOM(false))};
-    globalThis.__pinTest.config.thread.section = null;
-  })()`);
-  await other.evaluate(
-    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
-  );
-  await cdp.evaluate(
-    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
-  );
-  await wait(300);
-
-  assert.equal((await state(cdp)).projects[0].coverage.allUnpinned, true);
-  for (const page of [cdp, other]) {
-    assert.equal(dispatchRequests(await requests(page)).length, 0);
+test('same-origin windows observe opposite native states independently', async t => {
+  const first = await launchRuntime(t);
+  const other = await openRuntimePage(t, first);
+  await installFixture(other);
+  await installFixture(first, {pinned: false, threadData: thread({section: null}), resetStorage: false});
+  assert.equal((await state(first)).projects[0].observation.pinned, false);
+  assert.equal((await state(other)).projects[0].observation.pinned, true);
+  await other.evaluate('__codexPlusPinProjectBoard.dispose()');
+  await first.evaluate('__codexPlusPinProjectBoard.refresh()');
+  assert.equal((await state(first)).projects[0].observation.pinned, false);
+  for (const page of [first, other]) {
+    assert.deepEqual(await page.evaluate('__pinTest.unexpectedStorage'), []);
   }
 });
 
-test('a known peer that stops answering keeps coverage unknown', async t => {
+test('current sidebar changes survive stale records and stop on page exit', async t => {
   const cdp = await launchRuntime(t);
-  await installFixture(cdp, {
-    pinned: false,
-    threadData: thread({section: null}),
-    windowId: 'window-a',
-    preloadWindows: {
-      'missing-window': {
-        windowId: 'missing-window',
-        pinned: false,
-        evidence: 'canonical-unpinned',
-        observedAt: Date.now(),
-      },
-    },
-  });
-  await waitFor(async () => (await state(cdp)).projects?.length === 1);
-  await cdp.evaluate(
-    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
-  );
-  await waitFor(async () =>
-    (await state(cdp)).projects?.[0]?.coverage?.reason ===
-      'peer-snapshot-timeout',
-  );
+  const key = 'codex-plus.pin-board.v1.window.' + PROJECT_ID + ':old';
+  const stale = {windowId: 'old', pinned: true, observedAt: 1, evidence: 'pinned-row'};
+  await installFixture(cdp, {preloadWindows: {old: stale}});
+  await waitFor(async () => (await state(cdp)).projects[0]?.observation.pinned === true);
+  await setPinned(cdp, false);
+  await waitFor(async () => (await state(cdp)).projects[0]?.observation.pinned === false);
+  const current = await state(cdp);
+  assert.equal(current.projects[0].phase, 'observed');
+  assert.equal('coverage' in current.projects[0], false);
+  await cdp.evaluate('document.body.append(document.createElement("aside"))');
+  await new Promise(resolve => setTimeout(resolve, 5200));
+  assert.equal((await state(cdp)).lastRefreshAt, current.lastRefreshAt);
+  await setPinned(cdp, true);
+  await waitFor(async () => (await state(cdp)).projects[0]?.observation.pinned === true);
+  await cdp.evaluate('window.dispatchEvent(new PageTransitionEvent("pagehide"))');
+  assert.equal(await cdp.evaluate('typeof globalThis.__codexPlusPinProjectBoard'), 'undefined');
+  assert.deepEqual(await cdp.evaluate('({...localStorage})'), {[key]: JSON.stringify(stale)});
+  assert.equal(await cdp.evaluate('sessionStorage.length'), 0);
   assert.equal(dispatchRequests(await requests(cdp)).length, 0);
 });
 
-test('a stale window keeps coverage partial', async t => {
+test('a change during an outstanding read gets a final observation', async t => {
   const cdp = await launchRuntime(t);
-  await installFixture(cdp, {
-    pinned: false,
-    threadData: thread({section: null}),
-    preloadWindows: {
-      'current-window': {
-        windowId: 'current-window',
-        pinned: false,
-        evidence: 'canonical-unpinned',
-        observedAt: Date.now(),
-      },
-      'stale-window': {
-        windowId: 'stale-window',
-        pinned: false,
-        evidence: 'canonical-unpinned',
-        observedAt: Date.now() - 60_000,
-      },
-    },
-  });
-  await cdp.evaluate(
-    'globalThis.__codexPlusPinProjectBoard.refresh({force:true})',
-  );
-  await waitFor(async () =>
-    (await state(cdp)).projects?.[0]?.coverage?.reason === 'stale-window',
-  );
-  const list = await requests(cdp);
-  assert.equal(dispatchRequests(list).length, 0);
-  const status = await state(cdp);
-  assert.equal(status.projects[0].coverage.complete, false);
-  assert.equal(status.projects[0].coverage.reason, 'stale-window');
+  await installFixture(cdp);
+  await cdp.evaluate(`(() => {
+    __pinTest.config.holdRead = true;
+    void __codexPlusPinProjectBoard.refresh();
+  })()`);
+  await waitFor(() => cdp.evaluate('typeof __releasePinRead === "function"'));
+  await setPinned(cdp, false);
+  await new Promise(resolve => setTimeout(resolve, 400));
+  await cdp.evaluate('__releasePinRead()');
+  await waitFor(async () => (await state(cdp)).projects[0]?.observation.pinned === false);
+  await cdp.evaluate(`(() => {
+    window.dispatchEvent(new PageTransitionEvent("pagehide", {persisted:true}));
+    __pinTest.config.thread.section = {name: "Pinned"};
+    window.dispatchEvent(new PageTransitionEvent("pageshow", {persisted:true}));
+  })()`);
+  await waitFor(async () => (await state(cdp)).projects[0]?.observation.pinned === null);
 });
 
-test('a stale graceful leave does not block complete coverage', async t => {
-  const cdp = await launchRuntime(t);
-  await installFixture(cdp, {
-    pinned: false,
-    threadData: thread({section: null}),
-    preloadWindows: {
-      'current-window': {
-        windowId: 'current-window',
-        pinned: false,
-        evidence: 'canonical-unpinned',
-        observedAt: Date.now(),
-      },
-      'closed-window': {
-        windowId: 'closed-window',
-        pinned: null,
-        evidence: 'window-leaving',
-        observedAt: Date.now() - 60_000,
-      },
-    },
-  });
-  await waitFor(async () =>
-    (await state(cdp)).projects?.[0]?.phase === 'observed',
-  );
-  assert.equal(dispatchRequests(await requests(cdp)).length, 0);
-  const status = await state(cdp);
-  assert.equal(status.projects[0].coverage.complete, true);
-  assert.equal(status.projects[0].coverage.reason, '');
+test('Pin observation has no storage, peer channel or periodic timer', () => {
+  assert.doesNotMatch(RUNTIME, /localStorage|sessionStorage|BroadcastChannel|setInterval|snapshot-request/);
 });
 
 test('a wrong thread ID is rejected even with the same title', async t => {
@@ -681,7 +596,7 @@ test('unobserved windows cannot turn canonical Pinned into an unpinned observati
   assert.equal(dispatchRequests(await requests(cdp)).length, 0);
   const status = await state(cdp);
   assert.equal(status.projects[0].observation.pinned, null);
-  assert.equal(status.projects[0].coverage.complete, false);
+  assert.equal(status.projects[0].phase, 'observation-unknown');
 });
 
 test('a collapsed Pinned section is unknown', async t => {
@@ -696,7 +611,7 @@ test('a collapsed Pinned section is unknown', async t => {
   const status = await state(cdp);
   assert.equal(status.projects[0].observation.evidence,
     'pinned-section-collapsed');
-  assert.equal(status.projects[0].coverage.complete, false);
+  assert.equal(status.projects[0].phase, 'observation-unknown');
 });
 
 test('duplicate repository, heartbeat or Project registration fails closed', async t => {
@@ -741,14 +656,12 @@ test('project/list and thread/read failures stay unknown', async t => {
     (await state(cdp)).projects?.[0]?.phase === 'identity-unknown',
   );
   assert.equal(dispatchRequests(await requests(cdp)).length, 0);
-  const record = JSON.parse(await cdp.evaluate(`localStorage.getItem(
-    'codex-plus.pin-board.v1.window.${PROJECT_ID}:current-window'
-  )`));
+  const record = (await state(cdp)).projects[0].observation;
   assert.equal(record.pinned, null);
   assert.equal(record.evidence, 'thread-read-failed');
 });
 
-test('a failed project/list overwrites the window with registry unknown', async t => {
+test('a failed project/list cannot expose a previous observation', async t => {
   const cdp = await launchRuntime(t);
   await installFixture(cdp, {
     projectData: project(),
@@ -776,10 +689,7 @@ test('a failed project/list overwrites the window with registry unknown', async 
     return result.projects?.[0]?.error?.includes('project list failed') ||
       result.error?.includes('project list failed');
   });
-  const record = JSON.parse(await cdp.evaluate(`localStorage.getItem(
-    'codex-plus.pin-board.v1.window.${PROJECT_ID}:current-window'
-  )`));
-  assert.equal(record.pinned, null);
+  assert.equal((await state(cdp)).projects.some(p => p.observation.pinned != null), false);
   assert.equal(dispatchRequests(await requests(cdp)).length, 0);
 });
 
@@ -808,20 +718,6 @@ test('a notLoaded Pinned thread stays unknown', async t => {
     (await state(cdp)).projects?.[0]?.error === 'thread-not-ready',
   );
   assert.equal(dispatchRequests(await requests(cdp)).length, 0);
-});
-
-test('dispose records the window as leaving instead of unpinned', async t => {
-  const cdp = await launchRuntime(t);
-  await installFixture(cdp);
-  await waitFor(async () =>
-    (await state(cdp)).projects?.[0]?.phase === 'observed',
-  );
-  await cdp.evaluate('globalThis.__codexPlusPinProjectBoard.dispose()');
-  const record = JSON.parse(await cdp.evaluate(`localStorage.getItem(
-    'codex-plus.pin-board.v1.window.${PROJECT_ID}:current-window'
-  )`));
-  assert.equal(record.pinned, null);
-  assert.equal(record.evidence, 'window-leaving');
 });
 
 test('cwd and repository mismatches never dispatch', async t => {
@@ -935,7 +831,6 @@ test('mcp-request failure resolves app services from module runtime and observes
   await cdp.evaluate(RUNTIME);
   await cdp.evaluate(`(() => {
     document.body.innerHTML = ${JSON.stringify(pinnedDOM(true, false))};
-    sessionStorage.setItem('codex-plus.pin-board.window-id.v1', 'current-window');
     globalThis.__pinTest = {requests: [], officialMessages: []};
     globalThis.electronBridge = {sendMessageFromView: async () => {
       throw new Error('"mcp-request" is not implemented in Electron');
@@ -1030,7 +925,6 @@ test('registry source alone binds the supervisor and module runtime is required'
   await cdp.evaluate(RUNTIME);
   await cdp.evaluate(`(() => {
     document.body.innerHTML = ${JSON.stringify(pinnedDOM(true, false))};
-    sessionStorage.setItem('codex-plus.pin-board.window-id.v1', 'current-window');
     globalThis.__pinTest = {requests: [], officialMessages: []};
     globalThis.electronBridge = {sendMessageFromView: async () => {
       throw new Error('"mcp-request" is not implemented in Electron');
