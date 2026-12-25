@@ -1521,6 +1521,7 @@
 
   // Only the local host supplies this context. Never derive grants from wire arguments.
   const MODULE = "codex-use";
+  const receipts = createReceiptStore();
   const token = {type: "string", pattern: "^[A-Za-z0-9._:-]{1,128}$"};
   const threadId = {type: "string", pattern: "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$"};
   const message = {type: "string", minLength: 1, maxLength: 8000};
@@ -1648,9 +1649,10 @@
     const digest = await sha256(JSON.stringify([record.threadId, body]));
     // Re-evaluate the same evidence after releasing the Web Lock. Never carry
     // assistant text across an async boundary.
-    function inspect(expectedRaw, disclose = false) {
+    async function inspect(expectedRaw, disclose = false) {
+      if (await receipts.get(key) !== expectedRaw) return unknown;
       const policy = current();
-      if (!policy || targetArea(record.threadId) !== area || localStorage.getItem(key) !== expectedRaw ||
+      if (!policy || targetArea(record.threadId) !== area ||
           digest !== record.digest || receiptNode(area, marker) !== node || node.textContent !== text) {
         return unknown;
       }
@@ -1683,7 +1685,9 @@
           binding.threadId !== record.threadId || binding.turnId !== turnId) return unknown;
       if (!record.turnId) {
         record.turnId = turnId;
-        localStorage.setItem(key, JSON.stringify(record));
+        const updated = JSON.stringify(record);
+        await receipts.save(key, updated, expectedRaw);
+        return inspect(updated, disclose);
       }
       const status = managedGateway ? binding.state : turn.getAttribute("data-turn-status");
       if (managedGateway && !["consumed","executing","completed","failed","interrupted"].includes(status)) {
@@ -1703,12 +1707,12 @@
       const result = answer.innerText;
       return {state: "completed", result: result.slice(0, 8000), truncated: result.length > 8000};
     }
-    const first = inspect(raw);
+    const first = await inspect(raw);
     if (!includeResult || first.state === "unknown") return first;
-    const expectedRaw = JSON.stringify(record);
+    const expectedRaw = JSON.parse(raw).turnId ? raw : JSON.stringify(record);
     const initialState = first.state;
-    return () => {
-      const final = inspect(expectedRaw, true);
+    return async () => {
+      const final = await inspect(expectedRaw, true);
       return final.state === initialState ? final : unknown;
     };
   }
@@ -1759,7 +1763,7 @@
     if (!current()) return {state: "denied"};
     const area = targetArea(id);
     if (!area) return {state: "target_mismatch"};
-    const raw = localStorage.getItem(key);
+    const raw = await receipts.get(key);
     if (raw !== null) {
       const record = JSON.parse(raw);
       if (record.threadId !== id || (writing && record.digest !== digest)) {
@@ -1794,12 +1798,11 @@
       if (!refreshed || claim?.state !== "claimed" || claim.markerId !== markerId ||
           claim.enqueueId !== requestId || claim.digest !== digest ||
           refreshed.bindings.some(item => item.enqueueId === requestId) ||
-          localStorage.getItem(key) !== null) return {state: "unknown"};
+          await receipts.get(key) !== null) return {state: "unknown"};
     }
     const record = JSON.stringify(entry);
     // Persist before touching the composer. An interrupted attempt is reconciled only.
-    localStorage.setItem(key, record);
-    if (localStorage.getItem(key) !== record) return {state: "unknown"};
+    await receipts.save(key, record);
     let submitted = false;
     try {
       if (!current() || targetArea(id) !== area || !composerIsCurrent(id, root, editor) ||
@@ -1814,7 +1817,7 @@
         return queueButton(root);
       }, 1000);
       if (!current()) return {state: "denied"};
-      if (!button || localStorage.getItem(key) !== record ||
+      if (!button || await receipts.get(key) !== record ||
           targetArea(id) !== area || queueButton(root) !== button ||
           !composerIsCurrent(id, root, editor) || root.querySelector(ATTACHMENT_SELECTOR) ||
           editorText(editor) !== text) return {state: "unknown"};
@@ -1883,7 +1886,7 @@
       const result = await navigator.locks.request(LOCK_NAME, {mode: "exclusive"},
         () => gatewayMessage(context, tool, snapshot, requestId, current));
       if (!current()) return {state: "denied"};
-      return typeof result === "function" ? result() : result;
+      return typeof result === "function" ? await result() : result;
     } catch {
       return {state: "unknown"};
     }

@@ -9,6 +9,12 @@ import test from 'node:test';
 const RUNTIME = readFileSync(
   path.resolve(
     import.meta.dirname,
+    '../skill/runtime/receipt-store.js',
+  ),
+  'utf8',
+) + readFileSync(
+  path.resolve(
+    import.meta.dirname,
     '../skill/runtime/supervisor-relay.js',
   ),
   'utf8',

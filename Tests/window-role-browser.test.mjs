@@ -13,6 +13,7 @@ const BUNDLE = readFileSync(
   path.join(root, 'skill/runtime/codex-plus.bundle.js'),
   'utf8',
 );
+const STORE = readFileSync(path.join(root, 'skill/runtime/receipt-store.js'), 'utf8');
 const FIXTURE = `<!doctype html><meta charset=utf-8><body>
 <section data-app-action-sidebar-section
   data-app-action-sidebar-section-heading="Projects"
@@ -27,6 +28,15 @@ const FIXTURE = `<!doctype html><meta charset=utf-8><body>
   </div>
 </section>
 <pre id="result"></pre>
+<script>${STORE}
+window.records = async () => {
+  const req = indexedDB.open('codex-use-receipts');
+  const db = await new Promise(resolve => req.onsuccess = () => resolve(req.result));
+  const all = db.transaction('receipts').objectStore('receipts').getAll();
+  db.close();
+  return new Promise(resolve => all.onsuccess = () => resolve(all.result.map(JSON.parse)));
+};
+</script>
 <script>localStorage.clear(); window.policy = {
   subject:'test', projectId:'demo', generation:'1', documentEpoch:crypto.randomUUID(),
   messagesEnabled:true, targetRole:'manager',
@@ -270,8 +280,8 @@ test('Codex Use queues only on the authorized page and reconciles without replay
     bubble.dataset.userMessageBubble='';
     turn.append(bubble)`);
   assert.deepEqual(await page.eval('receipt()'), {state:'unknown'});
-  await page.eval(`const entry=Object.keys(localStorage).filter(k=>k.startsWith('codex-use.receipt.'))
-    .map(k=>JSON.parse(localStorage[k])).find(row=>original.includes(row.markerId));
+  await page.eval("records().then(rows => {window.stored=rows})");
+  await page.eval(`window.entry=stored.find(row=>original.includes(row.markerId));
     policy.bindings=[{...entry,enqueueId:'test-1',turnId:'turn1',responseId:'answer'}]`);
   assert.equal(await state('receipt()'), 'consumed');
   await page.eval(`turn.insertAdjacentHTML('beforeend',
@@ -580,10 +590,10 @@ test('managed Queue requires two live attestations and correlates a single recei
   await page.eval("policy.bindings=[{...lastClaim,queueId:'q',state:'queued'}];true");
   assert.equal(await state('enqueue()'),'queued');
   assert.equal(await state('enqueue()'),'queued');
+  await page.eval("records().then(rows => {window.stored=rows})");
   await page.eval(`window.turn=document.createElement('div');turn.dataset.contentSearchTurnKey='t';
     bubble.replaceWith(turn);bubble.removeAttribute('role');bubble.dataset.userMessageBubble='';turn.append(bubble);
-    const record=Object.keys(localStorage).filter(k=>k.startsWith('codex-use.receipt.'))
-      .map(k=>JSON.parse(localStorage[k])).find(r=>bubble.textContent.includes(r.markerId));
+    const record=stored.find(r=>bubble.textContent.includes(r.markerId));
     policy.bindings=[{...record,enqueueId:'test-1',turnId:'t',responseId:'a'}];true`);
   assert.equal(await state('receipt()'),'unknown');
   for(const phase of ['consumed','executing','completed']){
@@ -760,4 +770,52 @@ window.__sample = () => window.__samples.push([`);
     innerDisplay: '',
     listHeight: 18,
   });
+});
+
+test('receipt migration preserves bytes, resumes cleanup and blocks replay on conflicts and loss', async t => {
+  const page = await launch(t, FIXTURE.replace('secretary-office', 'supervisor-specialist'));
+  await setupComposer(page);
+  const states = await page.eval(`(async () => {
+    const prefix = 'codex-use.receipt.v1.';
+    const archive = 'smart-shadow.archive.codex-use-receipts.v1';
+    const store = createReceiptStore();
+    const hash = async value => Array.from(new Uint8Array(await crypto.subtle.digest(
+      'SHA-256', new TextEncoder().encode(JSON.stringify(value))
+    )), n => n.toString(16).padStart(2, '0')).join('');
+    const key = prefix + await hash(['codex-use', policy.subject, 'test-1']);
+    const other = prefix + 'a'.repeat(64);
+    const raw = JSON.stringify({threadId: fixtureId, projectId: policy.projectId,
+      markerId:'1'.repeat(64), digest:await hash([fixtureId,'synthetic']),
+      scopeDigest:'2'.repeat(64)}, null, 1);
+    const packed = JSON.stringify([[key,raw]]);
+    localStorage[archive] = packed;
+    localStorage[key] = raw + ' ';
+    localStorage[other] = raw;
+    localStorage.keep = 'safe';
+    const result = [(await enqueue()).state, localStorage[archive] === packed];
+    localStorage[key] = raw;
+    const remove = Storage.prototype.removeItem;
+    Storage.prototype.removeItem = () => { throw Error('interrupted'); };
+    result.push((await enqueue()).state, localStorage[archive] === packed);
+    Storage.prototype.removeItem = remove;
+    result.push((await enqueue()).state, await store.get(key) === raw,
+      await store.get(other) === raw, await store.migrate(), localStorage.keep,
+      Object.keys(localStorage).some(k => k.startsWith(prefix) || k === archive));
+    localStorage[key] = raw + ' ';
+    result.push((await enqueue()).state, localStorage[key] === raw + ' ');
+    localStorage.removeItem(key);
+    const byRequest = await store.lookup({subject:policy.subject,requestId:'test-1'});
+    const byKey = await store.lookup(key);
+    result.push(byRequest.state, byRequest.raw === raw, byKey.raw === raw);
+    result.push((await enqueue({},'different')).state);
+    const add = IDBObjectStore.prototype.add;
+    IDBObjectStore.prototype.add = function(){this.transaction.abort();};
+    result.push((await enqueue({},'fresh','new-op')).state);
+    IDBObjectStore.prototype.add = add;
+    await new Promise(resolve => indexedDB.deleteDatabase('codex-use-receipts').onsuccess = resolve);
+    result.push((await enqueue()).state, clicks, editor.textContent);
+    return result;
+  })()`);
+  assert.deepEqual(states, ['unknown',true,'unknown',true,'unknown',true,true,0,'safe',false,
+    'unknown',true,'recorded',true,true,'conflict','unknown','unknown',0,'']);
 });
