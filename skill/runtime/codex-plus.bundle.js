@@ -1838,7 +1838,7 @@ const managedIdentityCurrent = managedCapture?.current;
 })()
 ;
 (() => {
-  const VERSION = "1.9.9";
+  const VERSION = "1.9.10";
   const WINDOW_ROLE_SCHEMA = 1;
   const WINDOW_ROLE_IDS = Object.freeze({
     "secretary-office": {label: "秘书办公室", glyph: "秘"},
