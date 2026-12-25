@@ -304,7 +304,7 @@ function managedPage(epoch='epoch-a',authority=null){
   assert.match(preamble,/function managedPageIdentity/);
   const events={};
   Object.assign(page,{URL,setTimeout,clearTimeout,addEventListener:(name,fn)=>{events[name]=fn;}});
-  const relay=authority?['receipt-store.js','supervisor-relay.js']
+  const relay=authority?['supervisor-relay.js']
     .map(file=>readFileSync(new URL('../skill/runtime/' + file,import.meta.url),'utf8')).join('\n'):'';
   Object.assign(page,{structuredClone,__smartShadowCodexUseAuthority:authority});
   const install=()=>vm.runInNewContext(preamble+relay+';\n'+persistence+'\n})();',page);
@@ -556,7 +556,7 @@ test('mixed sidebar preserves remote and orphan assignments without granting mes
   const policy={
     subject:'sample',windowBindingId:'fixture-supervisor-specialist',paused:false,
     generation:'1',documentEpoch:'epoch-a',projectId:'server',roleId:'supervisor-specialist',
-    targetRole:'manager',messagesEnabled:true,grants:['codex-use/message.enqueue','codex-use/message.result'],
+    targetRole:'manager',messagesEnabled:true,grants:['codex-use/message.enqueue'],
   };
   const {page,api}=managedPage('epoch-a',{current:()=>policy});
   const containerRows=container('sample',[row(THREAD_A),row(THREAD_B),row(THREAD_C)]);

@@ -25,12 +25,6 @@ Smart Shadow 负责一个受管宿主、一个专员主页面和一个原生窗�
 
 受管页面采用 `local-read-only` 模式。等待同文档读取完成后，按线程归属和本地项目字典核对页面上的项目行。读取中为 `initializing`，读取失败为 `blocked`，可见归属冲突时为 `partial`。就绪只证明本地基线通过。服务端映射仍为 `serverMappingVerified=false`，本地编号不能代替服务端编号。此模式不轮询项目、不写回归属、不启动依赖旧接口的 Pin 轮询或 App Server 适配器。消息接口保持关闭。重新签发后由宿主重新注入。
 
-## 历史操作查账
-
-在已核实的原受管文档内，仅加载本安装目录的 `runtime/receipt-store.js` 到临时闭包，无需启动侧栏或派发组件。在闭包内调用 `await createReceiptStore().lookup({subject, requestId})`，或传入完整旧键。此入口只读同源 IndexedDB 的 `codex-use-receipts/receipts`，不创建数据库、不迁移、不领取发送授权。返回的 `recorded` 只证明已登记，`raw` 供本机逐值核对，切勿外发。是否已发送或完成须另查宿主绑定与原回合。遇到未知、异常或冲突，保留原引用查账，禁止重投。
-
-维护时在 `codex-plus.supervisor-relay.delivery.v1` 独占 Web Lock 内调用 `await createReceiptStore().migrate()`。启动消息操作时也会检查归档和散键。中断后按原来源继续，冲突先核对，不覆盖。页面只保留定长库标识 `codex-use.db-id`，不得删除。另一个中继账本不在迁移范围。
-
 ## Codex Use 页面接口
 
 模块名为 `codex-use`。旧 Skill 名、清单格式、安装目录、重载路径和 `__codexPlusSkill` 继续供原宿主使用。两组接口随同一 bundle 装载和卸载。
@@ -39,7 +33,7 @@ Smart Shadow 负责一个受管宿主、一个专员主页面和一个原生窗�
 
 宿主在加载 bundle 前提供固定的 `__smartShadowCodexUseAuthority.current()`。该同步读取器须由本地宿主维护，返回当前会话的上述字段以及 `roleId`、`messagesEnabled` 和 `bindings`。只有宿主明确提供 `messagesEnabled: true` 并且对应操作已获授权时才可发现和调用消息接口。联调期间真实消息通路保持关闭，只有合成测试启用。宿主只提供当前主体、项目和窗口内的绑定。读取器缺失、更换、断线或无法证明授权新鲜度时须停用。宿主须保护读取器的安装与来源，页面全局变量本身不构成认证。调用参数不能提供读取器或回合映射。锁内、输入前、点击前和返回前均重新核验。
 
-宿主按已验证的设备、会话、主体、项目、窗口、角色及目标页面签发不可复用的文档代次 `documentEpoch`。创建、导航、重载、重新附着或恢复时先撤销旧代次，再签发新代次。授权代次 `generation` 随授权变更或重连更新。两者及项目编号使用与请求号相同的字符串格式。窗口编号、地址和时间戳均不能代替代次。离开页面后原接口失效，恢复缓存页面须由宿主重新加载接口并签发新上下文。发现与调用均需现行授权，交付前再次核对。原请求号跨文档继续防重，旧代次回执只保留对账，不返回正文。
+宿主按已验证的设备、会话、主体、项目、窗口、角色及目标页面签发不可复用的文档代次 `documentEpoch`。创建、导航、重载、重新附着或恢复时先撤销旧代次，再签发新代次。授权代次 `generation` 随授权变更或重连更新。两者及项目编号使用与请求号相同的字符串格式。窗口编号、地址和时间戳均不能代替代次。离开页面后原接口失效，恢复缓存页面须由宿主重新加载接口并签发新上下文。发现与调用均需现行授权，交付前再次核对。
 
 定向消息仅接受宿主核实的当前项目唯一主管。宿主须先核对原案、授权和现任归属，再在可信读取器中提供 `targetRole: "manager"` 与唯一 `managerThreadId`。宿主和调用上下文的 `threadIds` 均须只含该线程。没有唯一绑定时不提供消息工具，不因共享窗口角色或线程可读而允许消息操作。主管变更即撤销原授权并更换代次。远端不能指定绑定依据。此项不授予任何消息权限。
 
@@ -48,18 +42,13 @@ Smart Shadow 负责一个受管宿主、一个专员主页面和一个原生窗�
 - `subject`、`generation`、`windowBindingId`、`documentEpoch` 与当前授权逐一相符。`expiresAtMs` 是有效期截止的 Unix 毫秒数。撤权或失联立即撤销证明。
 - `senderRole` 为 `secretary`，`senderThreadId` 为经过认证且与目标不同的线程 UUID。
 - `registry` 是唯一主管登记数组，仅一条 `{managerThreadId, projectId}`。`server` 是独立服务端归属核验数组，仅一条 `{threadId, projectId, localProjectId}`。前两项与登记相符，最后一项必须与当前文档的本地项目及线程归属相符。不能从本地项目名或路径推算服务端编号。全局只读快照不据此升级为服务端写入权限。
-- 仅使用目标已打开的主输入区内唯一明确入队按钮。出现 Steer、普通发送、控件不唯一或没有控件时不得降级直发。受管回合的 `bindings[].state` 由宿主独立核实，限 `consumed`、`executing`、`completed`、`failed`、`interrupted`。队列预览须与宿主独立队列记录一致才能证明 `queued`。宿主不能确认状态时返回未知，不以 DOM 猜测完成。
+- 仅使用目标已打开的主输入区内唯一明确入队按钮。出现 Steer、普通发送、控件不唯一或没有控件时不得降级直发。页面只核对本次点击产生的唯一队列预览。受管页还须有宿主提供的唯一匹配队列绑定，缺失时返回未知。
 
-受管入队还要求同一宿主对象提供固定的 `claimEnqueue(entry)`。这是宿主防重登记，不发送消息。宿主须在现行授权下按主体和 enqueueId 跨页面、跨进程原子占用一次，拒绝已占用、失联和不确定请求，不允许超时后自动释放重发。entry 含 subject、senderThreadId、threadId、projectId、generation、documentEpoch、windowBindingId、enqueueId、markerId、digest 和 scopeDigest，不含消息正文。首次成功返回 `{state:"claimed",enqueueId,markerId,digest}`，重复或未知不签发。占用不计作入队，不写入已投递的 bindings。实际入队后才由宿主在 bindings 提供唯一的 `{state:"queued",queueId,enqueueId,threadId,markerId,digest}`。缺少独立证据只可查账，不可重放。
-
-每条可信回合绑定包含 `enqueueId`、`threadId`、`markerId`、`digest`、`turnId`，返回完成内容还需 `responseId`。宿主须从独立的队列和回合记录建立唯一对应，不得从页面标记猜测。摘要为 UTF-8 编码的 `JSON.stringify([threadId, message])` 的 SHA-256 小写十六进制值，保留全部空白。预览须逐字匹配标记、换行和原文。首次确认后固定回合。绑定缺失、冲突或正文变化时仅返回未知，未关联的旧回执不重发。
+受管入队仍要求固定宿主的 `claimEnqueue(entry)` 授权，核对返回的 `claimed` 状态、请求号、随机标记和正文摘要。页面不保存操作记录，不按请求号过滤调用，也不查询历史结果。结果未知时禁止自动补发。
 
 - `thread.list` 返回授权范围内侧栏可见且唯一的本地线程 ID。
 - `thread.read` 按 `threadId` 读取当前主编辑区的线程 ID 和已挂载回合数。其他线程须由宿主先定位到唯一正确的页面。
-- `message.enqueue` 只接受 `threadId` 和 `message`，要求已核目标有唯一可编辑的空输入框。受管页运行中仅有 Stop 时，可在授权和防重登记后暂填消息，等待原生 Queue 出现。只点击唯一可用的 Queue。无控件、普通发送或引导均不能代替入队。撤权、超时或歧义时仅清理原编辑器内仍完全匹配的暂填内容，保留用户编辑与附件，不自动补发。
-- `message.result` 以 `threadId` 和原请求号 `enqueueId` 核对同一主体的回执。队列预览、用户气泡进入回合、出现回复和明确完成依次对应 `queued`、`consumed`、`executing` 和 `completed`。仅在同一回合有明确完成状态和助手标记时返回有长度上限的结果。业务是否成功由调用方核实。
-
-本地网关须在写入前持久登记主体和请求号，窗口间共享同一份登记。页面以同源锁和存储再防重，仅保存线程标识、摘要和随机关联标记。冲突拒绝，结果未知或页面数据丢失时只查证原请求，禁止换号重发。撤回时由宿主停用该模块的授权和路由，保留未决回执，旧页面入口可继续使用。
+- `message.enqueue` 只接受 `threadId` 和 `message`，要求已核目标有唯一可编辑的空输入框。受管页运行中仅有 Stop 时，可在宿主授权后暂填消息，等待原生 Queue 出现。只点击唯一可用的 Queue。无控件、普通发送或引导均不能代替入队。撤权、超时或歧义时仅清理原编辑器内仍完全匹配的暂填内容，保留用户编辑与附件，不自动补发。
 
 ## 安装
 
