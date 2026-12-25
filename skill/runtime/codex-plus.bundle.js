@@ -5558,7 +5558,9 @@ function createReceiptStore() {
         check(ledger?.id && ledger.count === await read(store.count()));
         const id = localStorage.getItem(witness);
         check(id === null || id === ledger.id);
-        if (!audit && id === null) localStorage.setItem(witness, ledger.id);
+        if (!audit && id === null && (mode === "readwrite" || ledger.count > 0)) {
+          localStorage.setItem(witness, ledger.id);
+        }
         const before = ledger.count;
         const result = await work(store, ledger);
         if (before !== ledger.count) meta.put(ledger, "ledger");
