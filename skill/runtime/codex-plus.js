@@ -3412,8 +3412,6 @@
         managedPage: typeof managedIdentity !== "undefined" && managedIdentity &&
           managedIdentityCurrent() ? managedIdentity : null,
         projectPersistence: globalThis.__codexPlusProjectPersistenceFactory?.diagnostics?.() ?? null,
-        supervisorRelay:
-          globalThis.__codexPlusSupervisorRelay?.status?.() ?? null,
         pinProjectBoard:
           globalThis.__codexPlusPinProjectBoard?.status?.() ?? null,
         newTaskSplit: {

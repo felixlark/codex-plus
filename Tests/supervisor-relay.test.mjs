@@ -318,7 +318,6 @@ function fixtureHTML({
 }
 
 async function installFixture(cdp, {
-  resetStorage = true,
   projects = [registryProject()],
   thread = supervisorThread(),
   originalDraft = '保留这段未发送内容',
@@ -328,7 +327,6 @@ async function installFixture(cdp, {
   suppressReadback = false,
   suppressSendButton = false,
   failRestore = false,
-  failRelayLedgerWrite = false,
   useComposerBridge = false,
   remountAfterInject = false,
   originalAttachmentID = '',
@@ -349,7 +347,6 @@ async function installFixture(cdp, {
 } = {}) {
   await cdp.evaluate(`(() => {
     globalThis.__relayFixtureCleanup?.();
-    if (${JSON.stringify(resetStorage)}) localStorage.clear();
     document.body.innerHTML = ${JSON.stringify(fixtureHTML({
       originalDraft,
       targetDraft,
@@ -632,23 +629,6 @@ async function installFixture(cdp, {
       currentSend.hidden = !hasText ||
         state.config.suppressSendButton;
     };
-    if (${JSON.stringify(failRelayLedgerWrite)}) {
-      const originalSetItem = Storage.prototype.setItem;
-      controller.signal.addEventListener('abort', () => {
-        Storage.prototype.setItem = originalSetItem;
-      }, {once: true});
-      Storage.prototype.setItem = function(key, value) {
-        if (String(key).startsWith(
-          'codex-plus.supervisor-relay.v1.ledger.'
-        )) {
-          throw new DOMException(
-            'relay ledger unavailable',
-            'QuotaExceededError'
-          );
-        }
-        return originalSetItem.call(this, key, value);
-      };
-    }
     const updateSelection = id => {
       for (const row of document.querySelectorAll(
         '[data-app-action-sidebar-thread-row]'
@@ -920,7 +900,7 @@ async function installFixture(cdp, {
   await cdp.evaluate(RUNTIME);
   await cdp.evaluate(ADAPTER_RUNTIME);
   await waitFor(async () => await cdp.evaluate(
-    'globalThis.__codexPlusSupervisorRelay?.status?.().installed === true',
+    'typeof globalThis.__codexPlusSupervisorRelay?.deliver === "function"',
   ));
 }
 
@@ -928,67 +908,6 @@ async function deliver(cdp, value = payload()) {
   return cdp.evaluate(`globalThis.__codexPlusSupervisorRelay.deliver(
     ${JSON.stringify(value)}
   )`);
-}
-
-async function relayDigests(cdp, value = payload()) {
-  return cdp.evaluate(`(async () => {
-    const value = ${JSON.stringify(value)};
-    const enc = new TextEncoder();
-    const hash = async text => [...new Uint8Array(
-      await crypto.subtle.digest('SHA-256', enc.encode(text))
-    )].map(byte => byte.toString(16).padStart(2, '0')).join('');
-    const digest = await hash([
-      'codex-plus.supervisor-relay/v1',
-      value.targetThreadID,
-      value.expectedRepository,
-      value.idempotencyKey,
-    ].join('\\n'));
-    const payloadHash = await hash(JSON.stringify({
-      targetThreadID: value.targetThreadID,
-      targetProjectGroupID: value.targetProjectGroupID ?? '',
-      expectedCWD: value.expectedCWD,
-      expectedRepository: value.expectedRepository,
-      batchID: value.batchID ?? '',
-      idempotencyKey: value.idempotencyKey,
-      title: value.title,
-      message: value.message,
-      issueURL: value.issueURL,
-    }));
-    return {
-      digest,
-      payloadHash,
-      marker: '[[codex-plus-supervisor-relay/v1:' + digest + ']]',
-    };
-  })()`);
-}
-
-async function seedLedger(cdp, value, status, {
-  digest,
-  payloadHash,
-  receipt = null,
-  error = '',
-} = {}) {
-  const computed = digest
-    ? {digest, payloadHash}
-    : await relayDigests(cdp, value);
-  await cdp.evaluate(`(() => {
-    const value = ${JSON.stringify(value)};
-    localStorage.setItem(
-      'codex-plus.supervisor-relay.v1.ledger.' +
-        ${JSON.stringify(computed.digest)},
-      JSON.stringify({
-        schema: 'codex-plus.supervisor-relay/v1',
-        digest: ${JSON.stringify(computed.digest)},
-        idempotencyKey: value.idempotencyKey,
-        targetThreadID: value.targetThreadID,
-        payloadHash: ${JSON.stringify(computed.payloadHash)},
-        status: ${JSON.stringify(status)},
-        error: ${JSON.stringify(error)},
-        receipt: ${JSON.stringify(receipt)},
-      })
-    );
-  })()`);
-  return computed;
 }
 
 async function fixtureState(cdp) {
@@ -1265,7 +1184,7 @@ test('a right-panel conversation and marker cannot stand in for main', async t =
     idempotencyKey: 'cp-relay-test:right-panel-noise',
   });
   await installFixture(cdp);
-  const {marker} = await relayDigests(cdp, value);
+  const marker = '[[codex-plus-supervisor-relay/v1:' + '0'.repeat(64) + ']]';
   const before = await cdp.evaluate(`(() => {
     const right = document.querySelector(
       '[data-app-shell-focus-area="right-panel"]'
@@ -1534,194 +1453,24 @@ test('batch delivery allows a source Issue outside the target repository', async
   assert.equal(withoutBatch.error, 'issue_repository_mismatch');
 });
 
-test('the same idempotency key never injects twice', async t => {
+test('each explicit call confirms only its own marker without storage', async t => {
   const cdp = await launchPage(t);
-  await installFixture(cdp);
-  const first = await deliver(cdp);
-  assert.equal(first.status, 'delivered');
-  const second = await deliver(cdp);
-  assert.equal(second.status, 'delivered');
-  assert.equal(second.replayed, true);
-  assert.equal((await fixtureState(cdp)).sendClicks, 1);
-
-  const conflict = await deliver(cdp, payload({title: 'changed payload'}));
-  assert.equal(conflict.status, 'blocked');
-  assert.equal(conflict.error, 'idempotency_conflict');
-  assert.equal((await fixtureState(cdp)).sendClicks, 1);
-});
-
-test('concurrent same-key calls send once and keep delivered', async t => {
-  const cdp = await launchPage(t);
-  await installFixture(cdp, {
-    readbackDelayMs: 1_200,
-  });
-  const value = payload({
-    idempotencyKey: 'cp-relay-test:concurrent',
-  });
-  const [first, second] = await Promise.all([
-    deliver(cdp, value),
-    deliver(cdp, value),
-  ]);
-  assert.equal(first.status, 'delivered', JSON.stringify(first));
-  assert.equal(second.status, 'delivered', JSON.stringify(second));
-  assert.equal([first, second].filter(result => result.replayed).length, 1);
-  const state = await fixtureState(cdp);
-  assert.equal(state.sendClicks, 1);
-  assert.equal(state.bubbles.length, 1);
-  const entry = await cdp.evaluate(`(async () => {
-    const enc = new TextEncoder();
-    const hash = async text => [...new Uint8Array(
-      await crypto.subtle.digest('SHA-256', enc.encode(text))
-    )].map(byte => byte.toString(16).padStart(2, '0')).join('');
-    const digest = await hash([
-      'codex-plus.supervisor-relay/v1',
-      ${JSON.stringify(value.targetThreadID)},
-      ${JSON.stringify(value.expectedRepository)},
-      ${JSON.stringify(value.idempotencyKey)},
-    ].join('\\n'));
-    return JSON.parse(localStorage.getItem(
-      'codex-plus.supervisor-relay.v1.ledger.' + digest
-    ));
-  })()`);
-  assert.equal(entry.status, 'delivered');
-});
-
-test('a delivered receipt survives page reload without a second send', async t => {
-  const cdp = await launchPage(t);
-  await installFixture(cdp);
-  assert.equal((await deliver(cdp)).status, 'delivered');
-  await cdp.send('Page.reload', {ignoreCache: true});
-  await waitFor(async () => await cdp.evaluate(
-    'document.readyState === "complete" && Boolean(document.body)',
-  ));
-  await installFixture(cdp, {
-    resetStorage: false,
-    bridgeAvailable: false,
-  });
-  const replay = await deliver(cdp);
-  assert.equal(replay.status, 'delivered');
-  assert.equal(replay.replayed, true);
-  assert.equal((await fixtureState(cdp)).sendClicks, 0);
-});
-
-test('an interrupted sending ledger becomes unknown without reinjection', async t => {
-  const cdp = await launchPage(t);
-  const value = payload({
-    idempotencyKey: 'cp-relay-test:interrupted',
-  });
-  await installFixture(cdp, {
-    bridgeAvailable: false,
-  });
-  await seedLedger(cdp, value, 'sending');
-  const result = await deliver(cdp, value);
-  assert.equal(result.status, 'unknown');
-  assert.equal(result.error, 'interrupted_delivery');
-  assert.equal(result.replayed, true);
-  const state = await fixtureState(cdp);
-  assert.equal(state.sendClicks, 0);
-  assert.deepEqual(state.requests, []);
-});
-
-test('a sending ledger written before the lock becomes unknown without TDZ', async t => {
-  const cdp = await launchPage(t);
-  const value = payload({
-    idempotencyKey: 'cp-relay-test:sending-before-lock',
-  });
-  const digests = await relayDigests(cdp, value);
   await installFixture(cdp);
   await cdp.evaluate(`(() => {
-    const original = navigator.locks.request.bind(navigator.locks);
-    Object.defineProperty(navigator.locks, 'request', {
-      configurable: true,
-      value(...args) {
-        if (!globalThis.__seededBeforeLock) {
-          globalThis.__seededBeforeLock = true;
-          localStorage.setItem(
-            'codex-plus.supervisor-relay.v1.ledger.' +
-              ${JSON.stringify(digests.digest)},
-            JSON.stringify({
-              schema: 'codex-plus.supervisor-relay/v1',
-              digest: ${JSON.stringify(digests.digest)},
-              idempotencyKey: ${JSON.stringify(value.idempotencyKey)},
-              targetThreadID: ${JSON.stringify(value.targetThreadID)},
-              payloadHash: ${JSON.stringify(digests.payloadHash)},
-              status: 'sending',
-              error: '',
-              receipt: null,
-            })
-          );
-        }
-        return original(...args);
-      },
-    });
-  })()`);
-  const result = await deliver(cdp, value);
-  assert.equal(result.status, 'unknown');
-  assert.equal(result.error, 'interrupted_delivery');
-  assert.equal(result.replayed, true);
-  const state = await fixtureState(cdp);
-  assert.equal(state.sendClicks, 0);
-  assert.deepEqual(state.requests, []);
-});
-
-test('an existing page marker restores delivered and persists its ledger', async t => {
-  const cdp = await launchPage(t);
-  const value = payload({
-    idempotencyKey: 'cp-relay-test:marker-recovery',
-  });
-  await installFixture(cdp, {
-    targetDraft: '目标主管后来补的真实草稿',
-  });
-  const {digest, marker} = await relayDigests(cdp, value);
-  await cdp.evaluate(`(() => {
-    const bubble = document.createElement('div');
-    bubble.setAttribute('data-user-message-bubble', 'true');
-    bubble.textContent = ${JSON.stringify(marker)};
-    document.querySelector('#messages').append(bubble);
-  })()`);
-  const result = await deliver(cdp, value);
-  assert.equal(result.status, 'delivered', JSON.stringify(result));
-  assert.equal(result.receipt.recoveredFromMessage, true);
-  assert.equal(result.restore.ok, true);
-  let state = await fixtureState(cdp);
-  assert.equal(state.sendClicks, 0);
-  assert.equal(state.currentThreadID, ORIGINAL_ID);
-  assert.equal(state.targetDraft, '目标主管后来补的真实草稿');
-  const entry = await cdp.evaluate(`JSON.parse(localStorage.getItem(
-    'codex-plus.supervisor-relay.v1.ledger.' +
-      ${JSON.stringify(digest)}
-  ))`);
-  assert.equal(entry.status, 'delivered');
-  const replay = await deliver(cdp, value);
-  assert.equal(replay.status, 'delivered');
-  assert.equal(replay.replayed, true);
-  state = await fixtureState(cdp);
-  assert.equal(state.sendClicks, 0);
-  assert.equal(state.targetDraft, '目标主管后来补的真实草稿');
-});
-
-test('duplicate page markers never recover as delivered', async t => {
-  const cdp = await launchPage(t);
-  const value = payload({
-    idempotencyKey: 'cp-relay-test:marker-duplicate-recovery',
-  });
-  await installFixture(cdp);
-  const {marker} = await relayDigests(cdp, value);
-  await cdp.evaluate(`(() => {
-    for (let index = 0; index < 2; index += 1) {
-      const bubble = document.createElement('div');
-      bubble.setAttribute('data-user-message-bubble', 'true');
-      bubble.textContent = ${JSON.stringify(marker)};
-      document.querySelector('#messages').append(bubble);
+    for (const name of ['localStorage', 'sessionStorage', 'indexedDB']) {
+      Object.defineProperty(globalThis, name, {get() { throw Error(name); }});
     }
   })()`);
-  const result = await deliver(cdp, value);
-  assert.equal(result.status, 'blocked');
-  assert.equal(result.error, 'marker_duplicate');
-  assert.equal(result.detail.markerMatches, 2);
-  const state = await fixtureState(cdp);
-  assert.equal(state.sendClicks, 0);
-  assert.equal(state.bubbles.length, 2);
+  const first = await deliver(cdp);
+  const second = await deliver(cdp);
+  for (const result of [first, second]) {
+    assert.equal(result.status, 'delivered', JSON.stringify(result));
+    assert.match(result.marker, /^\[\[codex-plus-supervisor-relay\/v1:[a-f0-9]{64}\]\]$/u);
+    assert.equal('replayed' in result, false);
+  }
+  assert.notEqual(first.marker, second.marker);
+  assert.equal((await fixtureState(cdp)).sendClicks, 2);
+  assert.equal(await cdp.evaluate("'status' in __codexPlusSupervisorRelay"), false);
 });
 
 test('a duplicate marker after send stays unknown without reinjection', async t => {
@@ -1736,9 +1485,6 @@ test('a duplicate marker after send stays unknown without reinjection', async t 
   assert.equal(first.status, 'unknown', JSON.stringify(first));
   assert.equal(first.error, 'marker_duplicate');
   assert.equal(first.detail.markerMatches, 2);
-  const second = await deliver(cdp, value);
-  assert.equal(second.status, 'unknown');
-  assert.equal(second.replayed, true);
   const state = await fixtureState(cdp);
   assert.equal(state.sendClicks, 1);
   assert.equal(state.bubbles.length, 2);
@@ -1752,22 +1498,6 @@ test('missing CDP bridge fails before navigation and injection', async t => {
   }));
   assert.equal(result.status, 'blocked');
   assert.equal(result.error, 'app_server_bridge_unavailable');
-  const state = await fixtureState(cdp);
-  assert.equal(state.currentThreadID, ORIGINAL_ID);
-  assert.equal(state.sendClicks, 0);
-  assert.deepEqual(state.bubbles, []);
-});
-
-test('an unwritable relay ledger blocks before navigation or injection', async t => {
-  const cdp = await launchPage(t);
-  await installFixture(cdp, {
-    failRelayLedgerWrite: true,
-  });
-  const result = await deliver(cdp, payload({
-    idempotencyKey: 'cp-relay-test:ledger-unavailable',
-  }));
-  assert.equal(result.status, 'blocked');
-  assert.equal(result.error, 'relay_ledger_unavailable');
   const state = await fixtureState(cdp);
   assert.equal(state.currentThreadID, ORIGINAL_ID);
   assert.equal(state.sendClicks, 0);
@@ -1791,7 +1521,23 @@ test('a missing native send action leaves the task unknown and unsent', async t 
   assert.deepEqual(state.bubbles, []);
 });
 
-test('send readback failure is unknown and does not retry the same key', async t => {
+test('an old bubble cannot confirm a new submission with the same request key', async t => {
+  const cdp = await launchPage(t);
+  await installFixture(cdp);
+  const first = await deliver(cdp);
+  assert.equal(first.status, 'delivered');
+  await cdp.evaluate('globalThis.__relayTest.config.suppressReadback = true');
+  const next = await deliver(cdp);
+  assert.notEqual(next.marker, first.marker);
+  assert.equal(next.status, 'unknown');
+  assert.equal(next.error, 'message_readback_unconfirmed');
+  const state = await fixtureState(cdp);
+  assert.equal(state.sendClicks, 2);
+  assert.equal(state.bubbles.length, 1);
+  assert.ok(state.bubbles[0].includes(first.marker));
+});
+
+test('send readback failure is unknown and does not retry automatically', async t => {
   const cdp = await launchPage(t);
   await installFixture(cdp, {
     suppressReadback: true,
@@ -1802,9 +1548,6 @@ test('send readback failure is unknown and does not retry the same key', async t
   const first = await deliver(cdp, value);
   assert.equal(first.status, 'unknown');
   assert.equal(first.error, 'message_readback_unconfirmed');
-  const second = await deliver(cdp, value);
-  assert.equal(second.status, 'unknown');
-  assert.equal(second.replayed, true);
   const state = await fixtureState(cdp);
   assert.equal(state.sendClicks, 1);
   assert.deepEqual(state.bubbles, []);

@@ -1838,7 +1838,7 @@ const managedIdentityCurrent = managedCapture?.current;
 })()
 ;
 (() => {
-  const VERSION = "1.9.7";
+  const VERSION = "1.9.8";
   const WINDOW_ROLE_SCHEMA = 1;
   const WINDOW_ROLE_IDS = Object.freeze({
     "secretary-office": {label: "秘书办公室", glyph: "秘"},
@@ -5251,8 +5251,6 @@ const managedIdentityCurrent = managedCapture?.current;
         managedPage: typeof managedIdentity !== "undefined" && managedIdentity &&
           managedIdentityCurrent() ? managedIdentity : null,
         projectPersistence: globalThis.__codexPlusProjectPersistenceFactory?.diagnostics?.() ?? null,
-        supervisorRelay:
-          globalThis.__codexPlusSupervisorRelay?.status?.() ?? null,
         pinProjectBoard:
           globalThis.__codexPlusPinProjectBoard?.status?.() ?? null,
         newTaskSplit: {
@@ -5499,7 +5497,6 @@ const managedIdentityCurrent = managedCapture?.current;
   const VERSION = 1;
   const PROTOCOL = 1;
   const SCHEMA = "codex-plus.supervisor-relay/v1";
-  const STORAGE_PREFIX = "codex-plus.supervisor-relay.v1.";
   const LOCK_NAME = "codex-plus.supervisor-relay.delivery.v1";
   const WAIT_TIMEOUT_MS = 8_000;
   const SEARCH_TIMEOUT_MS = 8_000;
@@ -5513,7 +5510,6 @@ const managedIdentityCurrent = managedCapture?.current;
   let disposed = false;
   let appServerRequestSequence = 0;
   let appServerMessageListener = null;
-  let lastResult = null;
   const appServerPending = new Map();
 
   function normalizePath(value) {
@@ -5641,63 +5637,6 @@ const managedIdentityCurrent = managedCapture?.current;
     return [...new Uint8Array(digest)]
       .map(byte => byte.toString(16).padStart(2, "0"))
       .join("");
-  }
-
-  function payloadFingerprint(payload) {
-    return JSON.stringify({
-      targetThreadID: payload.targetThreadID,
-      targetProjectGroupID: payload.targetProjectGroupID ?? "",
-      expectedCWD: payload.expectedCWD,
-      expectedRepository: payload.expectedRepository,
-      batchID: payload.batchID ?? "",
-      idempotencyKey: payload.idempotencyKey,
-      title: payload.title,
-      message: payload.message,
-      issueURL: payload.issueURL,
-    });
-  }
-
-  function ledgerKey(digest) {
-    return `${STORAGE_PREFIX}ledger.${digest}`;
-  }
-
-  function readLedger(digest) {
-    try {
-      const raw = globalThis.localStorage?.getItem(ledgerKey(digest));
-      if (!raw) return {entry: null, error: ""};
-      const entry = JSON.parse(raw);
-      if (
-        !entry ||
-        typeof entry !== "object" ||
-        entry.schema !== SCHEMA ||
-        entry.digest !== digest ||
-        typeof entry.idempotencyKey !== "string" ||
-        typeof entry.payloadHash !== "string" ||
-        typeof entry.status !== "string"
-      ) {
-        return {entry: null, error: "relay_ledger_invalid"};
-      }
-      return {entry, error: ""};
-    } catch {
-      return {entry: null, error: "relay_ledger_unavailable"};
-    }
-  }
-
-  function writeLedger(digest, entry) {
-    try {
-      globalThis.localStorage?.setItem(
-        ledgerKey(digest),
-        JSON.stringify({
-          schema: SCHEMA,
-          digest,
-          updatedAt: new Date().toISOString(),
-          ...entry,
-        })
-      );
-      return true;
-    } catch {
-      return false;
-    }
   }
 
   function ensureAppServerListener() {
@@ -6602,21 +6541,8 @@ const managedIdentityCurrent = managedCapture?.current;
       marker: digest ? markerFor(digest) : "",
       error: "",
       receipt: null,
-      replayed: false,
       ...extra,
     };
-  }
-
-  function replayResult(entry, payload) {
-    const status = entry.status === "sending" ? "unknown" : entry.status;
-    const error = entry.status === "sending"
-      ? "interrupted_delivery"
-      : entry.error ?? "";
-    return makeResult(status, payload, entry.digest, {
-      error,
-      receipt: entry.receipt ?? null,
-      replayed: true,
-    });
   }
 
   function sidebarAllowsTarget(id, projectId, policy) {
@@ -6624,34 +6550,9 @@ const managedIdentityCurrent = managedCapture?.current;
     return typeof managedTargetCheck === "function" && managedTargetCheck(id, projectId, policy) === true;
   }
 
-  async function deliverLocked(payload, digest, payloadHash) {
-    let ledgerWritten = false;
+  async function deliverLocked(payload, digest) {
+    let injectionStarted = false;
     let messageDelivered = false;
-    const currentLedger = readLedger(digest);
-    if (currentLedger.error) {
-      return makeResult("blocked", payload, digest, {
-        error: currentLedger.error,
-      });
-    }
-    if (currentLedger.entry) {
-      if (currentLedger.entry.payloadHash !== payloadHash) {
-        return makeResult("blocked", payload, digest, {
-          error: "idempotency_conflict",
-        });
-      }
-      if (currentLedger.entry.status === "sending") {
-        ledgerWritten = writeLedger(digest, {
-          idempotencyKey: payload.idempotencyKey,
-          targetThreadID: payload.targetThreadID,
-          payloadHash,
-          status: "unknown",
-          error: "interrupted_delivery",
-          receipt: currentLedger.entry.receipt ?? null,
-        });
-      }
-      return replayResult(currentLedger.entry, payload);
-    }
-
     const identity = await verifyTarget(payload);
     if (identity.error) {
       return makeResult("blocked", payload, digest, {
@@ -6690,43 +6591,6 @@ const managedIdentityCurrent = managedCapture?.current;
           error: "target_composer_not_editable",
         });
       }
-      const existing = messageReadback(marker);
-      if (existing.state === "duplicate") {
-        return makeResult("blocked", payload, digest, {
-          error: existing.error,
-          detail: {markerMatches: existing.count},
-        });
-      }
-      if (existing.state === "delivered") {
-        const recovered = makeResult("delivered", payload, digest, {
-          receipt: {
-            kind: "managed-page-cdp-ui",
-            targetThreadID: payload.targetThreadID,
-            marker,
-            messageReadback: true,
-            recoveredFromMessage: true,
-          },
-        });
-        ledgerWritten = writeLedger(digest, {
-          idempotencyKey: payload.idempotencyKey,
-          targetThreadID: payload.targetThreadID,
-          payloadHash,
-          status: "delivered",
-          error: "",
-          receipt: recovered.receipt,
-        });
-        messageDelivered = true;
-        if (!ledgerWritten) {
-          return makeResult("unknown", payload, digest, {
-            error: "relay_ledger_write_failed",
-            receipt: {
-              ...recovered.receipt,
-              messageReadback: true,
-            },
-          });
-        }
-        return recovered;
-      }
       const draft = hasDraft(editor, root);
       if (draft.draft) {
         return makeResult("blocked", payload, digest, {
@@ -6734,25 +6598,7 @@ const managedIdentityCurrent = managedCapture?.current;
         });
       }
 
-      ledgerWritten = writeLedger(digest, {
-        idempotencyKey: payload.idempotencyKey,
-        targetThreadID: payload.targetThreadID,
-        payloadHash,
-        status: "sending",
-        error: "",
-        receipt: {
-          kind: "managed-page-cdp-ui",
-          targetThreadID: payload.targetThreadID,
-          marker,
-          messageReadback: false,
-        },
-      });
-      if (!ledgerWritten) {
-        return makeResult("blocked", payload, digest, {
-          error: "relay_ledger_unavailable",
-        });
-      }
-
+      injectionStarted = true;
       const text = taskText(payload, marker);
       if (!stillLocal() || !injectText(editor, text, stillLocal)) {
         return makeResult("unknown", payload, digest, {
@@ -6908,7 +6754,7 @@ const managedIdentityCurrent = managedCapture?.current;
       outcome = await attempt();
     } catch (error) {
       outcome = makeResult(
-        ledgerWritten ? "unknown" : "blocked",
+        injectionStarted ? "unknown" : "blocked",
         payload,
         digest,
         {
@@ -6957,21 +6803,6 @@ const managedIdentityCurrent = managedCapture?.current;
       outcome.status = "unknown";
       outcome.error = "runtime_disposed_after_send";
     }
-    if (ledgerWritten) {
-      const wroteFinal = writeLedger(digest, {
-        idempotencyKey: payload.idempotencyKey,
-        targetThreadID: payload.targetThreadID,
-        payloadHash,
-        status: outcome.status,
-        error: outcome.error,
-        receipt: outcome.receipt,
-      });
-      if (!wroteFinal && outcome.status === "delivered") {
-        outcome.status = "unknown";
-        outcome.error = "relay_ledger_write_failed";
-      }
-    }
-    lastResult = outcome;
     return outcome;
   }
 
@@ -6988,13 +6819,14 @@ const managedIdentityCurrent = managedCapture?.current;
       });
     }
     const normalized = validated.value;
-    const digest = await sha256([
-      SCHEMA,
-      normalized.targetThreadID,
-      normalized.expectedRepository,
-      normalized.idempotencyKey,
-    ].join("\n"));
-    const payloadHash = await sha256(payloadFingerprint(normalized));
+    let digest;
+    try {
+      digest = [...globalThis.crypto.getRandomValues(new Uint8Array(32))]
+        .map(byte => byte.toString(16).padStart(2, "0"))
+        .join("");
+    } catch {
+      return makeResult("blocked", normalized, "", {error: "marker_unavailable"});
+    }
     const locks = globalThis.navigator?.locks;
     if (typeof locks?.request !== "function") {
       return makeResult("blocked", normalized, digest, {
@@ -7005,7 +6837,7 @@ const managedIdentityCurrent = managedCapture?.current;
       return await locks.request(
         LOCK_NAME,
         {mode: "exclusive"},
-        () => deliverLocked(normalized, digest, payloadHash)
+        () => deliverLocked(normalized, digest)
       );
     } catch (error) {
       return makeResult("blocked", normalized, digest, {
@@ -7297,17 +7129,6 @@ const managedIdentityCurrent = managedCapture?.current;
 
   const codexUse = Object.freeze({discover, call: gatewayCall});
 
-  function status() {
-    return {
-      installed: true,
-      schema: SCHEMA,
-      version: VERSION,
-      protocol: PROTOCOL,
-      phase: disposed ? "disposed" : "ready",
-      lastResult,
-    };
-  }
-
   function dispose() {
     if (disposed) return;
     disposed = true;
@@ -7332,12 +7153,10 @@ const managedIdentityCurrent = managedCapture?.current;
     protocol: PROTOCOL,
     schema: SCHEMA,
     deliver,
-    status,
     dispose,
   };
   globalThis.__codexPlusSupervisorRelay = api;
   globalThis.__codexUse = codexUse;
-  return api.status();
 })()
 ;
 ;(() => {
@@ -8548,6 +8367,15 @@ const managedIdentityCurrent = managedCapture?.current;
     if (!isLifecycleState(value, projectGroupID)) {
       return {value: null, error: "dispatch-state-invalid"};
     }
+    // Never carry a prior relay response into the next business transition.
+    function stripResponse(entry) {
+      if (!entry || typeof entry !== "object") return;
+      delete entry.receipt;
+      delete entry.migratedFromV2?.receipt;
+    }
+    if (["queue", "turn"].includes(value.receipt?.kind)) value.legacyUnverified = true;
+    stripResponse(value);
+    value.history.forEach(stripResponse);
     if (value.schema !== LIFECYCLE_SCHEMA) {
       const migrated = {
         ...value,
@@ -8562,7 +8390,6 @@ const managedIdentityCurrent = managedCapture?.current;
           key: value.key,
           phase: value.phase,
           at: Number.isFinite(value.at) ? value.at : null,
-          receipt: value.receipt ?? null,
           error: value.error ?? "",
         },
       };
@@ -8607,7 +8434,6 @@ const managedIdentityCurrent = managedCapture?.current;
       key: state.key,
       phase: state.phase,
       at: state.at,
-      receipt: state.receipt ?? null,
       error: state.error ?? "",
       ...(state.migratedFromV1
         ? {migratedFromV1: state.migratedFromV1}
@@ -8629,10 +8455,10 @@ const managedIdentityCurrent = managedCapture?.current;
       key: legacy.key,
       phase: typeof legacy.phase === "string" ? legacy.phase : "",
       error: typeof legacy.error === "string" ? legacy.error : "",
-      receiptKind: legacy.receipt?.kind ?? "",
       at: Number.isFinite(legacy.at) ? legacy.at : null,
     };
     if (["queue", "turn"].includes(legacy.receipt?.kind)) {
+      migration.receiptKind = legacy.receipt.kind;
       return {
         state: {
           schema: LIFECYCLE_SCHEMA,
@@ -8648,7 +8474,6 @@ const managedIdentityCurrent = managedCapture?.current;
           task: legacyTask,
           phase: "unknown",
           at: Number.isFinite(legacy.at) ? legacy.at : 0,
-          receipt: legacy.receipt ?? null,
           error: "legacy_delivery_unverified",
           legacyUnverified: true,
           migratedFromV1: migration,
@@ -8673,7 +8498,6 @@ const managedIdentityCurrent = managedCapture?.current;
           key: legacy.key,
           phase: "failed",
           at: Number.isFinite(legacy.at) ? legacy.at : 0,
-          receipt: legacy.receipt ?? null,
           error: "idempotency_conflict",
           migratedFromV1: migration,
         }],
@@ -8700,7 +8524,6 @@ const managedIdentityCurrent = managedCapture?.current;
         task: legacyTask,
         phase: typeof legacy.phase === "string" ? legacy.phase : "unknown",
         at: Number.isFinite(legacy.at) ? legacy.at : 0,
-        receipt: legacy.receipt ?? null,
         error: typeof legacy.error === "string" ? legacy.error : "",
         migratedFromV1: migration,
         history: [],
@@ -8715,7 +8538,6 @@ const managedIdentityCurrent = managedCapture?.current;
       return {
         phase: "blocked",
         error: "supervisor-relay-unavailable",
-        receipt: null,
       };
     }
     const result = await relay.deliver({
@@ -8732,14 +8554,12 @@ const managedIdentityCurrent = managedCapture?.current;
     });
     const phase = result?.status === "delivered"
       ? "sent"
-      : result?.status === "unknown"
-        ? "unknown"
-        : "failed";
+      : result?.status === "blocked"
+        ? "blocked"
+        : "unknown";
     return {
       phase,
       error: result?.error ?? "",
-      receipt: result?.receipt ?? null,
-      relayStatus: result?.status ?? "blocked",
     };
   }
 
@@ -8890,7 +8710,6 @@ const managedIdentityCurrent = managedCapture?.current;
       task,
       phase: "draft",
       at: 0,
-      receipt: null,
       error: "",
       history: [],
       ...extra,
@@ -8903,7 +8722,6 @@ const managedIdentityCurrent = managedCapture?.current;
         phase: "blocked",
         error: "runtime-disposed",
         task: null,
-        receipt: null,
       };
     }
     if (action === "pin" && record.manualHold === "unknown") {
@@ -8911,7 +8729,6 @@ const managedIdentityCurrent = managedCapture?.current;
         phase: "blocked",
         error: "manual_hold_unknown",
         task: null,
-        receipt: null,
       };
     }
     const revision = await factRevision(record);
@@ -8921,7 +8738,6 @@ const managedIdentityCurrent = managedCapture?.current;
         phase: "blocked",
         error: stored.error,
         task: null,
-        receipt: null,
         skipped: false,
       };
     }
@@ -8945,7 +8761,6 @@ const managedIdentityCurrent = managedCapture?.current;
           phase: "blocked",
           error: "dispatch-ledger-unavailable",
           task: null,
-          receipt: null,
           skipped: false,
         };
       }
@@ -8989,63 +8804,38 @@ const managedIdentityCurrent = managedCapture?.current;
       generation: state.generation,
       transitionID: state.transitionID,
     };
+    if (state.legacyUnverified === true) {
+      return {phase: "unknown", error: "legacy_delivery_unverified", skipped: true, ...identity};
+    }
+    if (state.phase === "sent") {
+      return {phase: "sent", error: "", skipped: true, ...identity};
+    }
+    // Only a known pre-submit stop can safely resume, even on forced refresh.
+    if (!["draft", "blocked", "waiting"].includes(state.phase)) {
+      return {phase: "unknown", error: state.error || "delivery_unconfirmed", skipped: true, ...identity};
+    }
+    const now = Date.now();
     if (
       state.pending === "busy-target" &&
       !force &&
-      Date.now() - (state.at ?? 0) < BUSY_RETRY_MS
+      now - (state.at ?? 0) < BUSY_RETRY_MS
     ) {
       return {
         phase: "waiting",
         error: "busy_target_waiting",
-        receipt: state.receipt ?? null,
         skipped: true,
         ...identity,
       };
     }
-    if (
-      state.legacyUnverified === true ||
-      ["queue", "turn"].includes(state.receipt?.kind)
-    ) {
-      return {
-        phase: "unknown",
-        error: "legacy_delivery_unverified",
-        receipt: state.receipt ?? null,
-        skipped: true,
-        ...identity,
-      };
-    }
-    if (
-      state.phase === "sent" &&
-      state.receipt?.messageReadback === true
-    ) {
-      return {
-        phase: "sent",
-        error: "",
-        receipt: state.receipt,
-        skipped: true,
-        ...identity,
-      };
-    }
-    const now = Date.now();
     if (
       !created &&
       !force &&
-      [
-        "sending",
-        "failed",
-        "unknown",
-        "unconfirmed",
-        "blocked",
-        "sent",
-        "queued",
-        "draft",
-      ].includes(state.phase) &&
+      ["blocked", "draft"].includes(state.phase) &&
       now - (state.at ?? 0) < RETRY_MS
     ) {
       return {
         phase: state.phase === "draft" ? "blocked" : state.phase,
         error: state.error ?? "",
-        receipt: state.receipt ?? null,
         skipped: true,
         ...identity,
       };
@@ -9054,14 +8844,12 @@ const managedIdentityCurrent = managedCapture?.current;
       ...state,
       phase: "sending",
       at: now,
-      receipt: null,
       error: "",
     };
     if (!writeLifecycle(record.projectGroupID, sending)) {
       return {
         phase: "blocked",
         error: "dispatch-ledger-unavailable",
-        receipt: null,
         skipped: false,
         ...identity,
       };
@@ -9077,7 +8865,6 @@ const managedIdentityCurrent = managedCapture?.current;
           phase: "waiting",
           pending: "busy-target",
           at: Date.now(),
-          receipt: null,
           error: "busy_target_waiting",
         });
         return {
@@ -9085,7 +8872,6 @@ const managedIdentityCurrent = managedCapture?.current;
           error: wrotePending
             ? "busy_target_waiting"
             : "dispatch-ledger-write-failed",
-          receipt: null,
           skipped: false,
           ...identity,
         };
@@ -9094,7 +8880,6 @@ const managedIdentityCurrent = managedCapture?.current;
         ...state,
         phase: result.phase,
         at: Date.now(),
-        receipt: result.receipt ?? null,
         error: result.error ?? "",
       });
       if (!wroteResult) {
@@ -9118,15 +8903,13 @@ const managedIdentityCurrent = managedCapture?.current;
         : String(error ?? "");
       writeLifecycle(record.projectGroupID, {
         ...state,
-        phase: "failed",
+        phase: "unknown",
         at: Date.now(),
-        receipt: null,
         error: errorMessage,
       });
       return {
-        phase: "failed",
+        phase: "unknown",
         error: errorMessage,
-        receipt: null,
         skipped: false,
         ...identity,
       };
@@ -9139,7 +8922,6 @@ const managedIdentityCurrent = managedCapture?.current;
         phase: "blocked",
         error: "runtime-disposed",
         task: null,
-        receipt: null,
       };
     }
     const locks = globalThis.navigator?.locks;
@@ -9148,7 +8930,6 @@ const managedIdentityCurrent = managedCapture?.current;
         phase: "blocked",
         error: "dispatch-lock-unavailable",
         task: null,
-        receipt: null,
       };
     }
     try {
@@ -9164,7 +8945,6 @@ const managedIdentityCurrent = managedCapture?.current;
           ? error.message
           : "dispatch-lock-failed",
         task: null,
-        receipt: null,
       };
     }
   }
@@ -9308,7 +9088,6 @@ const managedIdentityCurrent = managedCapture?.current;
         ? {
           phase: dispatch.phase,
           error: dispatch.error,
-          receipt: dispatch.receipt,
           idempotencyKey: dispatch.task?.idempotencyKey ?? null,
           action: dispatch.task?.action ?? null,
           generation: dispatch.generation ?? null,
