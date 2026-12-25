@@ -1144,7 +1144,8 @@ test('rendered markdown code fences do not strand the injected task', async t =>
   assert.equal(state.currentThreadID, ORIGINAL_ID);
   assert.equal(state.targetDraft, '');
   assert.equal(state.bubbles.length, 1);
-  assert.match(state.bubbles[0], /"projectWrites": "NONE"/u);
+  assert.match(state.bubbles[0], /"format": "markdown"/u);
+  assert.match(state.bubbles[0], /"preview": true/u);
 });
 
 test('target draft blocks injection and preserves both drafts', async t => {
