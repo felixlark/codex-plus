@@ -13,7 +13,7 @@ Smart Shadow App 只负责唯一受管 Codex 宿主、CDP 注入，以及「操�
 
 1.7.1 已移除两套自动 heartbeat 生命周期：Pinned/Unpinned 只保留 Codex 原生侧栏的视觉分区，不再投递项目组任务；新项目也不会被自动建立主管任务或 heartbeat。既有 Project、线程、heartbeat、Issue、评论和浏览器内历史数据都不删除；通用投递入口继续只服务显式的手动 A2A 调用。
 
-通用投递入口是 `globalThis.__codexPlusSupervisorRelay.deliver(payload)`：它在现有受管页面内核对精确主管身份，保存并恢复当前任务／侧栏／未发送输入，只在目标 composer 为空时注入带 marker 的任务，经原生发送按钮提交并从正文读回同一 marker。该路径不启动 F Server、helper daemon、代理或第二 app-server，也不调用 `thread/queue/add`、`thread/resume` 或 `turn/start`。
+通用投递入口是 `globalThis.__codexPlusSupervisorRelay.deliver(payload)`：它在现有受管页面内核对精确主管身份，保存并恢复当前任务／侧栏／未发送输入，只在目标 composer 为空时注入带本次随机 marker 的任务，经原生发送按钮提交并从正文读回同一 marker。该路径不启动 F Server、helper daemon、代理或第二 app-server，也不调用 `thread/queue/add`、`thread/resume` 或 `turn/start`。
 
 消息时间优先使用 Codex 官方逐条起止时间；长回合没有可见原生时间时，显示真实回合时间的可见标记，不生成假时间。项目新任务或移动到项目后，页面用官方 `thread/metadata/update` 把项目 ID 写回线程库；启动时已有的项目成员作为基线，不自动批量补历史欠账，无法唯一映射的项目保留 `unknown`。GitHub Issue 导航先按稳定标签身份和 webview URL 查找唯一目标，已有标签直接复用，多个同目标只记录、不自动清理。专员缺少标题绑定时，只有十部门规范和当前线程的项目归属都核实一致，或普通项目组能确认唯一仓库，才按仓库和标题编号打开详情。
 

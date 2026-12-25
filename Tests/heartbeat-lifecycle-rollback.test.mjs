@@ -379,7 +379,7 @@ test('restored Pin runtime never revives the project bootstrap', async t => {
     return {
       pinRuntime: typeof globalThis.__codexPlusPinProjectBoard,
       bootstrapRuntime: typeof globalThis.__codexPlusSupervisorBootstrap,
-      relay: relay?.status?.().installed === true,
+      relay: typeof relay?.deliver === 'function',
       projectOrder:
         globalThis.__codexPlusProjectOrder?.status?.().installed === true,
       projectPersistence:

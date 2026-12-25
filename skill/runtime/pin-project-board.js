@@ -1206,6 +1206,15 @@
     if (!isLifecycleState(value, projectGroupID)) {
       return {value: null, error: "dispatch-state-invalid"};
     }
+    // Never carry a prior relay response into the next business transition.
+    function stripResponse(entry) {
+      if (!entry || typeof entry !== "object") return;
+      delete entry.receipt;
+      delete entry.migratedFromV2?.receipt;
+    }
+    if (["queue", "turn"].includes(value.receipt?.kind)) value.legacyUnverified = true;
+    stripResponse(value);
+    value.history.forEach(stripResponse);
     if (value.schema !== LIFECYCLE_SCHEMA) {
       const migrated = {
         ...value,
@@ -1220,7 +1229,6 @@
           key: value.key,
           phase: value.phase,
           at: Number.isFinite(value.at) ? value.at : null,
-          receipt: value.receipt ?? null,
           error: value.error ?? "",
         },
       };
@@ -1265,7 +1273,6 @@
       key: state.key,
       phase: state.phase,
       at: state.at,
-      receipt: state.receipt ?? null,
       error: state.error ?? "",
       ...(state.migratedFromV1
         ? {migratedFromV1: state.migratedFromV1}
@@ -1287,10 +1294,10 @@
       key: legacy.key,
       phase: typeof legacy.phase === "string" ? legacy.phase : "",
       error: typeof legacy.error === "string" ? legacy.error : "",
-      receiptKind: legacy.receipt?.kind ?? "",
       at: Number.isFinite(legacy.at) ? legacy.at : null,
     };
     if (["queue", "turn"].includes(legacy.receipt?.kind)) {
+      migration.receiptKind = legacy.receipt.kind;
       return {
         state: {
           schema: LIFECYCLE_SCHEMA,
@@ -1306,7 +1313,6 @@
           task: legacyTask,
           phase: "unknown",
           at: Number.isFinite(legacy.at) ? legacy.at : 0,
-          receipt: legacy.receipt ?? null,
           error: "legacy_delivery_unverified",
           legacyUnverified: true,
           migratedFromV1: migration,
@@ -1331,7 +1337,6 @@
           key: legacy.key,
           phase: "failed",
           at: Number.isFinite(legacy.at) ? legacy.at : 0,
-          receipt: legacy.receipt ?? null,
           error: "idempotency_conflict",
           migratedFromV1: migration,
         }],
@@ -1358,7 +1363,6 @@
         task: legacyTask,
         phase: typeof legacy.phase === "string" ? legacy.phase : "unknown",
         at: Number.isFinite(legacy.at) ? legacy.at : 0,
-        receipt: legacy.receipt ?? null,
         error: typeof legacy.error === "string" ? legacy.error : "",
         migratedFromV1: migration,
         history: [],
@@ -1373,7 +1377,6 @@
       return {
         phase: "blocked",
         error: "supervisor-relay-unavailable",
-        receipt: null,
       };
     }
     const result = await relay.deliver({
@@ -1390,14 +1393,12 @@
     });
     const phase = result?.status === "delivered"
       ? "sent"
-      : result?.status === "unknown"
-        ? "unknown"
-        : "failed";
+      : result?.status === "blocked"
+        ? "blocked"
+        : "unknown";
     return {
       phase,
       error: result?.error ?? "",
-      receipt: result?.receipt ?? null,
-      relayStatus: result?.status ?? "blocked",
     };
   }
 
@@ -1548,7 +1549,6 @@
       task,
       phase: "draft",
       at: 0,
-      receipt: null,
       error: "",
       history: [],
       ...extra,
@@ -1561,7 +1561,6 @@
         phase: "blocked",
         error: "runtime-disposed",
         task: null,
-        receipt: null,
       };
     }
     if (action === "pin" && record.manualHold === "unknown") {
@@ -1569,7 +1568,6 @@
         phase: "blocked",
         error: "manual_hold_unknown",
         task: null,
-        receipt: null,
       };
     }
     const revision = await factRevision(record);
@@ -1579,7 +1577,6 @@
         phase: "blocked",
         error: stored.error,
         task: null,
-        receipt: null,
         skipped: false,
       };
     }
@@ -1603,7 +1600,6 @@
           phase: "blocked",
           error: "dispatch-ledger-unavailable",
           task: null,
-          receipt: null,
           skipped: false,
         };
       }
@@ -1647,63 +1643,38 @@
       generation: state.generation,
       transitionID: state.transitionID,
     };
+    if (state.legacyUnverified === true) {
+      return {phase: "unknown", error: "legacy_delivery_unverified", skipped: true, ...identity};
+    }
+    if (state.phase === "sent") {
+      return {phase: "sent", error: "", skipped: true, ...identity};
+    }
+    // Only a known pre-submit stop can safely resume, even on forced refresh.
+    if (!["draft", "blocked", "waiting"].includes(state.phase)) {
+      return {phase: "unknown", error: state.error || "delivery_unconfirmed", skipped: true, ...identity};
+    }
+    const now = Date.now();
     if (
       state.pending === "busy-target" &&
       !force &&
-      Date.now() - (state.at ?? 0) < BUSY_RETRY_MS
+      now - (state.at ?? 0) < BUSY_RETRY_MS
     ) {
       return {
         phase: "waiting",
         error: "busy_target_waiting",
-        receipt: state.receipt ?? null,
         skipped: true,
         ...identity,
       };
     }
-    if (
-      state.legacyUnverified === true ||
-      ["queue", "turn"].includes(state.receipt?.kind)
-    ) {
-      return {
-        phase: "unknown",
-        error: "legacy_delivery_unverified",
-        receipt: state.receipt ?? null,
-        skipped: true,
-        ...identity,
-      };
-    }
-    if (
-      state.phase === "sent" &&
-      state.receipt?.messageReadback === true
-    ) {
-      return {
-        phase: "sent",
-        error: "",
-        receipt: state.receipt,
-        skipped: true,
-        ...identity,
-      };
-    }
-    const now = Date.now();
     if (
       !created &&
       !force &&
-      [
-        "sending",
-        "failed",
-        "unknown",
-        "unconfirmed",
-        "blocked",
-        "sent",
-        "queued",
-        "draft",
-      ].includes(state.phase) &&
+      ["blocked", "draft"].includes(state.phase) &&
       now - (state.at ?? 0) < RETRY_MS
     ) {
       return {
         phase: state.phase === "draft" ? "blocked" : state.phase,
         error: state.error ?? "",
-        receipt: state.receipt ?? null,
         skipped: true,
         ...identity,
       };
@@ -1712,14 +1683,12 @@
       ...state,
       phase: "sending",
       at: now,
-      receipt: null,
       error: "",
     };
     if (!writeLifecycle(record.projectGroupID, sending)) {
       return {
         phase: "blocked",
         error: "dispatch-ledger-unavailable",
-        receipt: null,
         skipped: false,
         ...identity,
       };
@@ -1735,7 +1704,6 @@
           phase: "waiting",
           pending: "busy-target",
           at: Date.now(),
-          receipt: null,
           error: "busy_target_waiting",
         });
         return {
@@ -1743,7 +1711,6 @@
           error: wrotePending
             ? "busy_target_waiting"
             : "dispatch-ledger-write-failed",
-          receipt: null,
           skipped: false,
           ...identity,
         };
@@ -1752,7 +1719,6 @@
         ...state,
         phase: result.phase,
         at: Date.now(),
-        receipt: result.receipt ?? null,
         error: result.error ?? "",
       });
       if (!wroteResult) {
@@ -1776,15 +1742,13 @@
         : String(error ?? "");
       writeLifecycle(record.projectGroupID, {
         ...state,
-        phase: "failed",
+        phase: "unknown",
         at: Date.now(),
-        receipt: null,
         error: errorMessage,
       });
       return {
-        phase: "failed",
+        phase: "unknown",
         error: errorMessage,
-        receipt: null,
         skipped: false,
         ...identity,
       };
@@ -1797,7 +1761,6 @@
         phase: "blocked",
         error: "runtime-disposed",
         task: null,
-        receipt: null,
       };
     }
     const locks = globalThis.navigator?.locks;
@@ -1806,7 +1769,6 @@
         phase: "blocked",
         error: "dispatch-lock-unavailable",
         task: null,
-        receipt: null,
       };
     }
     try {
@@ -1822,7 +1784,6 @@
           ? error.message
           : "dispatch-lock-failed",
         task: null,
-        receipt: null,
       };
     }
   }
@@ -1966,7 +1927,6 @@
         ? {
           phase: dispatch.phase,
           error: dispatch.error,
-          receipt: dispatch.receipt,
           idempotencyKey: dispatch.task?.idempotencyKey ?? null,
           action: dispatch.task?.action ?? null,
           generation: dispatch.generation ?? null,

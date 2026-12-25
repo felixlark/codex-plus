@@ -1,6 +1,6 @@
 # 主管 CDP 投递入口
 
-状态：Codex Plus 1.7.11 实现合同。对应 [Issue #95](https://github.com/felixlark/codex-plus/issues/95) 与 [Issue #91](https://github.com/felixlark/codex-plus/issues/91)。
+当次投递合同见 [Issue #655](https://github.com/felixlark/smart-shadow/issues/655)。
 
 ## 结果
 
@@ -36,7 +36,7 @@ globalThis.__codexPlusSupervisorRelay.deliver({
 4. 该项目根包含 `expectedCWD`，其 `codex_plus_repository` 等于 `expectedRepository`，并存在登记来源。
 5. `issueURL` 指向 `expectedRepository` 下的 Issue。
 
-标题只用于任务正文，不参与目标识别。任何身份、登记或 URL 不一致都返回 `blocked`，不写投递 ledger，不导航。
+标题只用于任务正文，不参与目标识别。任何身份、登记或 URL 不一致都返回 `blocked`，不导航。
 
 ## 页面动作
 
@@ -45,9 +45,9 @@ globalThis.__codexPlusSupervisorRelay.deliver({
 3. 若目标行在折叠 section 中，使用原生 section toggle 展开；记录变化以便恢复。
 4. 只按精确 thread ID 点击原生侧栏行按钮。
 5. 只接受真实尺寸大于零的 `data-codex-composer-root`，忽略切换动画中残留的 0×0 旧 composer；等待该 thread 的唯一可见 `data-above-composer-conversation-id` 和 `[data-codex-composer]` 就绪。
-6. 先做主区内唯一 marker 的只读恢复检查。已有恰好一处匹配时直接返回 `delivered(recoveredFromMessage=true)` 并补 ledger；不写 composer、不发送。多于一处仍失败关闭。
-7. 没有 marker 时，用 composer root 内的可编辑文本、非空段落和附件节点判断真实草稿。附件在 textbox 之外、但仍位于 composer root 时同样算草稿。只要存在草稿就失败关闭，不覆盖。
-8. 通过同一 composer 的现有编辑器控制器写入稳定 marker；没有控制器时只用当前空 composer 的原生插入回退。等待文本在浏览器换行归一化后与注入内容一致。
+6. 每次调用独立生成 32 字节随机标记。
+7. 用 composer root 内的可编辑文本、非空段落和附件节点判断真实草稿。附件在 textbox 之外、但仍位于 composer root 时同样算草稿。只要存在草稿就失败关闭，不覆盖。
+8. 通过同一 composer 的现有编辑器控制器写入本次随机 marker；没有控制器时只用当前空 composer 的原生插入回退。等待文本在浏览器换行归一化后与注入内容一致。
 9. 发送前重新取得目标 composer，核对 editor/root 仍连接、仍属于本轮注入，且文本未变化。React 重挂载或旧 editor 失联时返回 `target_composer_replaced`，不对旧 fiber 调 `onSubmit`；切换动画中旧 composer 短暂可见不影响已确认的目标 composer。
 10. 优先在同一 composer root 内寻找唯一、可见、可用的原生 `Send` 或 `发送` 按钮并点击一次。宿主没有可见发送按钮、但同一 composer 暴露原生 `onSubmit` 且 `submitReady` 不为 false 时，调用该 `onSubmit`；不点击 0×0 隐藏按钮。
 11. 在主区内统计普通 `[data-user-message-bubble]` 和运行中排队消息的原生 `[role="group"][aria-label^="Preview queued message"]` 对本次 marker 的精确包含次数。只有恰好一处匹配才返回 `delivered`；0 处是 `unknown(message_readback_unconfirmed)`，多于一处是 `unknown(marker_duplicate)`。
@@ -56,28 +56,14 @@ globalThis.__codexPlusSupervisorRelay.deliver({
 marker：
 
 ```text
-[[codex-plus-supervisor-relay/v1:<sha256>]]
+[[codex-plus-supervisor-relay/v1:<64位十六进制随机串>]]
 ```
 
-摘要来自 schema、目标 thread ID、repository 和 `idempotencyKey`。
+## 当次确认与失败
 
-## 幂等与失败
+页面级 Web Lock 串行化调用。每次调用使用新的 64 位十六进制随机串。请求号仅用于关联参数。中继只在提交后核对本次标记，不保存结果，不从已有聊天恢复投递。再次显式调用会发起独立投递。
 
-ledger key 为 `codex-plus.supervisor-relay.v1.ledger.<digest>`。在注入前写入 `sending`；没有 ledger 写权限就不注入。
-
-- 相同 key、相同 payload：返回已存结果，不重复导航或注入。
-- 相同 key、不同 payload：`blocked(idempotency_conflict)`。
-- 上一页留下 `sending`：下次读取返回 `unknown(interrupted_delivery)`，不重发。
-- 主区内已读到唯一正文 marker：`delivered` 并补写 ledger；同一 marker 出现多处时不补 ledger，返回 `blocked(marker_duplicate)`。
-- 已有唯一 marker、但目标 composer 同时有真实草稿：仍按已有消息恢复为 `delivered`，不写 composer、不发送，并保留该草稿。
-- 主管线程正在运行、任务显示为 queued/Steer 预览时，按同一原生预览节点读回唯一 marker。
-- 点击原生发送后没有 marker：`unknown(message_readback_unconfirmed)`，同 key 不再重发。
-- 点击原生发送后 marker 出现多处：`unknown(marker_duplicate)`，同 key 不再重发。
-- 发送或 marker 成功但原现场恢复失败：`unknown`，receipt 保留 `messageReadback=true`。
-- composer 有草稿、身份不符、DOM 不唯一、bridge 不可用或 section 恢复失败：失败关闭。
-
-页面级 Web Lock 串行化投递。页面重载或 CDP 断线不会清除 ledger，也不会自动循环重发。
-同一 key 的 `sending` 判定和状态迁移只在 Web Lock 内进行；锁外的并发调用不能把仍在投递的记录误报为 `interrupted_delivery`，也不能覆盖已写入的 `delivered`。
+提交后无法确认、标记重复或现场恢复失败均返回 `unknown`，中继不会自动重试。目标身份、草稿和授权检查仍在提交前执行。
 
 ## Pin / Unpin
 
@@ -85,13 +71,7 @@ ledger key 为 `codex-plus.supervisor-relay.v1.ledger.<digest>`。在注入前�
 
 当目标主管行已不在侧栏可见（真实 Unpin 会移出 Pinned 并从当前侧栏列表消失）时，本入口才回退到 Codex 原生 UI Search：点击可见的 `Search` 按钮，读取唯一 `[role="dialog"].unified-search-dialog` 与 `input[aria-label="Search"]`，按目标 thread ID 匹配唯一的 `[data-search-result-key]`；无结果、多结果或打开后 `data-above-composer-conversation-id` 不是目标 thread ID 都失败关闭。只在侧栏行缺失时进入该回退，不改变正常行导航；注入、marker 和原现场恢复仍走同一路径。
 
-同一项目组、同一 idempotencyKey 的旧 `queue`／`turn` dispatch receipt 视为旧传输已收到过任务：新 Pin runtime 返回 `unknown(legacy_delivery_unverified)`，保留原 receipt、ID 和 ledger，不写新 transport，也不在 `RETRY_MS` 后自动改走 CDP relay。只有人工对账并明确清理旧记录后才继续。
-
-生命周期状态保存在 `codex-plus.pin-board.v2.state.<projectGroupID>`，当前转移记录 `generation`、`transitionID`、`factRevision`、`key`、完整 `message`／`task` 和最近 20 条 `history`。key 为 `cp-pin-v2:<sha256(projectGroupID, supervisorThreadID, action, generation, factRevision)>`。同一 action 与同一 factRevision 在刷新、重载、重复观察和失败重试时复用原记录、原 key 和原正文，不重新生成 `observedAt`，因此 relay payloadHash 不变；action 或事实版本变化才递增 generation 并生成新 key。`pin → unpin → pin → unpin` 得到四个互不冲突的 key。
-
-旧 `codex-plus.pin-board.v1.dispatch.<projectGroupID>` 只读保留。已送达、factRevision 匹配的 v1 记录采纳为 generation 1，沿用原 key／正文／receipt，不重发。`queue`／`turn` 或未知旧回执继续返回 `unknown(legacy_delivery_unverified)`，不转成 delivered，也不自动改走 CDP relay。v1 `idempotency_conflict` 原样保留，作为 generation 1 的失败历史；新任务从 generation 2 起用 v2 key。v1 记录和 relay ledger 都不覆盖、不删除、不改写成成功。
-
-`relay.deliver` 返回 unknown 或抛异常后，重试仍使用同一正文。
+Pin 仅按既有置顶业务状态判断同一代操作是否需要执行，不复制中继回执。已投递的 `sent` 保持已投。发送中、结果未知、旧失败和旧传输未确认的状态即使强制刷新也不会再次投递。仅明确未提交的草稿、阻塞与忙碌等待状态可以继续。置顶动作或事实版本变化时进入新一代。
 
 没有 `codex_plus_project_issue` 时，`codex_plus_registry_source` 必须是同一 repository 下的 GitHub Issue URL；否则在项目登记阶段 fail closed，不进入 relay。已有合法 project Issue 时，registry source 只作来源记录。
 
@@ -106,13 +86,8 @@ ledger key 为 `codex-plus.supervisor-relay.v1.ledger.<digest>`。在注入前�
 - 目标 composer 草稿保护，包含 textbox 外但 composer root 内的附件；
 - 主区与右栏隔离，缺失或歧义主区失败关闭；
 - composer 重挂载竞态不会向旧 editor 提交；
-- 已有 marker 的恢复、重复 marker 拒绝，以及发送后重复 marker 保持 `unknown`；
-- 同 key 去重与 payload 冲突；
-- 同 key 并发只发送一次，后到调用等待锁内结果而不是 `interrupted_delivery`；
-- 旧 `queue`／`turn` receipt 保持 `unknown(legacy_delivery_unverified)`，不再调用 CDP relay；
-- Pin 在 ledger 写失败、relay unknown 或 relay 抛异常后，同 key 重试复用原任务正文；
-- 无 project Issue 时 registry source 必须是同仓 Issue URL，非法或跨仓在登记阶段失败关闭；
-- 页面重载后的 delivered replay 和 interrupted `unknown`；
+- 相同请求号使用独立标记，发送后重复标记保持 `unknown`；
+- Pin 无回执迁移、异常、写入失败和强制刷新均不重发不确定任务；
 - bridge 不可用、发送后读回失败、原现场恢复失败；
 - 源码不含新进程、worker 或三类退役传输调用。
 
