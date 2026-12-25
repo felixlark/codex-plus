@@ -411,13 +411,10 @@ test('restored Pin runtime never revives the project bootstrap', async t => {
   assert.equal(initial.projectPersistence, true);
   assert.equal(initial.version, manifest.version);
   assert.equal(initial.hasPinField, true);
-  assert.match(initial.pinWindow, /^[0-9a-f-]{36}$/u);
-  assert.equal(
-    initial.pinKeys.includes(
-      `codex-plus.pin-board.v1.dispatch.${PROJECT_ID}`,
-    ),
-    true,
-  );
+  assert.equal(initial.pinWindow, null);
+  assert.deepEqual(initial.pinKeys, [
+    `codex-plus.pin-board.v1.dispatch.${PROJECT_ID}`,
+  ]);
   assert.deepEqual(initial.bootstrapKeys, []);
 
   await cdp.evaluate(`(() => {
@@ -438,14 +435,10 @@ test('restored Pin runtime never revives the project bootstrap', async t => {
   await wait(1_000);
   const settled = await cdp.evaluate(probe);
   assert.equal(settled.deliveries, 0);
-  assert.match(settled.pinWindow, /^[0-9a-f-]{36}$/u);
-  assert.equal(
-    settled.pinKeys.includes(
-      `codex-plus.pin-board.v1.dispatch.${PROJECT_ID}`,
-    ),
-    true,
-  );
-  assert.equal(initial.pinKeys.length >= 1, true);
+  assert.equal(settled.pinWindow, null);
+  assert.deepEqual(settled.pinKeys, [
+    `codex-plus.pin-board.v1.dispatch.${PROJECT_ID}`,
+  ]);
   assert.deepEqual(settled.bootstrapKeys, []);
   for (const method of [
     'thread/start',
