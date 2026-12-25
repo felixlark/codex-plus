@@ -1127,10 +1127,10 @@ test('rendered markdown code fences do not strand the injected task', async t =>
     stripCodeFencesAfterSetText: true,
   });
   const message = [
-    '[Codex Plus｜项目组 Unpin 暂停任务]',
-    '只暂停唯一 heartbeat，不改 Project。',
+    '[格式核对]',
+    '请检查以下示例。',
     '```json',
-    JSON.stringify({action: 'unpin', preserve: {projectWrites: 'NONE'}}, null, 2),
+    JSON.stringify({format: 'markdown', options: {preview: true}}, null, 2),
     '```',
     '回复时请使用说人话技能，重新格式化。',
   ].join('\n');

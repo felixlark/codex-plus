@@ -4,21 +4,15 @@
   const SECTION_HEADING = "Pinned";
   const STORAGE_PREFIX = "codex-plus.pin-board.v1.";
   const WINDOW_PREFIX = `${STORAGE_PREFIX}window.`;
-  const LIFECYCLE_PREFIX = "codex-plus.pin-board.v2.state.";
-  const LIFECYCLE_SCHEMA = "codex-plus.pin-board.v3";
-  const LIFECYCLE_HISTORY_LIMIT = 20;
   const WINDOW_STORAGE_KEY = "codex-plus.pin-board.window-id.v1";
   const WINDOW_TTL_MS = 15_000;
   const TICK_MS = 5_000;
-  const RETRY_MS = 15_000;
   const DEBOUNCE_MS = 250;
   const PEER_CHANNEL_NAME = "codex-plus.pin-board.v1.peers";
   const SNAPSHOT_TIMEOUT_MS = 2_000;
   const REGISTRY_CACHE_MS = 5_000;
-  const BUSY_RETRY_MS = 15_000;
   const METADATA_PREFIX = "codex_plus_";
   const OFFICIAL_METADATA_PREFIXES = ["manager", "github", "heartbeat"];
-  const REQUIRED_METADATA = Object.freeze([]);
 
   const old = globalThis.__codexPlusPinProjectBoard;
   old?.dispose?.();
@@ -113,45 +107,12 @@
     const managerThreadID = normalizeThreadID(
       officialMetadataValue(metadata, "managerThreadId")
     );
-    const bindingSource = officialMetadataValue(
-      metadata,
-      "managerBindingSource"
-    );
     const repository = normalizeRepository(
       officialMetadataValue(metadata, "repository") ||
       officialMetadataValue(metadata, "githubRepository") ||
       officialMetadataValue(metadata, "ownerRepo")
     );
-    const heartbeat = metadata.heartbeat;
-    const heartbeatAutomationID = typeof heartbeat === "string"
-      ? heartbeat
-      : officialMetadataValue(heartbeat, "automationId") ||
-        officialMetadataValue(heartbeat, "id");
-    const heartbeatRrule = officialMetadataValue(heartbeat, "rrule");
-    const githubProject = metadata.githubProject;
-    const projectReference = typeof githubProject === "string"
-      ? githubProject
-      : officialMetadataValue(githubProject, "reference");
-    if (
-      !managerThreadID ||
-      !repository
-    ) {
-      return null;
-    }
-    return {
-      managerThreadID,
-      bindingSource,
-      repository,
-      projectReference: projectReference || "",
-      heartbeatAutomationID,
-      heartbeatRrule,
-      name: officialMetadataValue(metadata, "name") || "codex-plus",
-      roots: metadata.roots ?? metadata.workRoots ?? [],
-      id: officialMetadataValue(metadata, "projectGroupID") ||
-        officialMetadataValue(metadata, "projectKey") ||
-        `${repository}:${managerThreadID}`,
-      raw: metadata,
-    };
+    return managerThreadID && repository ? metadata : null;
   }
 
   function projectRoots(project) {
@@ -334,20 +295,9 @@
     return {
       projectGroupID: project.id,
       supervisorThreadID,
-      bindingSource: explicitBinding
-        ? "explicit_request"
-        : "registry_source",
       repository,
       githubProject,
-      githubProjectOwner,
       heartbeatAutomationID,
-      heartbeatRrule,
-      projectIssue,
-      manualHold,
-      manualHoldReason,
-      manualHoldAt,
-      manualHoldActor,
-      registrySource,
       roots: projectRoots(project),
       error: "",
     };
@@ -481,7 +431,7 @@
     }
     const official = await officialProjectMetadata();
     const projects = official.value
-      ? [official.value.raw ?? official.value]
+      ? [official.value]
       : await projectList();
     if (official.error) {
       registryCache.error = official.error;
@@ -1057,737 +1007,6 @@
     return {pinned: null, evidence: "pinned-row-missing"};
   }
 
-  async function sha256(value) {
-    const bytes = new TextEncoder().encode(value);
-    const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
-    return [...new Uint8Array(digest)]
-      .map(byte => byte.toString(16).padStart(2, "0"))
-      .join("");
-  }
-
-  function factFields(record) {
-    return {
-      projectGroupID: record.projectGroupID,
-      supervisorThreadID: record.supervisorThreadID,
-      managerThreadID: record.supervisorThreadID,
-      managerBindingSource:
-        record.bindingSource === "registry_source"
-          ? "explicit_request"
-          : record.bindingSource,
-      repository: record.repository,
-      githubProject: record.githubProject.reference
-        ? `${record.githubProject.reference.owner}` +
-          `#${record.githubProject.reference.number}`
-        : "",
-      githubProjectAbsenceConfirmed:
-        record.githubProject.absenceConfirmed,
-      githubProjectOwner: record.githubProjectOwner,
-      heartbeatAutomationID: record.heartbeatAutomationID,
-      heartbeatRrule: record.heartbeatRrule,
-      projectIssue: record.projectIssue?.url ?? "",
-      manualHold: record.manualHold,
-      manualHoldReason: record.manualHoldReason,
-      manualHoldAt: record.manualHoldAt,
-      manualHoldActor: record.manualHoldActor,
-      registrySource: record.registrySource,
-    };
-  }
-
-  async function factRevision(record) {
-    return `sha256:${await sha256(JSON.stringify(factFields(record)))}`;
-  }
-
-  function taskInstructions(task, bindingSource) {
-    if (task.action === "unpin") {
-      return [
-        "[Codex Plus｜项目组 Unpin 暂停任务]",
-        "你是本项目组唯一主管。这是 heartbeat-only 任务；页面只完成投递，不代表 heartbeat 已暂停或已接受。",
-        "唯一允许的副作用：把本项目组已登记的唯一 heartbeat 从 ACTIVE 改为 PAUSED。",
-        "先核 heartbeat.automationID、target 和项目组归属。automationID 缺失、不唯一或归属不一致时保持 no-write，报告 unknown；不得创建新 automation。",
-        "若 heartbeat 已是 PAUSED，本任务幂等 no-op；若 ACTIVE，只把状态改为 PAUSED。保留 heartbeat ID、target、rrule、prompt 和历史。",
-        "禁止任何 Project、看板、Issue 或评论写入：不得创建、删除、归档、修改、移动或重建 Project；不得改 Project ID、URL、owner、可见性、关联 Issue、五列及顺序、fields、views、workflow、automation、Items/cards、卡片列位或顺序；不得改原 Issue 和评论。",
-        "Unpin 是自动行为，不写、不清、不覆盖 manual_hold；人工暂停标记只由用户手工暂停动作产生和清除。",
-        "用官方 automation API 读回心跳 ID、target、rrule、prompt 和 PAUSED 状态。若官方 Project 读接口可用，只做暂停前后只读快照比较；不能写。读取受阻时如实分层记录未验项。",
-        "同一 idempotencyKey 的重复或延迟 Unpin 已处理时，先查当前 heartbeat；已 PAUSED 就 no-op，不重复写。登记或事实已变化时 no-write 并报告冲突。",
-        "```json",
-        JSON.stringify(task, null, 2),
-        "```",
-        "回复时请使用说人话技能，重新格式化。",
-      ].join("\n");
-    }
-    const holdLine = task.heartbeat.manualHold === "true"
-      ? "manual_hold=true：heartbeat 只能保持或核回 PAUSED，禁止清除人工暂停标记。"
-      : "manual_hold=false：没有人工暂停，可按本任务期望状态处理。";
-    return [
-      "[Codex Plus｜项目组 Pin 任务]",
-      "你是本项目组唯一主管。页面只完成投递，不代表 Project、Issue、heartbeat 或列已创建、已启用或已接受。",
-      `本项目按 Cabinet Project Bootstrap v1 初始化和同步；页面元数据来自官方 project/update 或 app-server 入口，主管绑定来源为 ${bindingSource}，不从标题或显示名推断主管。`,
-      "先核唯一原 Issue、项目组登记、当前 writer、暂停、unknown 和共享现场，再按结构任务办理；不得新建第二专员、automation、窗口或 release writer。",
-      "任何动作都不得删除 Project、Issue、评论、列或 heartbeat 配置；只做创建、复用、补齐和暂停。",
-      "Project：githubProject.reference 存在则复用；absenceConfirmed=true 时按 githubProject.owner 创建或复用唯一 Project。Pin 设置 Backlog / Todo / In progress / In review / Done 五列、Board 主视图、默认字段、Issue auto-add 与模板要求视图。Issue 关闭原因留在 state_reason，不把 Not planned、Duplicate 做成工作列；Project 已创建不等于模板已对齐。",
-      "Insight：只有官方 API 创建并能读回真实图表时记 complete；API 能力不足时记 partial 和具体缺口，不得写成完成。受控浏览器补缺须另行读回。",
-      "Issue：projectIssue.reference 存在则复用；否则创建或复用唯一项目 Issue，使用本任务 idempotencyKey 的稳定标记；重试不得再建第二个项目 Issue。",
-      "登记回写：Project 和项目 Issue 创建或确认后，用官方项目组 metadata 入口写回 githubProject.reference（`owner#number`）与 Project Issue URL 并读回；只补这两个引用，不清 manual_hold。官方没有 metadata 写入口时报告缺口，不手改文件。",
-      "登记回写：heartbeat 由本任务新建时，把 automation ID 写回 heartbeatAutomationIDKey 并读回；不得覆盖或清除 manual_hold。官方没有 metadata 写入口时报告缺口，不手改文件。",
-      "执行：按项目规则直接执行或只创建一个专员；不得建第二专员。",
-      "heartbeat：automationID 存在则复用；只有 createAllowed=true 时才可按 heartbeat.rrule 创建一个；其余情况（含 Unpin 或 manual_hold 非 false）不得创建，也不得改已有频率、另建第二个 automation 或删除配置。",
-      holdLine,
-      "每层分别用官方 GitHub／automation 接口读回：Project 编号/URL、五列、Issue 迁移、automation ID/target/rrule/status、manual_hold。部分成功就报部分完成和下一动作。",
-      "若官方工具没有 Project 写入、Status 选项创建/更新权限，或登记缺字段，立即 fail closed，报告准确缺口；不要猜模板、列、频率或 owner，不要用页面代写。",
-      "机器字段：requestedDesiredState 指 heartbeat，boardDesiredState 指 Project；不要混用。",
-      "同 idempotencyKey 已处理过时，先查询当前 Project 和 heartbeat，再决定无事可做或补齐缺失步骤；不要重复创建。",
-      "```json",
-      JSON.stringify(task, null, 2),
-      "```",
-      "回复时请使用说人话技能，重新格式化。",
-    ].join("\n");
-  }
-
-  function legacyDispatchStorageKey(projectGroupID) {
-    return `${STORAGE_PREFIX}dispatch.${projectGroupID}`;
-  }
-
-  function readLegacyDispatch(projectGroupID) {
-    try {
-      const raw = globalThis.localStorage?.getItem(
-        legacyDispatchStorageKey(projectGroupID)
-      );
-      if (!raw) return null;
-      const value = JSON.parse(raw);
-      return value && typeof value === "object" ? value : null;
-    } catch {
-      return null;
-    }
-  }
-
-  function lifecycleStorageKey(projectGroupID) {
-    return `${LIFECYCLE_PREFIX}${projectGroupID}`;
-  }
-
-  function isLifecycleState(value, projectGroupID) {
-    if (!value || typeof value !== "object") return false;
-    const schema = value.schema ?? "codex-plus.pin-board.v2";
-    if (
-      (schema !== LIFECYCLE_SCHEMA &&
-        schema !== "codex-plus.pin-board.v2") ||
-      value.projectGroupID !== projectGroupID ||
-      !Number.isInteger(value.generation) ||
-      value.generation < 1 ||
-      (value.action !== "pin" && value.action !== "unpin") ||
-      typeof value.factRevision !== "string" ||
-      typeof value.key !== "string" ||
-      !value.key ||
-      (typeof value.message !== "string" &&
-        value.legacyUnverified !== true) ||
-      typeof value.phase !== "string" ||
-      !Array.isArray(value.history)
-    ) {
-      return false;
-    }
-    return true;
-  }
-
-  function readLifecycle(projectGroupID) {
-    let raw;
-    try {
-      raw = globalThis.localStorage?.getItem(
-        lifecycleStorageKey(projectGroupID)
-      );
-    } catch {
-      return {value: null, error: "dispatch-state-unavailable"};
-    }
-    if (!raw) return {value: null, error: ""};
-    let value;
-    try {
-      value = JSON.parse(raw);
-    } catch {
-      return {value: null, error: "dispatch-state-invalid"};
-    }
-    if (!isLifecycleState(value, projectGroupID)) {
-      return {value: null, error: "dispatch-state-invalid"};
-    }
-    // Never carry a prior relay response into the next business transition.
-    function stripResponse(entry) {
-      if (!entry || typeof entry !== "object") return;
-      delete entry.receipt;
-      delete entry.migratedFromV2?.receipt;
-    }
-    if (["queue", "turn"].includes(value.receipt?.kind)) value.legacyUnverified = true;
-    stripResponse(value);
-    value.history.forEach(stripResponse);
-    if (value.schema !== LIFECYCLE_SCHEMA) {
-      const migrated = {
-        ...value,
-        schema: LIFECYCLE_SCHEMA,
-        history: Array.isArray(value.history) ? [...value.history] : [],
-        migratedFromV2: {
-          schema: value.schema,
-          generation: value.generation,
-          transitionID: value.transitionID ?? `g${value.generation}`,
-          action: value.action,
-          factRevision: value.factRevision,
-          key: value.key,
-          phase: value.phase,
-          at: Number.isFinite(value.at) ? value.at : null,
-          error: value.error ?? "",
-        },
-      };
-      if (!writeLifecycle(projectGroupID, migrated)) {
-        return {value: null, error: "dispatch-ledger-unavailable"};
-      }
-      return {value: migrated, error: ""};
-    }
-    return {value, error: ""};
-  }
-
-  function writeLifecycle(projectGroupID, value) {
-    try {
-      globalThis.localStorage?.setItem(
-        lifecycleStorageKey(projectGroupID),
-        JSON.stringify(value)
-      );
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  function extractTask(message) {
-    if (typeof message !== "string") return null;
-    const match = /```json\n([\s\S]*?)\n```/u.exec(message);
-    if (!match) return null;
-    try {
-      const value = JSON.parse(match[1]);
-      return value && typeof value === "object" ? value : null;
-    } catch {
-      return null;
-    }
-  }
-
-  function compactTransition(state) {
-    return {
-      transitionID: state.transitionID,
-      generation: state.generation,
-      action: state.action,
-      factRevision: state.factRevision,
-      key: state.key,
-      phase: state.phase,
-      at: state.at,
-      error: state.error ?? "",
-      ...(state.migratedFromV1
-        ? {migratedFromV1: state.migratedFromV1}
-        : {}),
-    };
-  }
-
-  function legacyAdoption(record, action, revision, legacy) {
-    if (
-      !legacy ||
-      typeof legacy.key !== "string" ||
-      !legacy.key ||
-      legacy.action !== action
-    ) {
-      return {state: null, migration: null};
-    }
-    const legacyTask = extractTask(legacy.message);
-    const migration = {
-      key: legacy.key,
-      phase: typeof legacy.phase === "string" ? legacy.phase : "",
-      error: typeof legacy.error === "string" ? legacy.error : "",
-      at: Number.isFinite(legacy.at) ? legacy.at : null,
-    };
-    if (["queue", "turn"].includes(legacy.receipt?.kind)) {
-      migration.receiptKind = legacy.receipt.kind;
-      return {
-        state: {
-          schema: LIFECYCLE_SCHEMA,
-          projectGroupID: record.projectGroupID,
-          generation: 1,
-          transitionID: "g1",
-          action,
-          factRevision: revision,
-          key: legacy.key,
-          message: typeof legacy.message === "string"
-            ? legacy.message
-            : "",
-          task: legacyTask,
-          phase: "unknown",
-          at: Number.isFinite(legacy.at) ? legacy.at : 0,
-          error: "legacy_delivery_unverified",
-          legacyUnverified: true,
-          migratedFromV1: migration,
-          history: [],
-        },
-        migration,
-      };
-    }
-    if (
-      legacy.phase === "failed" &&
-      legacy.error === "idempotency_conflict"
-    ) {
-      return {
-        state: null,
-        migration,
-        nextGeneration: 2,
-        history: [{
-          transitionID: "g1",
-          generation: 1,
-          action,
-          factRevision: legacyTask?.factRevision ?? revision,
-          key: legacy.key,
-          phase: "failed",
-          at: Number.isFinite(legacy.at) ? legacy.at : 0,
-          error: "idempotency_conflict",
-          migratedFromV1: migration,
-        }],
-      };
-    }
-    if (
-      !legacyTask ||
-      legacyTask.action !== action ||
-      legacyTask.factRevision !== revision ||
-      legacyTask.idempotencyKey !== legacy.key
-    ) {
-      return {state: null, migration: null};
-    }
-    return {
-      state: {
-        schema: LIFECYCLE_SCHEMA,
-        projectGroupID: record.projectGroupID,
-        generation: 1,
-        transitionID: "g1",
-        action,
-        factRevision: revision,
-        key: legacy.key,
-        message: legacy.message,
-        task: legacyTask,
-        phase: typeof legacy.phase === "string" ? legacy.phase : "unknown",
-        at: Number.isFinite(legacy.at) ? legacy.at : 0,
-        error: typeof legacy.error === "string" ? legacy.error : "",
-        migratedFromV1: migration,
-        history: [],
-      },
-      migration,
-    };
-  }
-
-  async function sendTask(record, task, thread, message) {
-    const relay = globalThis.__codexPlusSupervisorRelay;
-    if (typeof relay?.deliver !== "function") {
-      return {
-        phase: "blocked",
-        error: "supervisor-relay-unavailable",
-      };
-    }
-    const result = await relay.deliver({
-      targetThreadID: record.supervisorThreadID,
-      targetProjectGroupID: record.projectGroupID,
-      expectedCWD: normalizePath(thread?.cwd),
-      expectedRepository: record.repository,
-      idempotencyKey: task.idempotencyKey,
-      title: task.action === "unpin"
-        ? `Codex Plus 项目组 Unpin 任务｜${record.repository}`
-        : `Codex Plus 项目组 Pin 任务｜${record.repository}`,
-      message,
-      issueURL: record.projectIssue?.url || record.registrySource,
-    });
-    const phase = result?.status === "delivered"
-      ? "sent"
-      : result?.status === "blocked"
-        ? "blocked"
-        : "unknown";
-    return {
-      phase,
-      error: result?.error ?? "",
-    };
-  }
-
-  async function buildTask(record, action, coverage, lifecycle) {
-    const revision = await factRevision(record);
-    const idempotencyKey =
-      `cp-pin-v2:${await sha256([
-        record.projectGroupID,
-        record.supervisorThreadID,
-        action,
-        String(lifecycle.generation),
-        revision,
-      ].join("\n"))}`;
-    const heartbeatDesiredState = action === "unpin"
-      ? "PAUSED"
-      : record.manualHold === "true"
-        ? "PAUSED"
-        : "ACTIVE";
-    const heartbeat = {
-      automationID: record.heartbeatAutomationID || null,
-      rrule: action === "unpin"
-        ? record.heartbeatRrule
-        : record.heartbeatAutomationID
-          ? ""
-          : record.heartbeatRrule,
-      desiredState: heartbeatDesiredState,
-      manualHold: record.manualHold,
-      manualHoldReason: record.manualHoldReason,
-      manualHoldAt: record.manualHoldAt,
-      manualHoldActor: record.manualHoldActor,
-      manualHoldWrite: false,
-      manualHoldSource: "project-metadata:codex_plus_manual_hold",
-    };
-    const common = {
-      schema: "codex-plus.project-pin-board/v1",
-      action,
-      transport: "managed-page-cdp-ui",
-      bootstrapContract: "Cabinet/Project Bootstrap v1",
-      projectGroupID: record.projectGroupID,
-      supervisorThreadID: record.supervisorThreadID,
-      managerThreadID: record.supervisorThreadID,
-      managerBindingSource:
-        record.bindingSource === "registry_source"
-          ? "explicit_request"
-          : record.bindingSource,
-      repository: record.repository,
-      requestedDesiredState: heartbeatDesiredState,
-      unionPinned: action === "pin",
-      windowObservationSet: coverage.observations,
-      coverage: coverage.complete ? "complete" : "partial",
-      coverageScope: coverage.scope,
-      factRevision: revision,
-      metadataSource: record.metadataSource ?? "project/update-or-message-port",
-      idempotencyKey,
-      lifecycle: {
-        generation: lifecycle.generation,
-        transitionID: lifecycle.transitionID,
-      },
-      observedAt: new Date().toISOString(),
-    };
-    if (action === "unpin") {
-      return {
-        ...common,
-        heartbeatOnly: true,
-        bootstrapOutcome: {
-          projectWrites: "NONE",
-          issueWrites: "NONE",
-          commentWrites: "NONE",
-          viewWrites: "NONE",
-          cardWrites: "NONE",
-          automationWrites: "HEARTBEAT_PAUSE_ONLY",
-        },
-        heartbeat: {
-          ...heartbeat,
-          operation: "PAUSE",
-          activeStatePolicy: "ACTIVE_TO_PAUSED",
-          pausedStatePolicy: "NOOP",
-          createAllowed: false,
-          resumeAllowed: false,
-          preserveConfig: ["id", "target", "rrule", "prompt", "history"],
-        },
-        preserve: {
-          projectWrites: "NONE",
-          issueWrites: "NONE",
-          commentWrites: "NONE",
-          manualHoldWrites: "NONE",
-        },
-      };
-    }
-    return {
-      ...common,
-      bootstrapOutcome: {
-        managerBinding: "REUSE_EXACT_MANAGER_THREAD",
-        project: "ENSURE_UNIQUE_FIVE_COLUMN_BOARD",
-        heartbeat: "ENSURE_UNIQUE_ACTIVE_HEARTBEAT",
-        insight: "PARTIAL_IF_API_UNAVAILABLE",
-      },
-      githubProject: {
-        reference: record.githubProject.reference,
-        absenceConfirmed: record.githubProject.absenceConfirmed,
-        owner: record.githubProject.reference?.owner ??
-          record.githubProjectOwner,
-      },
-      heartbeat: {
-        ...heartbeat,
-        operation: "ENSURE_ACTIVE",
-        resumeAllowed: action === "pin" &&
-          record.manualHold === "false",
-        createAllowed: action === "pin" &&
-          record.manualHold === "false" &&
-          !record.heartbeatAutomationID,
-      },
-      projectIssue: {
-        reference: record.projectIssue?.reference ?? null,
-        mode: "create-or-reuse",
-      },
-      registryWriteback: {
-        managerThreadIDKey: "managerThreadId",
-        managerBindingSourceKey: "managerBindingSource",
-        projectKey: "githubProject",
-        projectIssueKey: "projectIssue",
-        heartbeatAutomationIDKey: "heartbeat.automationId",
-        mode: action === "pin" ? "write-after-readback" : "preserve",
-      },
-      execution: {
-        mode: "direct-or-single-specialist",
-        specialistLimit: 1,
-      },
-      boardDesiredState: "CREATE_OR_REUSE",
-    };
-  }
-
-  async function buildTransition(record, action, coverage, generation, extra) {
-    const transitionID = `g${generation}`;
-    const task = await buildTask(record, action, coverage, {
-      generation,
-      transitionID,
-    });
-    return {
-      schema: LIFECYCLE_SCHEMA,
-      projectGroupID: record.projectGroupID,
-      generation,
-      transitionID,
-      action,
-      factRevision: task.factRevision,
-      key: task.idempotencyKey,
-      message: taskInstructions(task, record.bindingSource),
-      task,
-      phase: "draft",
-      at: 0,
-      error: "",
-      history: [],
-      ...extra,
-    };
-  }
-
-  async function dispatchTaskLocked(record, action, coverage, thread, force) {
-    if (disposed) {
-      return {
-        phase: "blocked",
-        error: "runtime-disposed",
-        task: null,
-      };
-    }
-    if (action === "pin" && record.manualHold === "unknown") {
-      return {
-        phase: "blocked",
-        error: "manual_hold_unknown",
-        task: null,
-      };
-    }
-    const revision = await factRevision(record);
-    const stored = readLifecycle(record.projectGroupID);
-    if (stored.error) {
-      return {
-        phase: "blocked",
-        error: stored.error,
-        task: null,
-        skipped: false,
-      };
-    }
-    let state = stored.value;
-    let migration = null;
-    let startGeneration = 1;
-    let startHistory = [];
-    if (!state) {
-      const adoption = legacyAdoption(
-        record,
-        action,
-        revision,
-        readLegacyDispatch(record.projectGroupID)
-      );
-      state = adoption.state;
-      migration = adoption.migration;
-      startGeneration = adoption.nextGeneration ?? 1;
-      startHistory = adoption.history ?? [];
-      if (state && !writeLifecycle(record.projectGroupID, state)) {
-        return {
-          phase: "blocked",
-          error: "dispatch-ledger-unavailable",
-          task: null,
-          skipped: false,
-        };
-      }
-    }
-    const reusable = Boolean(state) &&
-      state.action === action &&
-      state.factRevision === revision;
-    let created = false;
-    if (!reusable) {
-      const generation = state ? state.generation + 1 : startGeneration;
-      const history = state
-        ? [
-          ...(state.history ?? []),
-          compactTransition(state),
-        ].slice(-LIFECYCLE_HISTORY_LIMIT)
-        : startHistory.slice(-LIFECYCLE_HISTORY_LIMIT);
-      state = await buildTransition(
-        record,
-        action,
-        coverage,
-        generation,
-        {
-          history,
-          ...(migration ? {migratedFromV1: migration} : {}),
-        }
-      );
-      created = true;
-    }
-    const task = state.task ?? {
-      action: state.action,
-      idempotencyKey: state.key,
-      factRevision: state.factRevision,
-      lifecycle: {
-        generation: state.generation,
-        transitionID: state.transitionID,
-      },
-    };
-    const identity = {
-      task,
-      key: state.key,
-      generation: state.generation,
-      transitionID: state.transitionID,
-    };
-    if (state.legacyUnverified === true) {
-      return {phase: "unknown", error: "legacy_delivery_unverified", skipped: true, ...identity};
-    }
-    if (state.phase === "sent") {
-      return {phase: "sent", error: "", skipped: true, ...identity};
-    }
-    // Only a known pre-submit stop can safely resume, even on forced refresh.
-    if (!["draft", "blocked", "waiting"].includes(state.phase)) {
-      return {phase: "unknown", error: state.error || "delivery_unconfirmed", skipped: true, ...identity};
-    }
-    const now = Date.now();
-    if (
-      state.pending === "busy-target" &&
-      !force &&
-      now - (state.at ?? 0) < BUSY_RETRY_MS
-    ) {
-      return {
-        phase: "waiting",
-        error: "busy_target_waiting",
-        skipped: true,
-        ...identity,
-      };
-    }
-    if (
-      !created &&
-      !force &&
-      ["blocked", "draft"].includes(state.phase) &&
-      now - (state.at ?? 0) < RETRY_MS
-    ) {
-      return {
-        phase: state.phase === "draft" ? "blocked" : state.phase,
-        error: state.error ?? "",
-        skipped: true,
-        ...identity,
-      };
-    }
-    const sending = {
-      ...state,
-      phase: "sending",
-      at: now,
-      error: "",
-    };
-    if (!writeLifecycle(record.projectGroupID, sending)) {
-      return {
-        phase: "blocked",
-        error: "dispatch-ledger-unavailable",
-        skipped: false,
-        ...identity,
-      };
-    }
-    try {
-      const result = await sendTask(record, task, thread, state.message);
-      if (
-        result.phase === "unknown" &&
-        result.error === "native_send_unavailable"
-      ) {
-        const wrotePending = writeLifecycle(record.projectGroupID, {
-          ...state,
-          phase: "waiting",
-          pending: "busy-target",
-          at: Date.now(),
-          error: "busy_target_waiting",
-        });
-        return {
-          phase: wrotePending ? "waiting" : "unknown",
-          error: wrotePending
-            ? "busy_target_waiting"
-            : "dispatch-ledger-write-failed",
-          skipped: false,
-          ...identity,
-        };
-      }
-      const wroteResult = writeLifecycle(record.projectGroupID, {
-        ...state,
-        phase: result.phase,
-        at: Date.now(),
-        error: result.error ?? "",
-      });
-      if (!wroteResult) {
-        return {
-          ...result,
-          phase: "unknown",
-          error: "dispatch-ledger-write-failed",
-          skipped: false,
-          ...identity,
-        };
-      }
-      return {
-        ...result,
-        error: result.error,
-        skipped: false,
-        ...identity,
-      };
-    } catch (error) {
-      const errorMessage = error instanceof Error
-        ? error.message
-        : String(error ?? "");
-      writeLifecycle(record.projectGroupID, {
-        ...state,
-        phase: "unknown",
-        at: Date.now(),
-        error: errorMessage,
-      });
-      return {
-        phase: "unknown",
-        error: errorMessage,
-        skipped: false,
-        ...identity,
-      };
-    }
-  }
-
-  async function dispatchTask(record, action, coverage, thread, force) {
-    if (disposed) {
-      return {
-        phase: "blocked",
-        error: "runtime-disposed",
-        task: null,
-      };
-    }
-    const locks = globalThis.navigator?.locks;
-    if (typeof locks?.request !== "function") {
-      return {
-        phase: "blocked",
-        error: "dispatch-lock-unavailable",
-        task: null,
-      };
-    }
-    try {
-      return await locks.request(
-        `codex-plus.pin-board.dispatch.v1.${record.projectGroupID}`,
-        {mode: "exclusive"},
-        () => dispatchTaskLocked(record, action, coverage, thread, force)
-      );
-    } catch (error) {
-      return {
-        phase: "blocked",
-        error: error instanceof Error
-          ? error.message
-          : "dispatch-lock-failed",
-        task: null,
-      };
-    }
-  }
-
   function threadIdentity(record, thread) {
     const threadID = normalizeThreadID(thread?.id);
     if (threadID !== record.supervisorThreadID) {
@@ -1833,11 +1052,10 @@
         reason: coverage.reason,
         windows: coverage.observations,
       },
-      dispatch: null,
     };
   }
 
-  async function evaluateProject(record, force) {
+  async function evaluateProject(record) {
     let thread;
     try {
       thread = await threadRead(record.supervisorThreadID);
@@ -1886,34 +1104,14 @@
         "runtime-disposed"
       );
     }
-    let action = null;
-    if (coverage.anyPinned) action = "pin";
-    else if (coverage.complete && coverage.allUnpinned) action = "unpin";
-
-    let dispatch = null;
-    let phase = action ? "ready" : "observation-unknown";
-    if (action) {
-      dispatch = await dispatchTask(
-        record,
-        action,
-        coverage,
-        thread,
-        force
-      );
-      if (dispatch.phase === "blocked") phase = "blocked";
-      else if (dispatch.phase === "failed") phase = "dispatch-failed";
-      else if (dispatch.phase === "unknown") phase = "dispatch-unknown";
-      else if (dispatch.phase === "unconfirmed") {
-        phase = "dispatch-unconfirmed";
-      }
-      else phase = dispatch.skipped ? "waiting" : "dispatched";
-    }
+    const observed = coverage.anyPinned ||
+      (coverage.complete && coverage.allUnpinned);
     return {
       projectGroupID: record.projectGroupID,
       supervisorThreadID: record.supervisorThreadID,
       repository: record.repository,
-      phase,
-      error: coverage.reason || dispatch?.error || "",
+      phase: observed ? "observed" : "observation-unknown",
+      error: coverage.reason || "",
       observation,
       coverage: {
         scope: coverage.scope,
@@ -1923,17 +1121,6 @@
         reason: coverage.reason,
         windows: coverage.observations,
       },
-      dispatch: dispatch
-        ? {
-          phase: dispatch.phase,
-          error: dispatch.error,
-          idempotencyKey: dispatch.task?.idempotencyKey ?? null,
-          action: dispatch.task?.action ?? null,
-          generation: dispatch.generation ?? null,
-          transitionID: dispatch.transitionID ?? null,
-          skipped: dispatch.skipped === true,
-        }
-        : null,
     };
   }
 
@@ -1965,7 +1152,7 @@
       const states = [];
       for (const record of registry.projects) {
         if (run !== generation || disposed) return status();
-        states.push(await evaluateProject(record, force));
+        states.push(await evaluateProject(record));
       }
       if (run !== generation || disposed) return status();
       projectStates.clear();
@@ -2019,23 +1206,8 @@
     if (projects.some(project => project.phase === "identity-unknown")) {
       return "identity-unknown";
     }
-    if (projects.some(project => project.phase === "dispatch-failed")) {
-      return "dispatch-failed";
-    }
-    if (projects.some(project => project.phase === "dispatch-unknown")) {
-      return "dispatch-unknown";
-    }
-    if (projects.some(project => project.phase === "dispatch-unconfirmed")) {
-      return "dispatch-unconfirmed";
-    }
-    if (projects.some(project => project.phase === "blocked")) {
-      return "blocked";
-    }
-    if (projects.some(project => project.phase === "waiting")) {
-      return "waiting";
-    }
-    if (projects.some(project => project.phase === "dispatched")) {
-      return "dispatched";
+    if (projects.length && projects.every(project => project.phase === "observed")) {
+      return "observed";
     }
     return projects.length
       ? "observation-unknown"
