@@ -1,5 +1,0 @@
-#!/bin/bash
-set -euo pipefail
-APP="/Applications/Codex Plus.app"
-if [[ $# -eq 0 ]]; then exec open "$APP"; fi
-exec "$APP/Contents/MacOS/CodexPlus" "$@"
