@@ -1,7 +1,0 @@
-{
-  "schema": "smart-shadow.codex-plus-skill/v1",
-  "name": "Codex Plus",
-  "version": "1.9.10",
-  "source": "felixlark/codex-plus skill/runtime",
-  "runtime": "runtime/codex-plus.bundle.js"
-}
